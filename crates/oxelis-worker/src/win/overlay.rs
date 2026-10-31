@@ -280,11 +280,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 st.drag = Some((anchor, p));
                 let now = select::clamp(select::normalize(anchor, p), st.width, st.height);
                 // repaint everything the old and the new selection can have drawn (border + label)
-                let (w, h) = (st.width, st.height);
+                let w = st.width;
                 let area = match (st.shown, now) {
-                    (Some(a), Some(b)) => Some(select::dirty_rect(a, w, h).union(&select::dirty_rect(b, w, h))),
-                    (Some(a), None) => Some(select::dirty_rect(a, w, h)),
-                    (None, Some(b)) => Some(select::dirty_rect(b, w, h)),
+                    (Some(a), Some(b)) => Some(select::dirty_rect(a, w).union(&select::dirty_rect(b, w))),
+                    (Some(a), None) => Some(select::dirty_rect(a, w)),
+                    (None, Some(b)) => Some(select::dirty_rect(b, w)),
                     (None, None) => None,
                 };
                 st.shown = now;

@@ -78,7 +78,7 @@ pub const LABEL_MAX_H: i32 = 48;
 /// Everything that may have been painted for a selection: the border plus the size label, wherever
 /// `label_position` can put it. Repainting the old and new `dirty_rect` on every move leaves no
 /// stale pixels behind (a label wider than a narrow selection used to be left as a ghost).
-pub fn dirty_rect(sel: Rect, width: i32, height: i32) -> Rect {
+pub fn dirty_rect(sel: Rect, width: i32) -> Rect {
     let body = sel.inflate(3);
     let x = sel.x.min(width - LABEL_MAX_W).max(0);
     let above = Rect { x, y: (sel.y - LABEL_MAX_H - 8).max(0), w: LABEL_MAX_W, h: LABEL_MAX_H + 8 };
@@ -179,7 +179,7 @@ mod tests {
                     for sh in [4, 30, 179, 600] {
                         let sel = clamp(Rect { x: sx, y: sy, w: sw, h: sh }, w, h);
                         let Some(sel) = sel else { continue };
-                        let dirty = dirty_rect(sel, w, h);
+                        let dirty = dirty_rect(sel, w);
                         assert!(contains(dirty, sel.inflate(2)), "border {sel:?}");
                         for lw in [40, 100, 130, LABEL_MAX_W] {
                             for lh in [16, 34, LABEL_MAX_H] {
@@ -198,6 +198,6 @@ mod tests {
     fn dirty_rect_of_a_narrow_selection_reaches_past_its_right_edge() {
         // the ghost case: a 5 px wide selection still carries a ~130 px wide label
         let sel = Rect { x: 600, y: 300, w: 5, h: 5 };
-        assert!(dirty_rect(sel, 1920, 1080).right() >= 600 + 130);
+        assert!(dirty_rect(sel, 1920).right() >= 600 + 130);
     }
 }
