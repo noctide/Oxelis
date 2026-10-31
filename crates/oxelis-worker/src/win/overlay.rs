@@ -279,16 +279,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (anchor, _) = st.drag?;
                 st.drag = Some((anchor, p));
                 let now = select::clamp(select::normalize(anchor, p), st.width, st.height);
+                // repaint everything the old and the new selection can have drawn (border + label)
+                let (w, h) = (st.width, st.height);
                 let area = match (st.shown, now) {
-                    (Some(a), Some(b)) => Some(a.union(&b)),
-                    (a, b) => a.or(b),
+                    (Some(a), Some(b)) => Some(select::dirty_rect(a, w, h).union(&select::dirty_rect(b, w, h))),
+                    (Some(a), None) => Some(select::dirty_rect(a, w, h)),
+                    (None, Some(b)) => Some(select::dirty_rect(b, w, h)),
+                    (None, None) => None,
                 };
                 st.shown = now;
                 area
             });
             if let Some(a) = dirty {
-                // room for the 2 px border and the size label above the corner
-                let r = to_rect(a.inflate(50));
+                let r = to_rect(a);
                 InvalidateRect(hwnd, &r, 0);
             }
             0

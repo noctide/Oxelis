@@ -71,6 +71,21 @@ pub fn label_position(sel: Rect, lw: i32, lh: i32, width: i32, height: i32) -> (
     (x, y.min(height - lh).max(0))
 }
 
+/// Upper bounds for the size label, used to size repaint areas (the real label is smaller).
+pub const LABEL_MAX_W: i32 = 240;
+pub const LABEL_MAX_H: i32 = 48;
+
+/// Everything that may have been painted for a selection: the border plus the size label, wherever
+/// `label_position` can put it. Repainting the old and new `dirty_rect` on every move leaves no
+/// stale pixels behind (a label wider than a narrow selection used to be left as a ghost).
+pub fn dirty_rect(sel: Rect, width: i32, height: i32) -> Rect {
+    let body = sel.inflate(3);
+    let x = sel.x.min(width - LABEL_MAX_W).max(0);
+    let above = Rect { x, y: (sel.y - LABEL_MAX_H - 8).max(0), w: LABEL_MAX_W, h: LABEL_MAX_H + 8 };
+    let inside = Rect { x, y: sel.y, w: LABEL_MAX_W, h: LABEL_MAX_H + 8 };
+    body.union(&above).union(&inside)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +163,41 @@ mod tests {
         let sel = Rect { x: 1900, y: 0, w: 20, h: 50 };
         let (x, y) = label_position(sel, 80, 20, 1920, 1080);
         assert_eq!((x, y), (1840, 6));
+    }
+
+    fn contains(outer: Rect, inner: Rect) -> bool {
+        inner.x >= outer.x && inner.y >= outer.y && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
+    }
+
+    #[test]
+    fn dirty_rect_always_covers_the_label_and_border() {
+        let (w, h) = (1920, 1080);
+        // sweep selections (tiny to large, everywhere including the edges) and label sizes
+        for sx in [0, 1, 50, 900, 1700, 1850, 1915] {
+            for sy in [0, 1, 20, 60, 500, 1000, 1075] {
+                for sw in [4, 30, 75, 400] {
+                    for sh in [4, 30, 179, 600] {
+                        let sel = clamp(Rect { x: sx, y: sy, w: sw, h: sh }, w, h);
+                        let Some(sel) = sel else { continue };
+                        let dirty = dirty_rect(sel, w, h);
+                        assert!(contains(dirty, sel.inflate(2)), "border {sel:?}");
+                        for lw in [40, 100, 130, LABEL_MAX_W] {
+                            for lh in [16, 34, LABEL_MAX_H] {
+                                let (lx, ly) = label_position(sel, lw, lh, w, h);
+                                let label = Rect { x: lx, y: ly, w: lw, h: lh };
+                                assert!(contains(dirty, label), "label {label:?} outside {dirty:?} for {sel:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_rect_of_a_narrow_selection_reaches_past_its_right_edge() {
+        // the ghost case: a 5 px wide selection still carries a ~130 px wide label
+        let sel = Rect { x: 600, y: 300, w: 5, h: 5 };
+        assert!(dirty_rect(sel, 1920, 1080).right() >= 600 + 130);
     }
 }
