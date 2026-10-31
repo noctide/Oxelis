@@ -1,8 +1,9 @@
+mod ocr_win;
 mod overlay;
 
 use crate::bmp::write_bmp;
 use oxelis_ipc::{FrameHeader, PixelFormat, HEADER_LEN};
-use overlay::Outcome;
+use overlay::{OcrOptions, Outcome};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -25,16 +26,23 @@ struct Args {
     out: PathBuf,
     /// Also write the whole frozen frame here (development aid).
     dump_frame: Option<PathBuf>,
+    /// Recognize the selection with Windows OCR (`--no-ocr` turns it off).
+    ocr: bool,
+    /// OCR language tag, e.g. "en-US" or "zh-Hans-CN"; default: the user profile languages.
+    ocr_lang: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let (mut frame, mut out, mut dump_frame) = (None, None, None);
+    let (mut ocr, mut ocr_lang) = (true, None);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--frame" => frame = it.next(),
             "--out" => out = it.next().map(PathBuf::from),
             "--dump-frame" => dump_frame = it.next().map(PathBuf::from),
+            "--no-ocr" => ocr = false,
+            "--ocr-lang" => ocr_lang = it.next(),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -42,6 +50,8 @@ fn parse_args() -> Result<Args, String> {
         frame: frame.ok_or("missing --frame <mapping name>")?,
         out: out.unwrap_or_else(|| std::env::temp_dir().join("oxelis-selection.bmp")),
         dump_frame,
+        ocr,
+        ocr_lang,
     })
 }
 
@@ -108,10 +118,10 @@ fn select_region(args: &Args) -> Result<String, String> {
 }
 
 fn handle(header: &FrameHeader, pixels: &[u8], args: &Args) -> Result<String, String> {
-    match overlay::run(header, pixels, now_ms()) {
+    match overlay::run(header, pixels, now_ms(), OcrOptions { enabled: args.ocr, lang: args.ocr_lang.clone() }) {
         Outcome::Cancelled => Ok("cancelled".to_string()),
         Outcome::Failed(e) => Err(e),
-        Outcome::Selected { rect, bgra } => {
+        Outcome::Selected { rect, bgra, text } => {
             let sel = FrameHeader {
                 format: PixelFormat::Bgra8TopDown,
                 width: rect.w as u32,
@@ -124,10 +134,15 @@ fn handle(header: &FrameHeader, pixels: &[u8], args: &Args) -> Result<String, St
             };
             let f = File::create(&args.out).map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
             write_bmp(BufWriter::new(f), &sel, &bgra).map_err(|e| format!("cannot write BMP: {e}"))?;
-            Ok(format!(
+            let mut msg = format!(
                 "selected {}x{} at screen ({}, {}) -> {}",
                 rect.w, rect.h, sel.origin_x, sel.origin_y, args.out.display()
-            ))
+            );
+            if let Some(text) = text {
+                msg.push_str("\nrecognized text:\n");
+                msg.push_str(&text);
+            }
+            Ok(msg)
         }
     }
 }

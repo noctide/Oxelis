@@ -9,30 +9,60 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
-    DT_CENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
     SRCCOPY, TRANSPARENT, UpdateWindow,
 };
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
-    IDC_CROSS, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
+    IDC_ARROW, IDC_CROSS, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub enum Outcome {
     /// `bgra` is the selected region, tightly packed (`rect.w * 4` bytes per row).
-    Selected { rect: Rect, bgra: Vec<u8> },
+    /// `text` is the recognized text (layout preserved) when OCR ran and succeeded.
+    Selected { rect: Rect, bgra: Vec<u8>, text: Option<String> },
     Cancelled,
     Failed(String),
+}
+
+pub struct OcrOptions {
+    pub enabled: bool,
+    /// BCP-47 tag ("en-US", "zh-Hans-CN"); `None` = the user's profile languages.
+    pub lang: Option<String>,
+}
+
+/// Posted by the OCR thread; `lparam` carries a `Box<OcrPayload>`.
+const WM_OCR_DONE: u32 = WM_APP + 1;
+/// Lines of recognized text (or the error) and how long recognition took.
+type OcrPayload = (Result<Vec<String>, String>, u128);
+const CF_UNICODETEXT: u32 = 13;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Dimmed frame, crosshair, dragging.
+    Selecting,
+    /// Selection made, recognition running in the background.
+    Recognizing,
+    /// Recognized text shown next to the selection.
+    Result,
+}
+
+struct Chosen {
+    rect: Rect,
+    bgra: Vec<u8>,
 }
 
 const ACCENT: u32 = rgb(0x4C, 0x8D, 0xFF);
@@ -63,14 +93,27 @@ struct State {
     orig: Dib,
     dim: Dib,
     font: HFONT,
+    mono: HFONT,
     accent: HBRUSH,
     label_bg: HBRUSH,
+    /// Guide-line colors: a dark band with a white center is visible on any background.
+    dark: HBRUSH,
+    white: HBRUSH,
+    /// Cursor in frame coordinates (we hide the system cursor and draw our own crosshair).
+    cursor: (i32, i32),
     /// Anchor and current point while the button is held.
     drag: Option<((i32, i32), (i32, i32))>,
     /// Selection as last invalidated, so the next move repaints both old and new areas.
     shown: Option<Rect>,
     activated: bool,
     outcome: Option<Outcome>,
+    phase: Phase,
+    ocr: OcrOptions,
+    chosen: Option<Chosen>,
+    /// `None` until recognition has finished; then the lines (or the error) and the time taken.
+    text: Option<OcrPayload>,
+    /// Short feedback such as "copied", shown in the panel.
+    notice: Option<&'static str>,
 }
 
 thread_local! {
@@ -82,6 +125,8 @@ thread_local! {
 enum Action {
     None,
     Close,
+    /// Redraw the whole window.
+    Repaint,
 }
 
 unsafe fn make_dib(screen: HDC, w: i32, h: i32) -> Option<Dib> {
@@ -113,7 +158,7 @@ unsafe fn free_dib(d: &Dib) {
 }
 
 /// Runs the overlay until the user selects, cancels or something fails.
-pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64) -> Outcome {
+pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions) -> Outcome {
     unsafe {
         let (w, h) = (header.width as i32, header.height as i32);
         let screen = GetDC(null_mut());
@@ -140,6 +185,11 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64) -> Outcome {
             -18, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
             face.as_ptr(),
         );
+        let mono_face = wide("Consolas");
+        let mono = CreateFontW(
+            -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
+            mono_face.as_ptr(),
+        );
         let state = State {
             width: w,
             height: h,
@@ -147,12 +197,21 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64) -> Outcome {
             orig,
             dim,
             font,
+            mono,
             accent: CreateSolidBrush(ACCENT),
             label_bg: CreateSolidBrush(LABEL_BG),
+            dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
+            white: CreateSolidBrush(WHITE),
+            cursor: (0, 0),
             drag: None,
             shown: None,
             activated: false,
             outcome: None,
+            phase: Phase::Selecting,
+            ocr,
+            chosen: None,
+            text: None,
+            notice: None,
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
@@ -163,8 +222,11 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64) -> Outcome {
                 free_dib(&st.orig);
                 free_dib(&st.dim);
                 DeleteObject(st.font);
+                DeleteObject(st.mono);
                 DeleteObject(st.accent);
                 DeleteObject(st.label_bg);
+                DeleteObject(st.dark);
+                DeleteObject(st.white);
             }
         });
         outcome
@@ -200,6 +262,14 @@ unsafe fn show(header: &FrameHeader, spawned_ms: u64) -> Outcome {
     if hwnd.is_null() {
         return Outcome::Failed("CreateWindowExW failed".into());
     }
+    let mut pt = POINT { x: 0, y: 0 };
+    if GetCursorPos(&mut pt) != 0 {
+        STATE.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                st.cursor = (pt.x - header.origin_x, pt.y - header.origin_y);
+            }
+        });
+    }
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd); // paints synchronously, so the timing below is "on screen"
     SetForegroundWindow(hwnd);
@@ -232,6 +302,25 @@ fn to_rect(r: Rect) -> RECT {
     RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
 }
 
+fn selecting() -> bool {
+    STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.phase == Phase::Selecting))
+}
+
+/// The result to hand back when the overlay closes now: the selection (with whatever text has been
+/// recognized so far) if one was made, otherwise "cancelled".
+fn outcome_now(st: &mut State) -> Outcome {
+    match st.chosen.take() {
+        Some(c) => {
+            let text = match &st.text {
+                Some((Ok(lines), _)) if !lines.is_empty() => Some(lines.join("\n")),
+                _ => None,
+            };
+            Outcome::Selected { rect: c.rect, bgra: c.bgra, text }
+        }
+        None => Outcome::Cancelled,
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1, // we paint every pixel ourselves
@@ -240,7 +329,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_SETCURSOR => {
-            SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+            if selecting() {
+                SetCursor(null_mut()); // hidden: the crosshair is drawn by us, with contrast
+            } else {
+                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            }
             1
         }
         WM_ACTIVATE => {
@@ -252,7 +345,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     st.activated = true;
                     Action::None
                 } else if st.activated && st.outcome.is_none() {
-                    st.outcome = Some(Outcome::Cancelled); // user switched away
+                    st.outcome = Some(outcome_now(st)); // user switched away
                     Action::Close
                 } else {
                     Action::None
@@ -263,7 +356,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN if selecting() => {
             let p = lparam_xy(lparam);
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
@@ -274,32 +367,47 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             InvalidateRect(hwnd, null(), 0); // the hint text goes away
             0
         }
-        WM_MOUSEMOVE => {
+        WM_MOUSEMOVE if selecting() => {
             let p = lparam_xy(lparam);
             let dirty = STATE.with(|s| {
                 let mut b = s.borrow_mut();
-                let st = b.as_mut()?;
-                let (anchor, _) = st.drag?;
-                st.drag = Some((anchor, p));
-                let now = select::clamp(select::normalize(anchor, p), st.width, st.height);
-                // repaint everything the old and the new selection can have drawn (border + label)
-                let w = st.width;
-                let area = match (st.shown, now) {
-                    (Some(a), Some(b)) => Some(select::dirty_rect(a, w).union(&select::dirty_rect(b, w))),
-                    (Some(a), None) => Some(select::dirty_rect(a, w)),
-                    (None, Some(b)) => Some(select::dirty_rect(b, w)),
-                    (None, None) => None,
-                };
-                st.shown = now;
-                area
+                let Some(st) = b.as_mut() else { return Vec::new() };
+                let (w, h) = (st.width, st.height);
+                let old = std::mem::replace(&mut st.cursor, p);
+                let mut out = Vec::new();
+                match st.drag {
+                    Some((anchor, _)) => {
+                        st.drag = Some((anchor, p));
+                        let now = select::clamp(select::normalize(anchor, p), w, h);
+                        // repaint everything the old and the new selection can have drawn
+                        match (st.shown, now) {
+                            (Some(a), Some(b)) => {
+                                out.push(select::dirty_rect(a, w));
+                                out.push(select::dirty_rect(b, w));
+                            }
+                            (Some(a), None) => out.push(select::dirty_rect(a, w)),
+                            (None, Some(b)) => out.push(select::dirty_rect(b, w)),
+                            (None, None) => {}
+                        }
+                        st.shown = now;
+                        out.push(select::arms_rect(old));
+                        out.push(select::arms_rect(p));
+                    }
+                    None => {
+                        out.extend(select::crosshair_dirty(old, w, h));
+                        out.extend(select::crosshair_dirty(p, w, h));
+                    }
+                }
+                out
             });
-            if let Some(a) = dirty {
-                let r = to_rect(a);
-                InvalidateRect(hwnd, &r, 0);
+            for r in dirty {
+                let rc = to_rect(r);
+                InvalidateRect(hwnd, &rc, 0);
             }
             0
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONUP if selecting() => {
+            let hwnd_val = hwnd as isize;
             let action = STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return Action::None };
@@ -308,12 +416,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     Some(r) if r.w >= MIN_SELECTION && r.h >= MIN_SELECTION => {
                         let total = st.width as usize * 4 * st.height as usize;
                         let all = std::slice::from_raw_parts(st.orig.bits, total);
-                        st.outcome = Some(Outcome::Selected { rect: r, bgra: select::crop(all, st.width as usize * 4, r) });
-                        Action::Close
+                        let bgra = select::crop(all, st.width as usize * 4, r);
+                        if st.ocr.enabled {
+                            // keep the overlay open: recognize in the background, show the text here
+                            spawn_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone());
+                            st.chosen = Some(Chosen { rect: r, bgra });
+                            st.phase = Phase::Recognizing;
+                            st.shown = None;
+                            Action::Repaint
+                        } else {
+                            st.outcome = Some(Outcome::Selected { rect: r, bgra, text: None });
+                            Action::Close
+                        }
                     }
                     _ => {
                         st.shown = None; // a plain click: keep the overlay open
-                        Action::None
+                        Action::Repaint
                     }
                 }
             });
@@ -322,18 +440,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Action::Close => {
                     DestroyWindow(hwnd);
                 }
-                Action::None => {
+                Action::Repaint => {
                     InvalidateRect(hwnd, null(), 0);
                 }
+                Action::None => {}
             }
+            0
+        }
+        WM_OCR_DONE => {
+            // SAFETY: lparam is the pointer `spawn_ocr` leaked with Box::into_raw, delivered once.
+            let payload = Box::from_raw(lparam as *mut OcrPayload);
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    println!("ocr finished in {} ms", payload.1);
+                    st.text = Some(*payload);
+                    st.phase = Phase::Result;
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_RBUTTONUP => {
             cancel(hwnd);
             0
         }
-        WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
-            cancel(hwnd);
+        WM_KEYDOWN => {
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            on_key(hwnd, wparam as u16, ctrl);
             0
         }
         WM_DESTROY => {
@@ -344,13 +477,84 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
+    unsafe {
+        if key == VK_ESCAPE {
+            cancel(hwnd);
+        } else if key == b'C' as u16 && ctrl {
+            copy_result(hwnd);
+        } else if key == VK_RETURN && copy_result(hwnd) {
+            cancel(hwnd);
+        }
+    }
+}
+
+/// Closes the overlay; returns the selection (with any recognized text) if there is one.
 unsafe fn cancel(hwnd: HWND) {
     STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
-            st.outcome.get_or_insert(Outcome::Cancelled);
+            if st.outcome.is_none() {
+                st.outcome = Some(outcome_now(st));
+            }
         }
     });
     DestroyWindow(hwnd);
+}
+
+/// Copies the recognized text to the clipboard. `true` if there was text and it was copied.
+unsafe fn copy_result(hwnd: HWND) -> bool {
+    let text = STATE.with(|s| match s.borrow().as_ref().and_then(|st| st.text.as_ref()) {
+        Some((Ok(lines), _)) if !lines.is_empty() => Some(lines.join("\r\n")),
+        _ => None,
+    });
+    let Some(text) = text else { return false };
+    let ok = copy_text(hwnd, &text);
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.notice = Some(if ok { "已复制到剪贴板" } else { "复制失败" });
+        }
+    });
+    InvalidateRect(hwnd, null(), 0);
+    ok
+}
+
+unsafe fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    if OpenClipboard(hwnd) == 0 {
+        return false;
+    }
+    EmptyClipboard();
+    let mem = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+    let mut ok = false;
+    if !mem.is_null() {
+        let dst = GlobalLock(mem) as *mut u16;
+        if !dst.is_null() {
+            copy_nonoverlapping(units.as_ptr(), dst, units.len());
+            GlobalUnlock(mem);
+            ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null(); // the clipboard owns `mem` on success
+        }
+        if !ok {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+    ok
+}
+
+/// Runs recognition off the UI thread (the overlay must stay responsive) and posts the result back.
+fn spawn_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>) {
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let lines = super::ocr_win::recognize(&bgra, w as usize, h as usize, lang.as_deref())
+            .map(|words| crate::ocr::layout(&words));
+        let raw = Box::into_raw(Box::new((lines, started.elapsed().as_millis())));
+        // SAFETY: plain message post; if the window is already gone, take the allocation back.
+        unsafe {
+            if PostMessageW(hwnd as HWND, WM_OCR_DONE, 0, raw as LPARAM) == 0 {
+                drop(Box::from_raw(raw));
+            }
+        }
+    });
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -369,19 +573,35 @@ unsafe fn paint(hwnd: HWND) {
             SetViewportOrgEx(mem, -pr.left, -pr.top, null_mut());
 
             BitBlt(mem, pr.left, pr.top, pw, ph, st.dim.dc, pr.left, pr.top, SRCCOPY);
-            let selection = st.drag.and_then(|(a, c)| select::clamp(select::normalize(a, c), st.width, st.height));
-            match selection {
-                Some(sel) => {
-                    BitBlt(mem, sel.x, sel.y, sel.w, sel.h, st.orig.dc, sel.x, sel.y, SRCCOPY);
-                    // border drawn just outside the selection so its pixels stay untouched
-                    FrameRect(mem, &to_rect(sel.inflate(1)), st.accent);
-                    FrameRect(mem, &to_rect(sel.inflate(2)), st.accent);
-                    draw_label(mem, st, &select::label_text(sel, st.origin), Some(sel));
+            let reveal = |sel: Rect| {
+                BitBlt(mem, sel.x, sel.y, sel.w, sel.h, st.orig.dc, sel.x, sel.y, SRCCOPY);
+                // border drawn just outside the selection so its pixels stay untouched
+                FrameRect(mem, &to_rect(sel.inflate(1)), st.accent);
+                FrameRect(mem, &to_rect(sel.inflate(2)), st.accent);
+            };
+            match st.phase {
+                Phase::Selecting => {
+                    let selection =
+                        st.drag.and_then(|(a, c)| select::clamp(select::normalize(a, c), st.width, st.height));
+                    match selection {
+                        Some(sel) => {
+                            reveal(sel);
+                            draw_label(mem, st, &select::label_text(sel, st.origin), Some(sel));
+                        }
+                        None if st.drag.is_none() => {
+                            draw_label(mem, st, "拖动鼠标选择区域   ·   Esc 或右键取消", None);
+                        }
+                        None => {}
+                    }
+                    draw_crosshair(mem, st);
                 }
-                None if st.drag.is_none() => {
-                    draw_label(mem, st, "拖动鼠标选择区域   ·   Esc 或右键取消", None);
+                Phase::Recognizing | Phase::Result => {
+                    if let Some(c) = &st.chosen {
+                        reveal(c.rect);
+                        draw_label(mem, st, &select::label_text(c.rect, st.origin), Some(c.rect));
+                        draw_panel(mem, st, c.rect);
+                    }
                 }
-                None => {}
             }
 
             BitBlt(hdc, pr.left, pr.top, pw, ph, mem, pr.left, pr.top, SRCCOPY);
@@ -393,25 +613,142 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
-/// A small dark box with white text: next to the selection, or centered near the top when
-/// there is no selection yet. The text may have several lines.
-unsafe fn draw_label(dc: HDC, st: &State, text: &str, sel: Option<Rect>) {
+unsafe fn text_size(dc: HDC, text: &str) -> (i32, i32) {
+    let w = wide(text);
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    DrawTextW(dc, w.as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_EXPANDTABS);
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// The recognized text, in a panel next to the selection (below it, or above, or over its top).
+unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
+    let ready = matches!(&st.text, Some((Ok(l), _)) if !l.is_empty());
+    let mut body: Vec<String> = match &st.text {
+        None => vec!["识别中…".to_string()],
+        Some((Ok(l), _)) if l.is_empty() => vec!["（没有识别到文字）".to_string()],
+        Some((Ok(l), _)) => l.clone(),
+        Some((Err(e), _)) => vec![format!("识别失败：{e}")],
+    };
+    let hint = match (st.notice, ready) {
+        (Some(n), _) => n,
+        (None, true) => "Ctrl+C 复制   Enter 复制并关闭   Esc 关闭",
+        (None, false) => "Esc 关闭",
+    };
+
+    let old = SelectObject(dc, st.mono);
+    let line_h = text_size(dc, "Ag").1.max(14) + 2;
+    let max_lines = (((st.height - 160) / line_h).max(3)) as usize;
+    if body.len() > max_lines {
+        let total = body.len();
+        body.truncate(max_lines - 1);
+        body.push(format!("…（共 {total} 行，已截断）"));
+    }
+    let body_w = body.iter().map(|l| text_size(dc, l).0).max().unwrap_or(0);
+    SelectObject(dc, st.font);
+    let (hint_w, hint_h) = text_size(dc, hint);
+
+    let pw = (body_w.max(hint_w) + 28).clamp(200, st.width - 20);
+    let ph = hint_h + 8 + body.len() as i32 * line_h + 22;
+    let x = sel.x.clamp(10, (st.width - pw - 10).max(10));
+    let y = if sel.bottom() + 12 + ph <= st.height - 10 {
+        sel.bottom() + 12
+    } else if sel.y - 12 - ph >= 10 {
+        sel.y - 12 - ph
+    } else {
+        (st.height - ph - 10).max(10) // no room on either side: overlay the selection
+    };
+    let panel = Rect { x, y, w: pw, h: ph };
+    FillRect(dc, &to_rect(panel), st.label_bg);
+    FrameRect(dc, &to_rect(panel), st.accent);
+
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    let wh = wide(hint);
+    let mut hr = RECT { left: x + 14, top: y + 8, right: x + pw - 14, bottom: y + 8 + hint_h };
+    DrawTextW(dc, wh.as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(dc, st.mono);
+    SetTextColor(dc, WHITE);
+    let top = y + 8 + hint_h + 8;
+    for (i, line) in body.iter().enumerate() {
+        let wl = wide(line);
+        let ly = top + i as i32 * line_h;
+        let mut lr = RECT { left: x + 14, top: ly, right: x + pw - 14, bottom: ly + line_h };
+        DrawTextW(dc, wl.as_ptr(), -1, &mut lr, DT_SINGLELINE | DT_NOPREFIX | DT_EXPANDTABS);
+    }
+    SelectObject(dc, old);
+}
+
+/// Measures a (possibly multi-line) label and returns `(text, width, height)` including padding.
+unsafe fn measure_label(dc: HDC, st: &State, text: &str, max: (i32, i32)) -> (Vec<u16>, i32, i32) {
     let old_font = SelectObject(dc, st.font);
     let wtext = wide(text);
     let mut measure = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     DrawTextW(dc, wtext.as_ptr(), -1, &mut measure, DT_CALCRECT);
-    // Never exceed the sizes `select::dirty_rect` repaints, whatever the font measured: an oversize
-    // label would leave a ghost behind when the selection moves (the text is clipped instead).
-    let lw = (measure.right - measure.left + 20).min(select::LABEL_MAX_W);
-    let lh = (measure.bottom - measure.top + 10).min(select::LABEL_MAX_H);
-    let (x, y) = match sel {
-        Some(sel) => select::label_position(sel, lw, lh, st.width, st.height),
-        None => ((st.width - lw) / 2, 48),
-    };
+    SelectObject(dc, old_font);
+    // Never exceed the sizes the repaint areas assume, whatever the font measured: an oversize
+    // label would leave a ghost behind when it moves (the text is clipped instead).
+    let lw = (measure.right - measure.left + 20).min(max.0);
+    let lh = (measure.bottom - measure.top + 10).min(max.1);
+    (wtext, lw, lh)
+}
+
+unsafe fn paint_label(dc: HDC, st: &State, wtext: &[u16], x: i32, y: i32, lw: i32, lh: i32) {
+    let old_font = SelectObject(dc, st.font);
     FillRect(dc, &RECT { left: x, top: y, right: x + lw, bottom: y + lh }, st.label_bg);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, WHITE);
     let mut r = RECT { left: x + 10, top: y + 5, right: x + lw - 10, bottom: y + lh - 5 };
     DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_CENTER);
     SelectObject(dc, old_font);
+}
+
+/// A small dark box with white text: next to the selection, or centered near the top when
+/// there is no selection yet. The text may have several lines.
+unsafe fn draw_label(dc: HDC, st: &State, text: &str, sel: Option<Rect>) {
+    let (wtext, lw, lh) = measure_label(dc, st, text, (select::LABEL_MAX_W, select::LABEL_MAX_H));
+    let (x, y) = match sel {
+        Some(sel) => select::label_position(sel, lw, lh, st.width, st.height),
+        None => ((st.width - lw) / 2, 48),
+    };
+    paint_label(dc, st, &wtext, x, y, lw, lh);
+}
+
+unsafe fn hline(dc: HDC, st: &State, x0: i32, x1: i32, y: i32) {
+    if x1 > x0 {
+        FillRect(dc, &RECT { left: x0, top: y - 1, right: x1, bottom: y + 2 }, st.dark);
+        FillRect(dc, &RECT { left: x0, top: y, right: x1, bottom: y + 1 }, st.white);
+    }
+}
+
+unsafe fn vline(dc: HDC, st: &State, x: i32, y0: i32, y1: i32) {
+    if y1 > y0 {
+        FillRect(dc, &RECT { left: x - 1, top: y0, right: x + 2, bottom: y1 }, st.dark);
+        FillRect(dc, &RECT { left: x, top: y0, right: x + 1, bottom: y1 }, st.white);
+    }
+}
+
+/// Crosshair with a dark band around a white center line, so it shows on dark and light content
+/// alike (the system cursor is a thin black line and disappears on the dimmed picture).
+/// Before a drag: guide lines across the whole screen plus a coordinate tag.
+/// During a drag: short arms at the cursor only, so the selection stays readable.
+unsafe fn draw_crosshair(dc: HDC, st: &State) {
+    let (cx, cy) = st.cursor;
+    let gap = 4; // leave the pixel under the cursor visible
+    if st.drag.is_none() {
+        hline(dc, st, 0, cx - gap, cy);
+        hline(dc, st, cx + gap + 1, st.width, cy);
+        vline(dc, st, cx, 0, cy - gap);
+        vline(dc, st, cx, cy + gap + 1, st.height);
+        let text = format!("{}, {}", st.origin.0 + cx, st.origin.1 + cy);
+        let (wtext, tw, th) = measure_label(dc, st, &text, (select::TAG_MAX_W, select::TAG_MAX_H));
+        let (tx, ty) = select::tag_position((cx, cy), tw, th, st.width, st.height);
+        paint_label(dc, st, &wtext, tx, ty, tw, th);
+    } else {
+        let a = select::ARM;
+        hline(dc, st, cx - a, cx - gap, cy);
+        hline(dc, st, cx + gap + 1, cx + a + 1, cy);
+        vline(dc, st, cx, cy - a, cy - gap);
+        vline(dc, st, cx, cy + gap + 1, cy + a + 1);
+    }
 }

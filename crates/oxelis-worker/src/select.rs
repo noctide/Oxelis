@@ -102,6 +102,42 @@ pub fn dirty_rect(sel: Rect, width: i32) -> Rect {
     body.union(&above).union(&inside)
 }
 
+/// Bounds of the small coordinate tag that follows the cursor (the real tag is smaller).
+pub const TAG_MAX_W: i32 = 200;
+pub const TAG_MAX_H: i32 = 40;
+const TAG_OFFSET: i32 = 16;
+/// Half-length of the short arms drawn at the cursor while a selection is being dragged.
+pub const ARM: i32 = 14;
+
+/// Top-left of the cursor's coordinate tag: down-right of the cursor, flipped to the other
+/// side when it would leave the screen.
+pub fn tag_position(cursor: (i32, i32), tw: i32, th: i32, width: i32, height: i32) -> (i32, i32) {
+    let x = if cursor.0 + TAG_OFFSET + tw > width { cursor.0 - TAG_OFFSET - tw } else { cursor.0 + TAG_OFFSET };
+    let y = if cursor.1 + TAG_OFFSET + th > height { cursor.1 - TAG_OFFSET - th } else { cursor.1 + TAG_OFFSET };
+    (x.max(0), y.max(0))
+}
+
+/// Everything the full crosshair (two guide lines and the tag) can have painted for a cursor
+/// position. Repainting the old and the new set on every move leaves nothing behind.
+pub fn crosshair_dirty(cursor: (i32, i32), width: i32, height: i32) -> [Rect; 3] {
+    let (cx, cy) = cursor;
+    [
+        Rect { x: cx - 2, y: 0, w: 5, h: height },
+        Rect { x: 0, y: cy - 2, w: width, h: 5 },
+        Rect {
+            x: cx - TAG_OFFSET - TAG_MAX_W,
+            y: cy - TAG_OFFSET - TAG_MAX_H,
+            w: 2 * (TAG_OFFSET + TAG_MAX_W),
+            h: 2 * (TAG_OFFSET + TAG_MAX_H),
+        },
+    ]
+}
+
+/// Area touched by the short arms drawn at the cursor during a drag.
+pub fn arms_rect(cursor: (i32, i32)) -> Rect {
+    Rect { x: cursor.0 - ARM - 2, y: cursor.1 - ARM - 2, w: 2 * (ARM + 2) + 1, h: 2 * (ARM + 2) + 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +273,42 @@ mod tests {
         let text = label_text(Rect { x: 0, y: 0, w: 15360, h: 8640 }, (-15360, -8640));
         let widest = text.lines().map(|l| l.chars().count()).max().unwrap() as i32;
         assert!(widest * 10 + 20 <= LABEL_MAX_W, "{widest} glyphs");
+    }
+
+    #[test]
+    fn tag_sits_down_right_of_the_cursor_and_flips_at_the_edges() {
+        assert_eq!(tag_position((100, 100), 80, 24, 1920, 1080), (116, 116));
+        assert_eq!(tag_position((1900, 100), 80, 24, 1920, 1080), (1804, 116)); // flipped left
+        assert_eq!(tag_position((100, 1070), 80, 24, 1920, 1080), (116, 1030)); // flipped up
+        assert_eq!(tag_position((5, 5), 80, 24, 1920, 1080), (21, 21));
+    }
+
+    #[test]
+    fn crosshair_dirty_covers_the_guide_lines_and_the_tag_everywhere() {
+        let (w, h) = (1920, 1080);
+        for cx in [0, 1, 16, 960, 1700, 1904, 1919] {
+            for cy in [0, 1, 16, 540, 1000, 1064, 1079] {
+                let zones = crosshair_dirty((cx, cy), w, h);
+                let inside = |r: Rect| zones.iter().any(|z| contains(*z, r));
+                // 3 px wide guide lines (dark band) across the whole screen
+                assert!(inside(Rect { x: cx - 1, y: 0, w: 3, h }), "vertical line at {cx},{cy}");
+                assert!(inside(Rect { x: 0, y: cy - 1, w, h: 3 }), "horizontal line at {cx},{cy}");
+                for tw in [40, 100, TAG_MAX_W] {
+                    for th in [16, 30, TAG_MAX_H] {
+                        let (tx, ty) = tag_position((cx, cy), tw, th, w, h);
+                        // the tag is clamped to the screen, so test the part that is on screen
+                        let tag = Rect { x: tx, y: ty, w: tw, h: th };
+                        assert!(inside(tag), "tag {tag:?} for cursor {cx},{cy}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arms_rect_covers_the_short_arms_with_their_dark_band() {
+        let r = arms_rect((500, 400));
+        assert!(contains(r, Rect { x: 500 - ARM - 1, y: 400 - 1, w: 2 * ARM + 3, h: 3 }));
+        assert!(contains(r, Rect { x: 500 - 1, y: 400 - ARM - 1, w: 3, h: 2 * ARM + 3 }));
     }
 }

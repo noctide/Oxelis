@@ -1,0 +1,73 @@
+//! Windows.Media.Ocr (the OCR that ships with Windows): no model files, no extra memory to load.
+//! Measured on the sample set: fast (tens to hundreds of ms) and good for English UI text,
+//! weak on code symbols and on Chinese (docs/design.md, section 21).
+use crate::ocr::{downscale, Word};
+use windows::core::HSTRING;
+use windows::Globalization::Language;
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Storage::Streams::DataWriter;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+fn err<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> String + '_ {
+    move |e| format!("{what}: {e}")
+}
+
+/// Recognizes `bgra` (tightly packed, `w * h * 4` bytes). `lang` is a BCP-47 tag such as
+/// "en-US" or "zh-Hans-CN"; `None` uses the languages of the user profile.
+/// Word boxes are returned in the coordinates of the input image.
+pub fn recognize(bgra: &[u8], w: usize, h: usize, lang: Option<&str>) -> Result<Vec<Word>, String> {
+    unsafe {
+        // The worker thread has no COM apartment yet. "Already initialized" is fine.
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    let engine = match lang {
+        Some(tag) => {
+            let language = Language::CreateLanguage(&HSTRING::from(tag)).map_err(err("invalid language tag"))?;
+            OcrEngine::TryCreateFromLanguage(&language)
+                .map_err(|e| format!("no OCR engine for '{tag}' (is the language pack installed?): {e}"))?
+        }
+        None => OcrEngine::TryCreateFromUserProfileLanguages()
+            .map_err(|e| format!("no OCR engine for the user's languages (install an OCR language pack): {e}"))?,
+    };
+
+    // The engine refuses images above a maximum side length; shrink by an integer factor if needed.
+    let max = OcrEngine::MaxImageDimension().map_err(err("MaxImageDimension"))? as usize;
+    let factor = w.max(h).div_ceil(max.max(1)).max(1);
+    let (pixels, sw, sh) = downscale(bgra, w, h, factor);
+
+    let writer = DataWriter::new().map_err(err("DataWriter"))?;
+    writer.WriteBytes(&pixels).map_err(err("WriteBytes"))?;
+    let buffer = writer.DetachBuffer().map_err(err("DetachBuffer"))?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Bgra8,
+        sw as i32,
+        sh as i32,
+        BitmapAlphaMode::Ignore,
+    )
+    .map_err(err("SoftwareBitmap"))?;
+
+    let result = engine
+        .RecognizeAsync(&bitmap)
+        .map_err(err("RecognizeAsync"))?
+        .join()
+        .map_err(err("recognition"))?;
+
+    let scale = factor as f32;
+    let mut words = Vec::new();
+    for line in result.Lines().map_err(err("Lines"))? {
+        for word in line.Words().map_err(err("Words"))? {
+            let r = word.BoundingRect().map_err(err("BoundingRect"))?;
+            words.push(Word {
+                text: word.Text().map_err(err("Text"))?.to_string(),
+                x: r.X * scale,
+                y: r.Y * scale,
+                w: r.Width * scale,
+                h: r.Height * scale,
+            });
+        }
+    }
+    Ok(words)
+}

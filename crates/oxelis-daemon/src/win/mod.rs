@@ -46,6 +46,8 @@ const DELAY_MS: u64 = 3000;
 static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_SPEC: OnceLock<String> = OnceLock::new();
+/// Options the daemon forwards to every worker it starts (OCR language, OCR off).
+static WORKER_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// The hotkey that actually registered ("" = none). Used for the tray tooltip and autostart.
 fn registered_hotkey() -> Option<&'static str> {
@@ -57,14 +59,23 @@ fn registered_hotkey() -> Option<&'static str> {
 unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
     let mut explicit = None;
     let mut allow_alt = false;
+    let mut worker_args: Vec<String> = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hotkey" => explicit = it.next(),
             "--allow-alt" => allow_alt = true,
+            "--no-ocr" => worker_args.push(a),
+            "--ocr-lang" => {
+                if let Some(tag) = it.next() {
+                    worker_args.push(a);
+                    worker_args.push(tag);
+                }
+            }
             other => eprintln!("ignoring unknown argument: {other}"),
         }
     }
+    WORKER_ARGS.set(worker_args).ok();
     let plan = hotkey::plan(explicit.as_deref(), allow_alt);
     for note in &plan.notes {
         eprintln!("note: {note}");
@@ -232,7 +243,8 @@ fn capture_and_dispatch() {
             return;
         }
     };
-    match std::process::Command::new(&worker).arg("--frame").arg(&name).spawn() {
+    let extra = WORKER_ARGS.get().map(Vec::as_slice).unwrap_or(&[]);
+    match std::process::Command::new(&worker).arg("--frame").arg(&name).args(extra).spawn() {
         Ok(mut child) => {
             println!("captured {w}x{h} in {capture_ms} ms -> worker pid {}", child.id());
             // We just handled the hotkey, so we hold the foreground right; pass it on, otherwise

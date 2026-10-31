@@ -5,6 +5,8 @@
 #[cfg(any(windows, test))]
 mod bmp;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod ocr;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod select;
 
 #[cfg(windows)]
