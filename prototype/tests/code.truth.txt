@@ -1,0 +1,13 @@
+fn main() {
+    let items = vec![1, 2, 3];
+    for item in items.iter() {
+        if *item % 2 == 0 {
+            println!("even: {}", item);
+        } else {
+            // odd numbers are skipped
+            continue;
+        }
+    }
+    let total: i32 = items.iter().sum();
+    println!("total = {}", total);
+}
