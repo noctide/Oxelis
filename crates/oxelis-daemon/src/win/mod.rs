@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
     TranslateMessage, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
@@ -235,6 +235,9 @@ fn capture_and_dispatch() {
     match std::process::Command::new(&worker).arg("--frame").arg(&name).spawn() {
         Ok(mut child) => {
             println!("captured {w}x{h} in {capture_ms} ms -> worker pid {}", child.id());
+            // We just handled the hotkey, so we hold the foreground right; pass it on, otherwise
+            // the overlay could not take keyboard focus and Esc would do nothing.
+            unsafe { AllowSetForegroundWindow(child.id()) };
             // Hold the section until the worker is done with it, then release it.
             std::thread::spawn(move || {
                 let _ = child.wait();

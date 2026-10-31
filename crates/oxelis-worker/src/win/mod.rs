@@ -1,0 +1,133 @@
+mod overlay;
+
+use crate::bmp::write_bmp;
+use oxelis_ipc::{FrameHeader, PixelFormat, HEADER_LEN};
+use overlay::Outcome;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+use windows_sys::Win32::System::Memory::{
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct Args {
+    frame: String,
+    /// Where the selected region is written (development aid until OCR consumes it directly).
+    out: PathBuf,
+    /// Also write the whole frozen frame here (development aid).
+    dump_frame: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let (mut frame, mut out, mut dump_frame) = (None, None, None);
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--frame" => frame = it.next(),
+            "--out" => out = it.next().map(PathBuf::from),
+            "--dump-frame" => dump_frame = it.next().map(PathBuf::from),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Args {
+        frame: frame.ok_or("missing --frame <mapping name>")?,
+        out: out.unwrap_or_else(|| std::env::temp_dir().join("oxelis-selection.bmp")),
+        dump_frame,
+    })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+pub fn run() -> i32 {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("oxelis-worker: {e}");
+            return 2;
+        }
+    };
+    // Same coordinate space as the daemon's capture: physical pixels.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    match select_region(&args) {
+        Ok(msg) => {
+            println!("{msg}");
+            0
+        }
+        Err(e) => {
+            eprintln!("oxelis-worker: {e}");
+            1
+        }
+    }
+}
+
+fn select_region(args: &Args) -> Result<String, String> {
+    unsafe {
+        let name = wide(&args.frame);
+        let mapping = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+        if mapping.is_null() {
+            return Err(format!("OpenFileMappingW failed (error {})", GetLastError()));
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        if view.Value.is_null() {
+            let err = GetLastError();
+            CloseHandle(mapping);
+            return Err(format!("MapViewOfFile failed (error {err})"));
+        }
+        let base = view.Value as *const u8;
+
+        // Learn the geometry from the fixed-size prefix, then view the whole section.
+        let result = FrameHeader::decode_header(std::slice::from_raw_parts(base, HEADER_LEN))
+            .map_err(|e| e.to_string())
+            .and_then(|header| {
+                let all = std::slice::from_raw_parts(base, header.total_len() as usize);
+                let pixels = &all[HEADER_LEN..];
+                if let Some(path) = &args.dump_frame {
+                    let f = File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+                    write_bmp(BufWriter::new(f), &header, pixels).map_err(|e| e.to_string())?;
+                }
+                handle(&header, pixels, args)
+            });
+
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+        result
+    }
+}
+
+fn handle(header: &FrameHeader, pixels: &[u8], args: &Args) -> Result<String, String> {
+    match overlay::run(header, pixels, now_ms()) {
+        Outcome::Cancelled => Ok("cancelled".to_string()),
+        Outcome::Failed(e) => Err(e),
+        Outcome::Selected { rect, bgra } => {
+            let sel = FrameHeader {
+                format: PixelFormat::Bgra8TopDown,
+                width: rect.w as u32,
+                height: rect.h as u32,
+                stride: rect.w as u32 * 4,
+                origin_x: header.origin_x + rect.x,
+                origin_y: header.origin_y + rect.y,
+                captured_at_unix_ms: header.captured_at_unix_ms,
+                pixel_len: bgra.len() as u64,
+            };
+            let f = File::create(&args.out).map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
+            write_bmp(BufWriter::new(f), &sel, &bgra).map_err(|e| format!("cannot write BMP: {e}"))?;
+            Ok(format!(
+                "selected {}x{} at screen ({}, {}) -> {}",
+                rect.w, rect.h, sel.origin_x, sel.origin_y, args.out.display()
+            ))
+        }
+    }
+}

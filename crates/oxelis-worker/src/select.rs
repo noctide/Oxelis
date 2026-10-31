@@ -1,0 +1,152 @@
+//! Platform-independent logic for the region-selection overlay: everything that can be wrong
+//! without a screen is here, so it can be unit-tested anywhere.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+    /// Smallest rectangle containing both.
+    pub fn union(&self, o: &Rect) -> Rect {
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        Rect { x, y, w: self.right().max(o.right()) - x, h: self.bottom().max(o.bottom()) - y }
+    }
+    pub fn inflate(&self, d: i32) -> Rect {
+        Rect { x: self.x - d, y: self.y - d, w: self.w + 2 * d, h: self.h + 2 * d }
+    }
+}
+
+/// Rectangle spanned by two corner points, whichever direction the user dragged.
+pub fn normalize(a: (i32, i32), b: (i32, i32)) -> Rect {
+    Rect { x: a.0.min(b.0), y: a.1.min(b.1), w: (a.0 - b.0).abs(), h: (a.1 - b.1).abs() }
+}
+
+/// Clips to the frame `[0,width) x [0,height)`. `None` if nothing is left.
+pub fn clamp(r: Rect, width: i32, height: i32) -> Option<Rect> {
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = r.right().min(width);
+    let y1 = r.bottom().min(height);
+    (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// Halves the brightness of BGRA pixels in place and forces alpha opaque.
+/// One shift-and-mask per pixel; ~2 M pixels take a couple of milliseconds.
+pub fn dim_pixels(bgra: &mut [u8]) {
+    for px in bgra.chunks_exact_mut(4) {
+        let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+        let d = ((v >> 1) & 0x7F7F_7F7F) | 0xFF00_0000;
+        px.copy_from_slice(&d.to_le_bytes());
+    }
+}
+
+/// Copies `r` out of a BGRA buffer with `stride` bytes per row into a tightly packed buffer.
+pub fn crop(bgra: &[u8], stride: usize, r: Rect) -> Vec<u8> {
+    let row = r.w as usize * 4;
+    let mut out = Vec::with_capacity(row * r.h as usize);
+    for y in r.y..r.bottom() {
+        let start = y as usize * stride + r.x as usize * 4;
+        out.extend_from_slice(&bgra[start..start + row]);
+    }
+    out
+}
+
+/// Where to put a label of `lw x lh` next to the selection: above its top-left corner if there
+/// is room, otherwise inside it; always kept on screen.
+pub fn label_position(sel: Rect, lw: i32, lh: i32, width: i32, height: i32) -> (i32, i32) {
+    let gap = 6;
+    let y = if sel.y - lh - gap >= 0 { sel.y - lh - gap } else { sel.y + gap };
+    let x = sel.x.min(width - lw).max(0);
+    (x, y.min(height - lh).max(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_handles_every_drag_direction() {
+        let want = Rect { x: 10, y: 20, w: 30, h: 40 };
+        assert_eq!(normalize((10, 20), (40, 60)), want);
+        assert_eq!(normalize((40, 60), (10, 20)), want);
+        assert_eq!(normalize((40, 20), (10, 60)), want);
+        assert_eq!(normalize((10, 60), (40, 20)), want);
+    }
+
+    #[test]
+    fn clamp_clips_to_the_frame() {
+        let r = Rect { x: -10, y: -5, w: 50, h: 30 };
+        assert_eq!(clamp(r, 100, 100), Some(Rect { x: 0, y: 0, w: 40, h: 25 }));
+        let r = Rect { x: 90, y: 90, w: 50, h: 50 };
+        assert_eq!(clamp(r, 100, 100), Some(Rect { x: 90, y: 90, w: 10, h: 10 }));
+    }
+
+    #[test]
+    fn clamp_rejects_empty_and_outside() {
+        assert_eq!(clamp(Rect { x: 0, y: 0, w: 0, h: 10 }, 100, 100), None);
+        assert_eq!(clamp(Rect { x: 200, y: 0, w: 10, h: 10 }, 100, 100), None);
+        assert_eq!(clamp(Rect { x: -20, y: 0, w: 10, h: 10 }, 100, 100), None);
+    }
+
+    #[test]
+    fn union_and_inflate() {
+        let a = Rect { x: 0, y: 0, w: 10, h: 10 };
+        let b = Rect { x: 20, y: 5, w: 10, h: 10 };
+        assert_eq!(a.union(&b), Rect { x: 0, y: 0, w: 30, h: 15 });
+        assert_eq!(a.inflate(2), Rect { x: -2, y: -2, w: 14, h: 14 });
+    }
+
+    #[test]
+    fn dim_halves_each_channel_and_keeps_alpha_opaque() {
+        let mut px = vec![200, 100, 50, 0, 255, 255, 255, 7];
+        dim_pixels(&mut px);
+        assert_eq!(px, vec![100, 50, 25, 255, 127, 127, 127, 255]);
+    }
+
+    #[test]
+    fn dim_does_not_bleed_between_channels() {
+        // an odd value must not push its low bit into the neighbouring channel
+        let mut px = vec![1, 3, 255, 255];
+        dim_pixels(&mut px);
+        assert_eq!(px, vec![0, 1, 127, 255]);
+    }
+
+    #[test]
+    fn crop_extracts_rows_and_skips_stride_padding() {
+        // 4x3 image, stride 20 (4 pixels + 4 padding bytes), pixel value = its index
+        let (w, h, stride) = (4usize, 3usize, 20usize);
+        let mut img = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * stride + x * 4;
+                img[i..i + 4].copy_from_slice(&[(y * 10 + x) as u8; 4]);
+            }
+        }
+        let out = crop(&img, stride, Rect { x: 1, y: 1, w: 2, h: 2 });
+        assert_eq!(out, vec![11, 11, 11, 11, 12, 12, 12, 12, 21, 21, 21, 21, 22, 22, 22, 22]);
+    }
+
+    #[test]
+    fn label_goes_above_when_there_is_room() {
+        let sel = Rect { x: 100, y: 100, w: 50, h: 50 };
+        assert_eq!(label_position(sel, 80, 20, 1920, 1080), (100, 74));
+    }
+
+    #[test]
+    fn label_goes_inside_at_the_top_edge_and_stays_on_screen() {
+        let sel = Rect { x: 1900, y: 0, w: 20, h: 50 };
+        let (x, y) = label_position(sel, 80, 20, 1920, 1080);
+        assert_eq!((x, y), (1840, 6));
+    }
+}
