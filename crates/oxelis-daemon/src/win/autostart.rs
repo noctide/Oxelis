@@ -25,12 +25,16 @@ pub fn is_enabled() -> bool {
     rc == ERROR_SUCCESS
 }
 
-pub fn set_enabled(enabled: bool, hotkey_spec: &str) -> Result<(), String> {
+pub fn set_enabled(enabled: bool, hotkey_spec: Option<&str>) -> Result<(), String> {
     let h = open(KEY_SET_VALUE).ok_or("cannot open the Run registry key")?;
     let name = wide(VALUE_NAME);
     let rc = if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let cmd = wide(&format!("\"{}\" --hotkey {}", exe.display(), hotkey_spec));
+        let mut line = format!("\"{}\"", exe.display());
+        if let Some(spec) = hotkey_spec {
+            line.push_str(&format!(" --hotkey {spec}"));
+        }
+        let cmd = wide(&line);
         unsafe {
             RegSetValueExW(h, name.as_ptr(), 0, REG_SZ, cmd.as_ptr() as *const u8, (cmd.len() * 2) as u32)
         }

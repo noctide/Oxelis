@@ -4,7 +4,7 @@ mod mem;
 mod shm;
 mod wide;
 
-use crate::hotkey::{self, Hotkey};
+use crate::hotkey;
 use oxelis_ipc::{frame_mapping_name, FrameHeader, PixelFormat};
 use shm::SharedFrame;
 use std::mem::{size_of, zeroed};
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wide::{fill, wide};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -26,16 +26,15 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    TranslateMessage, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NULL,
     WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
 const HOTKEY_CAPTURE: i32 = 1;
-const DEFAULT_HOTKEY: &str = "ctrl+shift+x";
 const TRAY_ID: u32 = 1;
 
 const CMD_DELAYED: usize = 1001;
@@ -48,22 +47,38 @@ static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_SPEC: OnceLock<String> = OnceLock::new();
 
-/// `--hotkey <spec>` from the command line, falling back to the default if absent or invalid.
-fn hotkey_from_args() -> (String, Hotkey) {
-    let mut spec = None;
+/// The hotkey that actually registered ("" = none). Used for the tray tooltip and autostart.
+fn registered_hotkey() -> Option<&'static str> {
+    HOTKEY_SPEC.get().map(String::as_str).filter(|s| !s.is_empty())
+}
+
+/// Registers the first candidate that works. A failure is reported on the console and never
+/// blocks start-up: the tray menu stays usable.
+unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
+    let mut explicit = None;
+    let mut allow_alt = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
-        if a == "--hotkey" {
-            spec = it.next();
+        match a.as_str() {
+            "--hotkey" => explicit = it.next(),
+            "--allow-alt" => allow_alt = true,
+            other => eprintln!("ignoring unknown argument: {other}"),
         }
     }
-    if let Some(s) = spec {
-        match hotkey::parse(&s) {
-            Ok(h) => return (s, h),
-            Err(e) => eprintln!("invalid --hotkey '{s}': {e}; using {DEFAULT_HOTKEY}"),
-        }
+    let plan = hotkey::plan(explicit.as_deref(), allow_alt);
+    for note in &plan.notes {
+        eprintln!("note: {note}");
     }
-    (DEFAULT_HOTKEY.to_string(), hotkey::parse(DEFAULT_HOTKEY).expect("default hotkey is valid"))
+    for (spec, hk) in &plan.candidates {
+        if RegisterHotKey(hwnd, HOTKEY_CAPTURE, hk.modifiers | MOD_NOREPEAT, hk.vk) != 0 {
+            if hk.modifiers & hotkey::MOD_ALT != 0 {
+                println!("note: Alt in the hotkey makes browsers close their open menus BEFORE the capture runs.");
+            }
+            return Some(spec.clone());
+        }
+        eprintln!("hotkey {spec} is unavailable (error {}); another program probably owns it", GetLastError());
+    }
+    None
 }
 
 pub fn run() -> i32 {
@@ -97,17 +112,15 @@ pub fn run() -> i32 {
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
 
-        let (spec, hk) = hotkey_from_args();
-        HOTKEY_SPEC.set(spec.clone()).ok();
-        if RegisterHotKey(hwnd, HOTKEY_CAPTURE, hk.modifiers | MOD_NOREPEAT, hk.vk) == 0 {
-            let text = wide(&format!("无法注册热键 {spec}，可能已被其他程序占用。\n可用 --hotkey 指定别的组合，例如 --hotkey f8。\n程序仍会运行，但只能通过托盘菜单使用。"));
-            let caption = wide("Oxelis");
-            MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR);
-        }
+        let registered = register_hotkey(hwnd);
+        HOTKEY_SPEC.set(registered.clone().unwrap_or_default()).ok();
         add_tray_icon(hwnd);
-        println!("oxelis-daemon ready. Hotkey: {spec}  (tray icon: right-click for menu)");
-        if hk.modifiers & hotkey::MOD_ALT != 0 {
-            println!("note: Alt in the hotkey makes browsers close their open menus BEFORE the capture runs.");
+        match &registered {
+            Some(spec) => println!("oxelis-daemon ready. Hotkey: {spec}  (tray icon: right-click for menu)"),
+            None => eprintln!(
+                "oxelis-daemon running WITHOUT a hotkey. Use the tray menu (delayed capture), \
+                 or restart with --hotkey <spec>, e.g. --hotkey f8"
+            ),
         }
         mem::report("startup");
         mem::trim();
@@ -126,6 +139,9 @@ pub fn run() -> i32 {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY if wparam as i32 == HOTKEY_CAPTURE => {
+            // Logged first, so "the hotkey never reached us" is distinguishable from "capture failed".
+            let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            println!("[hotkey] fired at {ms}");
             capture_and_dispatch();
             0
         }
@@ -147,8 +163,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 CMD_AUTOSTART => {
                     let want = !autostart::is_enabled();
-                    let spec = HOTKEY_SPEC.get().map(String::as_str).unwrap_or(DEFAULT_HOTKEY);
-                    if let Err(e) = autostart::set_enabled(want, spec) {
+                    if let Err(e) = autostart::set_enabled(want, registered_hotkey()) {
                         eprintln!("autostart: {e}");
                     }
                 }
@@ -241,7 +256,11 @@ unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION); // placeholder until the real icon exists
-    fill(&mut nid.szTip, &format!("Oxelis  ({})", HOTKEY_SPEC.get().map(String::as_str).unwrap_or(DEFAULT_HOTKEY)));
+    let tip = match registered_hotkey() {
+        Some(spec) => format!("Oxelis  ({spec})"),
+        None => "Oxelis  (no hotkey)".to_string(),
+    };
+    fill(&mut nid.szTip, &tip);
     nid
 }
 

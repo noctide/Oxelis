@@ -58,6 +58,43 @@ pub fn parse(spec: &str) -> Result<Hotkey, String> {
     Ok(Hotkey { modifiers, vk })
 }
 
+/// Tried in order when the user did not pick a hotkey. Never contains Alt (see `plan`).
+pub const DEFAULTS: [&str; 3] = ["ctrl+shift+y", "ctrl+shift+z", "f8"];
+
+pub struct Plan {
+    /// Hotkeys to try, in order; the first one that registers wins.
+    pub candidates: Vec<(String, Hotkey)>,
+    /// Things the user should be told (rejected or invalid input).
+    pub notes: Vec<String>,
+}
+
+/// Decides which hotkeys to try.
+///
+/// - A valid `--hotkey` is used alone: if it is taken, that is an error, not a reason to
+///   silently pick something else.
+/// - Alt is refused unless `allow_alt`: browsers close their open menus the moment Alt goes down,
+///   which is before any hotkey handler can run (measured on Windows, see docs/design.md).
+/// - Otherwise the `DEFAULTS` are tried in order, because any single default may already be
+///   taken by another program.
+pub fn plan(explicit: Option<&str>, allow_alt: bool) -> Plan {
+    let mut notes = Vec::new();
+    if let Some(spec) = explicit {
+        match parse(spec) {
+            Ok(h) if h.modifiers & MOD_ALT != 0 && !allow_alt => notes.push(format!(
+                "hotkey '{spec}' contains Alt: browsers close their open menus when Alt is pressed, \
+                 before the capture can run. Ignoring it; pass --allow-alt to force it."
+            )),
+            Ok(h) => return Plan { candidates: vec![(spec.to_string(), h)], notes },
+            Err(e) => notes.push(format!("invalid --hotkey '{spec}': {e}")),
+        }
+    }
+    let candidates = DEFAULTS
+        .iter()
+        .map(|s| (s.to_string(), parse(s).expect("default hotkeys are valid")))
+        .collect();
+    Plan { candidates, notes }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +131,48 @@ mod tests {
         assert!(parse("ctrl+ctrl+x").is_err());
         assert!(parse("f25").is_err());
         assert!(parse("f0").is_err());
+    }
+
+    #[test]
+    fn defaults_are_valid_and_alt_free() {
+        for d in DEFAULTS {
+            assert_eq!(parse(d).unwrap().modifiers & MOD_ALT, 0, "{d}");
+        }
+    }
+
+    #[test]
+    fn no_explicit_hotkey_tries_all_defaults() {
+        let p = plan(None, false);
+        assert_eq!(p.candidates.len(), DEFAULTS.len());
+        assert!(p.notes.is_empty());
+    }
+
+    #[test]
+    fn explicit_hotkey_is_used_alone() {
+        let p = plan(Some("f9"), false);
+        assert_eq!(p.candidates.len(), 1);
+        assert_eq!(p.candidates[0].1.vk, 0x78);
+    }
+
+    #[test]
+    fn alt_is_refused_by_default_with_a_note() {
+        let p = plan(Some("ctrl+alt+t"), false);
+        assert_eq!(p.candidates.len(), DEFAULTS.len());
+        assert_eq!(p.notes.len(), 1);
+        assert!(p.notes[0].contains("Alt"));
+    }
+
+    #[test]
+    fn alt_is_allowed_with_the_flag() {
+        let p = plan(Some("ctrl+alt+t"), true);
+        assert_eq!(p.candidates.len(), 1);
+        assert!(p.notes.is_empty());
+    }
+
+    #[test]
+    fn invalid_explicit_hotkey_falls_back_to_defaults_with_a_note() {
+        let p = plan(Some("ctrl+shift"), false);
+        assert_eq!(p.candidates.len(), DEFAULTS.len());
+        assert_eq!(p.notes.len(), 1);
     }
 }
