@@ -200,6 +200,7 @@ name = "oxelis-worker"
 version = "0.0.1"
 dependencies = [
  "oxelis-ipc",
+ "oxelis-ppocr",
  "serde_json",
  "windows",
  "windows-sys",

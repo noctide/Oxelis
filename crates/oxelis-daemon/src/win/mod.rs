@@ -66,10 +66,11 @@ unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
             "--hotkey" => explicit = it.next(),
             "--allow-alt" => allow_alt = true,
             "--no-ocr" => worker_args.push(a),
-            "--ocr-lang" => {
-                if let Some(tag) = it.next() {
+            // options with a value that the worker understands
+            "--ocr-lang" | "--engine" | "--models" => {
+                if let Some(value) = it.next() {
                     worker_args.push(a);
-                    worker_args.push(tag);
+                    worker_args.push(value);
                 }
             }
             other => eprintln!("ignoring unknown argument: {other}"),

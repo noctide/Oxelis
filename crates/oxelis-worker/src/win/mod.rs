@@ -1,9 +1,10 @@
 mod ocr_win;
 mod overlay;
+mod ppocr;
 
 use crate::bmp::write_bmp;
 use oxelis_ipc::{FrameHeader, PixelFormat, HEADER_LEN};
-use overlay::{OcrOptions, Outcome};
+use overlay::{EngineChoice, OcrOptions, Outcome};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -31,11 +32,16 @@ struct Args {
     /// "auto" (default: English + Chinese engines merged), "profile" (the user's Windows languages),
     /// or one BCP-47 tag such as "en-US" or "zh-Hans-CN".
     ocr_lang: Option<String>,
+    /// `auto` (default), `ppocr` or `windows`.
+    engine: EngineChoice,
+    /// Folder with `models/ppocr/*` and `onnxruntime.dll` (default: next to the executable).
+    models: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let (mut frame, mut out, mut dump_frame) = (None, None, None);
     let (mut ocr, mut ocr_lang) = (true, None);
+    let (mut engine, mut models) = (EngineChoice::Auto, None);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -44,6 +50,15 @@ fn parse_args() -> Result<Args, String> {
             "--dump-frame" => dump_frame = it.next().map(PathBuf::from),
             "--no-ocr" => ocr = false,
             "--ocr-lang" => ocr_lang = it.next(),
+            "--engine" => {
+                engine = match it.next().as_deref() {
+                    Some("auto") => EngineChoice::Auto,
+                    Some("ppocr") => EngineChoice::PpOcr,
+                    Some("windows") => EngineChoice::Windows,
+                    other => return Err(format!("--engine expects auto, ppocr or windows, got {other:?}")),
+                }
+            }
+            "--models" => models = it.next().map(PathBuf::from),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -53,6 +68,8 @@ fn parse_args() -> Result<Args, String> {
         dump_frame,
         ocr,
         ocr_lang,
+        engine,
+        models,
     })
 }
 
@@ -119,7 +136,7 @@ fn select_region(args: &Args) -> Result<String, String> {
 }
 
 fn handle(header: &FrameHeader, pixels: &[u8], args: &Args) -> Result<String, String> {
-    match overlay::run(header, pixels, now_ms(), OcrOptions { enabled: args.ocr, lang: args.ocr_lang.clone() }) {
+    match overlay::run(header, pixels, now_ms(), OcrOptions { enabled: args.ocr, engine: args.engine, models_dir: args.models.clone(), lang: args.ocr_lang.clone() }) {
         Outcome::Cancelled => Ok("cancelled".to_string()),
         Outcome::Failed(e) => Err(e),
         Outcome::Selected { rect, bgra, text } => {

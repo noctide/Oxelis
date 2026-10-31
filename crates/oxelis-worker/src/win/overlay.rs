@@ -6,6 +6,8 @@
 use crate::select::{self, Rect};
 use oxelis_ipc::FrameHeader;
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
@@ -38,16 +40,36 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// Which recognizer(s) to use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EngineChoice {
+    /// PP-OCR when its files are present, shown after a quick Windows OCR result; else Windows OCR.
+    Auto,
+    PpOcr,
+    Windows,
+}
+
+/// Where a recognition result came from. `Fast` (Windows OCR) is shown at once and replaced by
+/// `Accurate` (PP-OCR) when that finishes; with a single engine its result is `Accurate`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Fast,
+    Accurate,
+}
+
 pub struct OcrOptions {
     pub enabled: bool,
-    /// BCP-47 tag ("en-US", "zh-Hans-CN"); `None` = the user's profile languages.
+    pub engine: EngineChoice,
+    /// Folder holding `models/ppocr/*` and `onnxruntime.dll`; default: next to the executable.
+    pub models_dir: Option<PathBuf>,
+    /// Windows OCR language: "auto" (English + Chinese merged), "profile", or a BCP-47 tag.
     pub lang: Option<String>,
 }
 
 /// Posted by the OCR thread; `lparam` carries a `Box<OcrPayload>`.
 const WM_OCR_DONE: u32 = WM_APP + 1;
 /// Lines of recognized text (or the error) and how long recognition took.
-type OcrPayload = (Result<Vec<String>, String>, u128);
+type OcrPayload = (Source, Result<Vec<String>, String>, u128);
 const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,7 +133,13 @@ struct State {
     ocr: OcrOptions,
     chosen: Option<Chosen>,
     /// `None` until recognition has finished; then the lines (or the error) and the time taken.
-    text: Option<OcrPayload>,
+    text: Option<(Result<Vec<String>, String>, u128)>,
+    /// Which engine produced `text`.
+    source: Option<Source>,
+    /// The accurate engine has been asked and has not answered yet.
+    accurate_pending: bool,
+    /// PP-OCR engine thread, if its files were found.
+    ppocr: Option<Sender<super::ppocr::Job>>,
     /// Short feedback such as "copied", shown in the panel.
     notice: Option<&'static str>,
     /// First visible line of the result panel (mouse wheel).
@@ -189,6 +217,19 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             -18, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
             face.as_ptr(),
         );
+        let ppocr = if ocr.enabled && ocr.engine != EngineChoice::Windows {
+            match super::ppocr::find_assets(ocr.models_dir.as_deref()) {
+                Some(assets) => Some(super::ppocr::start(assets)),
+                None => {
+                    if ocr.engine == EngineChoice::PpOcr {
+                        eprintln!("PP-OCR files not found (models/ppocr/*.onnx, dict.txt, onnxruntime.dll); using Windows OCR");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mono_face = wide("Consolas");
         let mono = CreateFontW(
             -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
@@ -215,6 +256,9 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             ocr,
             chosen: None,
             text: None,
+            source: None,
+            accurate_pending: false,
+            ppocr,
             notice: None,
             scroll: 0,
             visible: Cell::new(1),
@@ -425,7 +469,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let bgra = select::crop(all, st.width as usize * 4, r);
                         if st.ocr.enabled {
                             // keep the overlay open: recognize in the background, show the text here
-                            spawn_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone());
+                            let use_accurate = st.ppocr.is_some();
+                            // Auto: both, Windows OCR first. PP-OCR alone when asked for. No PP-OCR
+                            // files: Windows OCR is the only (and so the accurate) result.
+                            if !use_accurate || st.ocr.engine == EngineChoice::Auto {
+                                let source = if use_accurate { Source::Fast } else { Source::Accurate };
+                                spawn_windows_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone(), source);
+                            }
+                            if let Some(tx) = &st.ppocr {
+                                let job = super::ppocr::Job { hwnd: hwnd_val, bgra: bgra.clone(), w: r.w as usize, h: r.h as usize };
+                                if tx.send(job).is_ok() {
+                                    st.accurate_pending = true;
+                                }
+                            }
                             st.chosen = Some(Chosen { rect: r, bgra });
                             st.phase = Phase::Recognizing;
                             st.shown = None;
@@ -454,13 +510,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_OCR_DONE => {
-            // SAFETY: lparam is the pointer `spawn_ocr` leaked with Box::into_raw, delivered once.
-            let payload = Box::from_raw(lparam as *mut OcrPayload);
+            // SAFETY: lparam is the pointer `post_result` leaked with Box::into_raw, delivered once.
+            let (source, result, ms) = *Box::from_raw(lparam as *mut OcrPayload);
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    println!("ocr finished in {} ms", payload.1);
-                    st.text = Some(*payload);
-                    st.phase = Phase::Result;
+                let mut b = s.borrow_mut();
+                let Some(st) = b.as_mut() else { return };
+                println!("ocr ({source:?}) finished in {ms} ms");
+                match source {
+                    // a late quick result never replaces an accurate one
+                    Source::Fast if st.source == Some(Source::Accurate) => {}
+                    Source::Fast => {
+                        st.text = Some((result, ms));
+                        st.source = Some(Source::Fast);
+                        st.phase = Phase::Result;
+                    }
+                    Source::Accurate => {
+                        st.accurate_pending = false;
+                        match (&result, &st.text) {
+                            (Err(e), Some((Ok(_), _))) => {
+                                eprintln!("accurate OCR failed, keeping the quick result: {e}");
+                                st.notice = Some("精准识别失败，保留了快速结果");
+                            }
+                            _ => {
+                                let replaced = st.source == Some(Source::Fast);
+                                st.text = Some((result, ms));
+                                st.source = Some(Source::Accurate);
+                                st.phase = Phase::Result;
+                                st.scroll = 0;
+                                st.notice = replaced.then_some("已更新为精准结果");
+                            }
+                        }
+                    }
                 }
             });
             InvalidateRect(hwnd, null(), 0);
@@ -565,19 +645,24 @@ unsafe fn copy_text(hwnd: HWND, text: &str) -> bool {
     ok
 }
 
-/// Runs recognition off the UI thread (the overlay must stay responsive) and posts the result back.
-fn spawn_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>) {
+/// Delivers a recognition result to the overlay's message loop (callable from any thread).
+pub(super) fn post_result(hwnd: isize, source: Source, lines: Result<Vec<String>, String>, ms: u128) {
+    let raw = Box::into_raw(Box::new((source, lines, ms)));
+    // SAFETY: plain message post; if the window is already gone, take the allocation back.
+    unsafe {
+        if PostMessageW(hwnd as HWND, WM_OCR_DONE, 0, raw as LPARAM) == 0 {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+/// Windows OCR off the UI thread (the overlay must stay responsive).
+fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>, source: Source) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         let lines = super::ocr_win::recognize_for(&bgra, w as usize, h as usize, lang.as_deref())
             .map(|words| crate::ocr::layout(&words));
-        let raw = Box::into_raw(Box::new((lines, started.elapsed().as_millis())));
-        // SAFETY: plain message post; if the window is already gone, take the allocation back.
-        unsafe {
-            if PostMessageW(hwnd as HWND, WM_OCR_DONE, 0, raw as LPARAM) == 0 {
-                drop(Box::from_raw(raw));
-            }
-        }
+        post_result(hwnd, source, lines, started.elapsed().as_millis());
     });
 }
 
@@ -662,6 +747,11 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
     if total > max_lines {
         body = body[start..start + max_lines].to_vec();
     }
+    let tag = match (st.source, st.accurate_pending) {
+        (Some(Source::Fast), true) => "快速结果，精准识别中…   ",
+        (Some(Source::Accurate), _) if st.ppocr.is_some() => "精准结果   ",
+        _ => "",
+    };
     let hint = match (st.notice, ready, total > max_lines) {
         (Some(n), _, _) => n.to_string(),
         (None, true, true) => {
@@ -672,6 +762,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
     };
     let body_w = body.iter().map(|l| text_size(dc, l).0).max().unwrap_or(0);
     SelectObject(dc, st.font);
+    let hint = format!("{tag}{hint}");
     let (hint_w, hint_h) = text_size(dc, &hint);
 
     let pw = (body_w.max(hint_w) + 28).clamp(200, st.width - 20);
