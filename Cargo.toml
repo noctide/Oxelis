@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/oxelis-ipc", "crates/oxelis-daemon", "crates/oxelis-worker"]
+members = ["crates/oxelis-ipc", "crates/oxelis-daemon", "crates/oxelis-worker", "crates/oxelis-ppocr"]
 
 [workspace.package]
 version = "0.0.1"
@@ -10,6 +10,7 @@ repository = "https://github.com/noctide/oxelis"
 
 [workspace.dependencies]
 oxelis-ipc = { path = "crates/oxelis-ipc" }
+oxelis-ppocr = { path = "crates/oxelis-ppocr" }
 windows-sys = "0.59"
 
 # Resident-footprint first: small, no unwinding, link-time optimized.

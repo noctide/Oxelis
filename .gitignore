@@ -29,3 +29,9 @@ __pycache__/
 *.pkl
 prototype/result*.png
 prototype/ocr_raw.json
+
+# OCR models and the ONNX Runtime library are fetched by tools/fetch-ocr-assets.py, not committed
+/models/
+*.onnx
+onnxruntime.dll
+libonnxruntime*

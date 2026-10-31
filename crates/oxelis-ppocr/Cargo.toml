@@ -1,0 +1,15 @@
+[package]
+name = "oxelis-ppocr"
+description = "PP-OCR (PaddleOCR) text detection and recognition on ONNX Runtime, for screen text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# ONNX Runtime is loaded at run time from a DLL we ship next to the executable (no build-time download).
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic"] }
+ndarray = "0.17"
+
+[dev-dependencies]
+# decode PNG screenshots in the example and the end-to-end test
+png = "0.17"
