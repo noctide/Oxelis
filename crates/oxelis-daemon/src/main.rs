@@ -4,6 +4,9 @@
 //! grab the screen the moment a hotkey fires (before any window of ours exists, so transient UI
 //! such as browser menus is still open), then hand the frozen frame to an on-demand worker.
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod hotkey;
+
 #[cfg(windows)]
 mod win;
 
