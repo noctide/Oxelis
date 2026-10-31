@@ -28,7 +28,8 @@ struct Args {
     dump_frame: Option<PathBuf>,
     /// Recognize the selection with Windows OCR (`--no-ocr` turns it off).
     ocr: bool,
-    /// OCR language tag, e.g. "en-US" or "zh-Hans-CN"; default: the user profile languages.
+    /// "auto" (default: English + Chinese engines merged), "profile" (the user's Windows languages),
+    /// or one BCP-47 tag such as "en-US" or "zh-Hans-CN".
     ocr_lang: Option<String>,
 }
 

@@ -5,7 +5,7 @@
 //! so transient UI (menus, tooltips) is already in the picture and cannot be lost here.
 use crate::select::{self, Rect};
 use oxelis_ipc::FrameHeader;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
     IDC_ARROW, IDC_CROSS, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -114,6 +114,10 @@ struct State {
     text: Option<OcrPayload>,
     /// Short feedback such as "copied", shown in the panel.
     notice: Option<&'static str>,
+    /// First visible line of the result panel (mouse wheel).
+    scroll: usize,
+    /// How many lines the panel could show when it was last drawn.
+    visible: Cell<usize>,
 }
 
 thread_local! {
@@ -212,6 +216,8 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             chosen: None,
             text: None,
             notice: None,
+            scroll: 0,
+            visible: Cell::new(1),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
@@ -460,6 +466,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_MOUSEWHEEL => {
+            // high word of wparam: wheel delta in multiples of 120; 3 lines per notch
+            let notches = (((wparam >> 16) & 0xFFFF) as u16 as i16 as i32) / 120;
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    if st.phase == Phase::Result {
+                        let total = match &st.text {
+                            Some((Ok(lines), _)) => lines.len(),
+                            _ => 0,
+                        };
+                        let max_start = total.saturating_sub(st.visible.get().max(1)) as i32;
+                        st.scroll = (st.scroll as i32 - notches * 3).clamp(0, max_start) as usize;
+                    }
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
         WM_RBUTTONUP => {
             cancel(hwnd);
             0
@@ -545,7 +569,7 @@ unsafe fn copy_text(hwnd: HWND, text: &str) -> bool {
 fn spawn_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let lines = super::ocr_win::recognize(&bgra, w as usize, h as usize, lang.as_deref())
+        let lines = super::ocr_win::recognize_for(&bgra, w as usize, h as usize, lang.as_deref())
             .map(|words| crate::ocr::layout(&words));
         let raw = Box::into_raw(Box::new((lines, started.elapsed().as_millis())));
         // SAFETY: plain message post; if the window is already gone, take the allocation back.
@@ -629,23 +653,26 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
         Some((Ok(l), _)) => l.clone(),
         Some((Err(e), _)) => vec![format!("识别失败：{e}")],
     };
-    let hint = match (st.notice, ready) {
-        (Some(n), _) => n,
-        (None, true) => "Ctrl+C 复制   Enter 复制并关闭   Esc 关闭",
-        (None, false) => "Esc 关闭",
-    };
-
     let old = SelectObject(dc, st.mono);
     let line_h = text_size(dc, "Ag").1.max(14) + 2;
     let max_lines = (((st.height - 160) / line_h).max(3)) as usize;
-    if body.len() > max_lines {
-        let total = body.len();
-        body.truncate(max_lines - 1);
-        body.push(format!("…（共 {total} 行，已截断）"));
+    st.visible.set(max_lines);
+    let total = body.len();
+    let start = if total > max_lines { st.scroll.min(total - max_lines) } else { 0 };
+    if total > max_lines {
+        body = body[start..start + max_lines].to_vec();
     }
+    let hint = match (st.notice, ready, total > max_lines) {
+        (Some(n), _, _) => n.to_string(),
+        (None, true, true) => {
+            format!("第 {}–{} 行 / 共 {total} 行   滚轮翻页   Ctrl+C 复制全部   Esc 关闭", start + 1, start + max_lines)
+        }
+        (None, true, false) => "Ctrl+C 复制   Enter 复制并关闭   Esc 关闭".to_string(),
+        (None, false, _) => "Esc 关闭".to_string(),
+    };
     let body_w = body.iter().map(|l| text_size(dc, l).0).max().unwrap_or(0);
     SelectObject(dc, st.font);
-    let (hint_w, hint_h) = text_size(dc, hint);
+    let (hint_w, hint_h) = text_size(dc, &hint);
 
     let pw = (body_w.max(hint_w) + 28).clamp(200, st.width - 20);
     let ph = hint_h + 8 + body.len() as i32 * line_h + 22;
@@ -663,7 +690,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
 
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
-    let wh = wide(hint);
+    let wh = wide(&hint);
     let mut hr = RECT { left: x + 14, top: y + 8, right: x + pw - 14, bottom: y + 8 + hint_h };
     DrawTextW(dc, wh.as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_NOPREFIX);
 

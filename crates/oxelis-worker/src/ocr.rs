@@ -14,8 +14,12 @@ pub struct Word {
 }
 
 /// Display width in character cells: CJK / fullwidth characters take two.
+pub fn is_cjk(c: char) -> bool {
+    (c as u32) >= 0x2E80
+}
+
 pub fn cells(s: &str) -> usize {
-    s.chars().map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 }).sum()
+    s.chars().map(|c| if is_cjk(c) { 2 } else { 1 }).sum()
 }
 
 fn median(v: &mut [f32]) -> Option<f32> {
@@ -30,13 +34,38 @@ fn center(w: &Word) -> f32 {
     w.y + w.h / 2.0
 }
 
-/// Groups words into visual rows: same row when the vertical centers agree within 0.4 of the text
-/// height. (Overlap-based grouping merges tightly spaced lines; this does not.)
+/// A box much smaller than the text around it: punctuation, a dot, an accent. Engines emit these as
+/// separate tiny boxes whose centers sit low or high in the line, so they must not decide where
+/// rows are.
+fn is_small(w: &Word, typical_h: f32) -> bool {
+    w.h < 0.6 * typical_h
+}
+
+fn typical_height(words: &[Word]) -> f32 {
+    let mut hs: Vec<f32> = words.iter().filter(|w| cells(&w.text) >= 2).map(|w| w.h).collect();
+    if hs.is_empty() {
+        hs = words.iter().map(|w| w.h).collect();
+    }
+    median(&mut hs).unwrap_or(10.0)
+}
+
+/// Groups words into visual rows.
+///
+/// 1. Words of normal size are grouped by vertical center (within 0.4 of the text height). Overlap
+///    based grouping would merge tightly spaced lines; this does not.
+/// 2. Small boxes (punctuation) then join the row whose vertical extent contains their center, or
+///    the nearest row within one text height, and only form a row of their own when nothing is near.
 fn rows(words: &[Word]) -> Vec<Vec<Word>> {
-    let mut ws: Vec<Word> = words.iter().filter(|w| !w.text.trim().is_empty()).cloned().collect();
-    ws.sort_by(|a, b| center(a).total_cmp(&center(b)));
+    let ws: Vec<Word> = words.iter().filter(|w| !w.text.trim().is_empty()).cloned().collect();
+    if ws.is_empty() {
+        return Vec::new();
+    }
+    let typ = typical_height(&ws);
+    let (mut anchors, smalls): (Vec<Word>, Vec<Word>) = ws.into_iter().partition(|w| !is_small(w, typ));
+
+    anchors.sort_by(|a, b| center(a).total_cmp(&center(b)));
     let mut out: Vec<Vec<Word>> = Vec::new();
-    for w in ws {
+    for w in anchors {
         if let Some(row) = out.last_mut() {
             let mut cs: Vec<f32> = row.iter().map(center).collect();
             let mut hs: Vec<f32> = row.iter().map(|r| r.h).collect();
@@ -48,10 +77,50 @@ fn rows(words: &[Word]) -> Vec<Vec<Word>> {
         }
         out.push(vec![w]);
     }
+
+    for w in smalls {
+        let c = center(&w);
+        let spans: Vec<(f32, f32)> = out
+            .iter()
+            .map(|r| {
+                (
+                    r.iter().map(|x| x.y).fold(f32::INFINITY, f32::min),
+                    r.iter().map(|x| x.y + x.h).fold(f32::NEG_INFINITY, f32::max),
+                )
+            })
+            .collect();
+        let inside = spans.iter().position(|(top, bottom)| c >= *top - 0.1 * typ && c <= *bottom + 0.1 * typ);
+        let nearest = || {
+            out.iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let mut cs: Vec<f32> = r.iter().map(center).collect();
+                    (i, (c - median(&mut cs).unwrap_or(0.0)).abs())
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(_, d)| *d <= typ)
+                .map(|(i, _)| i)
+        };
+        match inside.or_else(nearest) {
+            Some(i) => out[i].push(w),
+            None => out.push(vec![w]),
+        }
+    }
+
+    out.sort_by(|a, b| row_center(a, typ).total_cmp(&row_center(b, typ)));
     for r in &mut out {
         r.sort_by(|a, b| a.x.total_cmp(&b.x));
     }
     out
+}
+
+/// Vertical center of a row, taken from its normal-sized words only.
+fn row_center(row: &[Word], typical_h: f32) -> f32 {
+    let mut cs: Vec<f32> = row.iter().filter(|w| !is_small(w, typical_h)).map(center).collect();
+    if cs.is_empty() {
+        cs = row.iter().map(center).collect();
+    }
+    median(&mut cs).unwrap_or(0.0)
 }
 
 /// Rebuilds the text with the original indentation, column gaps and block separation.
@@ -70,20 +139,20 @@ pub fn layout(words: &[Word]) -> Vec<String> {
     let cw = cw.max(1.0);
     let x_min = rows.iter().flatten().map(|w| w.x).fold(f32::INFINITY, f32::min);
 
-    // line pitch: typical distance between consecutive rows
-    let centers: Vec<f32> = rows
-        .iter()
-        .map(|r| {
-            let mut c: Vec<f32> = r.iter().map(center).collect();
-            median(&mut c).unwrap_or(0.0)
-        })
-        .collect();
-    // The *normal* spacing, not the overall median: with a few rows the median can land on a
-    // block gap. Take the typical value among the spacings close to the smallest one.
+    // line pitch: the spacing of ordinary consecutive lines
+    let typ = typical_height(&rows.iter().flatten().cloned().collect::<Vec<_>>());
+    let centers: Vec<f32> = rows.iter().map(|r| row_center(r, typ)).collect();
     let diffs: Vec<f32> = centers.windows(2).map(|p| p[1] - p[0]).filter(|d| *d > 0.0).collect();
-    let smallest = diffs.iter().cloned().fold(f32::INFINITY, f32::min);
-    let mut normal: Vec<f32> = diffs.iter().cloned().filter(|d| *d <= 1.5 * smallest).collect();
-    let pitch = median(&mut normal);
+    let pitch = if diffs.len() >= 2 {
+        // The *normal* spacing, not the overall median: with a few rows the median can land on a
+        // block gap. Take the typical value among the spacings close to the smallest one.
+        let smallest = diffs.iter().cloned().fold(f32::INFINITY, f32::min);
+        let mut normal: Vec<f32> = diffs.iter().cloned().filter(|d| *d <= 1.5 * smallest).collect();
+        median(&mut normal).unwrap_or(1.3 * typ).max(typ)
+    } else {
+        1.3 * typ // too few rows to measure: derive it from the text height
+    };
+    let pitch = Some(pitch);
 
     let mut out: Vec<String> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
@@ -100,8 +169,14 @@ pub fn layout(words: &[Word]) -> Vec<String> {
             let used = cells(&line);
             let want = ((w.x - x_min) / cw).round().max(0.0) as usize;
             match prev_end {
-                // close to the previous word: an ordinary space, however the columns round
-                Some(end) if w.x - end <= 1.6 * cw => line.push(' '),
+                // close to the previous word: an ordinary space, however the columns round.
+                // Chinese characters touch each other: no space between two of them.
+                Some(end) if w.x - end <= 1.6 * cw => {
+                    let both_cjk = line.chars().last().is_some_and(is_cjk) && text.chars().next().is_some_and(is_cjk);
+                    if !both_cjk {
+                        line.push(' ');
+                    }
+                }
                 // far away: reproduce the gap (a column, an indent), at least one space
                 _ => {
                     let col = if want > used { want } else if line.is_empty() { 0 } else { used + 1 };
@@ -113,6 +188,35 @@ pub fn layout(words: &[Word]) -> Vec<String> {
         }
         out.push(line);
     }
+    out
+}
+
+fn overlaps(a: &Word, b: &Word) -> bool {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let smaller = (a.w * a.h).min(b.w * b.h).max(1.0);
+    w * h / smaller > 0.3
+}
+
+/// Combines a Latin-script engine (English) with a Chinese engine, because an engine reads only its
+/// own language: the English one skips Chinese, the Chinese one garbles English.
+///
+/// Everything the English engine returns without CJK characters is kept. A word from the Chinese
+/// engine is kept only if it contains CJK characters *and* does not sit on a word the English
+/// engine already read: where English is really there, a stray "毛" from the Chinese engine must
+/// not replace "4.6%". Latin words from the Chinese engine are ignored.
+pub fn merge_languages(en: Vec<Word>, zh: Vec<Word>) -> Vec<Word> {
+    let mut out: Vec<Word> = en.into_iter().filter(|w| !w.text.chars().any(is_cjk)).collect();
+    let latin = out.len();
+    let extra: Vec<Word> = zh
+        .into_iter()
+        .filter(|w| w.text.chars().any(is_cjk))
+        .filter(|w| !out[..latin].iter().any(|e| overlaps(e, w)))
+        .collect();
+    out.extend(extra);
     out
 }
 
@@ -247,5 +351,146 @@ mod tests {
     fn downscale_factor_one_is_a_copy() {
         let img = vec![1, 2, 3, 4];
         assert_eq!(downscale(&img, 1, 1, 1), (img, 1, 1));
+    }
+
+    // --- regressions from the first Windows run -------------------------------------------
+
+    /// Engines emit punctuation as very small boxes whose centers sit low in the line.
+    fn tiny(text: &str, x: f32, y: f32) -> Word {
+        Word { text: text.to_string(), x, y, w: 5.0, h: 6.0 }
+    }
+
+    #[test]
+    fn punctuation_boxes_stay_on_their_text_row() {
+        // line height 20; the ';' box (6 px tall) has its center at y = 15, 5 px below the row center
+        let words = [word("Draw(device)", 0.0, 0.0), tiny(";", 125.0, 12.0), word("next", 0.0, 25.0)];
+        assert_eq!(layout(&words), vec!["Draw(device) ;", "next"]);
+    }
+
+    #[test]
+    fn stray_small_boxes_do_not_turn_every_line_gap_into_a_blank_line() {
+        // evenly spaced lines (25 px) where every line carries a low punctuation box. With the
+        // small boxes counted as rows the "normal" spacing collapsed to ~5 px and every real gap
+        // looked like a paragraph break.
+        let mut words = Vec::new();
+        for i in 0..5 {
+            let y = 25.0 * i as f32;
+            words.push(word("statement", 0.0, y));
+            words.push(tiny(";", 95.0, y + 12.0));
+        }
+        let out = layout(&words);
+        assert_eq!(out.len(), 5, "{out:?}");
+        assert!(out.iter().all(|l| !l.is_empty()), "{out:?}");
+    }
+
+    #[test]
+    fn a_small_box_far_from_any_row_still_gets_a_row_of_its_own() {
+        let words = [word("text", 0.0, 0.0), tiny(".", 0.0, 200.0)];
+        assert_eq!(layout(&words).len(), 3); // text, blank, "."
+    }
+
+    fn cjk(text: &str, x: f32, y: f32) -> Word {
+        Word { text: text.to_string(), x, y, w: 16.0 * text.chars().count() as f32, h: 20.0 }
+    }
+
+    #[test]
+    fn adjacent_chinese_characters_are_not_separated_by_spaces() {
+        let words = [cjk("精", 0.0, 0.0), cjk("度", 18.0, 0.0), cjk("提", 36.0, 0.0), cjk("升", 54.0, 0.0)];
+        assert_eq!(layout(&words), vec!["精度提升"]);
+    }
+
+    #[test]
+    fn chinese_next_to_latin_keeps_one_space() {
+        let words = [word("medium", 0.0, 0.0), cjk("档", 66.0, 0.0), cjk("相", 84.0, 0.0)];
+        assert_eq!(layout(&words), vec!["medium 档相"]);
+    }
+
+    #[test]
+    fn chinese_punctuation_boxes_join_their_line() {
+        // a small ideographic comma that sits low, as in the screenshot
+        let words = [cjk("精度", 0.0, 0.0), tiny("、", 36.0, 13.0), cjk("速度", 44.0, 0.0), word("next", 0.0, 25.0)];
+        assert_eq!(layout(&words), vec!["精度、速度", "next"]);
+    }
+
+    // --- merging the English and the Chinese engine ----------------------------------------
+
+    #[test]
+    fn english_text_ignores_the_chinese_engines_garbage() {
+        let en = [word("achieves", 0.0, 0.0), word("4.6%", 100.0, 0.0)];
+        // the Chinese engine misreads "4.6%" as a stray CJK character on the same spot
+        let zh = [Word { text: "毛".into(), x: 100.0, y: 0.0, w: 16.0, h: 20.0 }];
+        assert_eq!(merge_languages(en.to_vec(), zh.to_vec()), en.to_vec());
+    }
+
+    #[test]
+    fn chinese_text_comes_from_the_chinese_engine() {
+        let en: [Word; 0] = []; // the English engine reads nothing where there is only Chinese
+        let zh = [cjk("精度", 0.0, 0.0), cjk("提升", 40.0, 0.0)];
+        assert_eq!(merge_languages(en.to_vec(), zh.to_vec()), zh.to_vec());
+    }
+
+    #[test]
+    fn mixed_line_takes_latin_from_one_engine_and_chinese_from_the_other() {
+        let en = [word("medium", 0.0, 0.0), word("PP-OCRv5", 100.0, 0.0)];
+        let zh = [cjk("档相比", 66.0, 0.0), word("medium", 0.0, 0.0)]; // Latin from zh must be ignored
+        let merged = merge_languages(en.to_vec(), zh.to_vec());
+        let texts: Vec<&str> = merged.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["medium", "PP-OCRv5", "档相比"]);
+    }
+
+    // --- real Windows.Media.Ocr output (captured on a Windows machine, see prototype/winocr_out) ---
+
+    fn real_words(name: &str, lang: &str) -> Vec<Word> {
+        let path = format!("{}/../../prototype/winocr_out/{name}.{lang}.json", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        let mut out = Vec::new();
+        for line in v["lines"].as_array().unwrap() {
+            // PowerShell's ConvertTo-Json turns a one-element array into a bare object
+            let words = match &line["words"] {
+                serde_json::Value::Array(a) => a.clone(),
+                single => vec![single.clone()],
+            };
+            for w in words {
+                out.push(Word {
+                    text: w["t"].as_str().unwrap().to_string(),
+                    x: w["x"].as_f64().unwrap() as f32,
+                    y: w["y"].as_f64().unwrap() as f32,
+                    w: w["w"].as_f64().unwrap() as f32,
+                    h: w["h"].as_f64().unwrap() as f32,
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn real_chrome_menu_keeps_label_and_shortcut_on_one_row() {
+        let out = layout(&real_words("chrome", "en-US"));
+        println!("{}", out.join("\n"));
+        let new_tab = out.iter().find(|l| l.starts_with("New tab")).expect("New tab row");
+        assert!(new_tab.trim_end().ends_with("Ctrl+T"), "{new_tab:?}");
+        assert!(out.iter().any(|l| l.starts_with("Tab groups")));
+    }
+
+    #[test]
+    fn real_code_has_no_blank_line_between_consecutive_lines() {
+        let out = layout(&real_words("code", "en-US"));
+        println!("{}", out.join("\n"));
+        // the screenshot shows 13 numbered lines; the engine reads most of them. Whatever it
+        // misses may leave a gap, but it must not put a blank line between every pair of lines.
+        let blanks = out.iter().filter(|l| l.trim().is_empty()).count();
+        let texts = out.iter().filter(|l| !l.trim().is_empty()).count();
+        assert!(texts >= 8, "{texts} text lines");
+        assert!(blanks * 2 <= texts, "{blanks} blank vs {texts} text lines:\n{}", out.join("\n"));
+    }
+
+    #[test]
+    fn real_chinese_text_has_no_spaces_between_characters() {
+        let out = layout(&real_words("params", "zh-Hans-CN"));
+        println!("{}", out.join("\n"));
+        let joined = out.join("\n");
+        assert!(joined.contains("实现截图"), "{joined}");
+        assert!(joined.contains("标准答案图"), "{joined}");
     }
 }

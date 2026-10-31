@@ -1,7 +1,7 @@
 //! Windows.Media.Ocr (the OCR that ships with Windows): no model files, no extra memory to load.
 //! Measured on the sample set: fast (tens to hundreds of ms) and good for English UI text,
 //! weak on code symbols and on Chinese (docs/design.md, section 21).
-use crate::ocr::{downscale, Word};
+use crate::ocr::{downscale, merge_languages, Word};
 use windows::core::HSTRING;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -70,4 +70,35 @@ pub fn recognize(bgra: &[u8], w: usize, h: usize, lang: Option<&str>) -> Result<
         }
     }
     Ok(words)
+}
+
+/// Entry point used by the overlay.
+/// - `None` or "auto": run the English and the Chinese engine and merge them, because an engine
+///   reads only its own language (see `merge_languages`). If one language pack is missing, the
+///   other engine's result is used.
+/// - "profile": the engine for the user's Windows profile languages.
+/// - any other value: that BCP-47 tag only, e.g. "en-US" or "zh-Hans-CN".
+pub fn recognize_for(bgra: &[u8], w: usize, h: usize, lang: Option<&str>) -> Result<Vec<Word>, String> {
+    match lang {
+        None | Some("auto") => recognize_auto(bgra, w, h),
+        Some("profile") => recognize(bgra, w, h, None),
+        Some(tag) => recognize(bgra, w, h, Some(tag)),
+    }
+}
+
+fn recognize_auto(bgra: &[u8], w: usize, h: usize) -> Result<Vec<Word>, String> {
+    let en = recognize(bgra, w, h, Some("en-US"));
+    let zh = recognize(bgra, w, h, Some("zh-Hans-CN"));
+    match (en, zh) {
+        (Ok(en), Ok(zh)) => Ok(merge_languages(en, zh)),
+        (Ok(only), Err(e)) => {
+            eprintln!("note: Chinese OCR unavailable, English only ({e})");
+            Ok(only)
+        }
+        (Err(e), Ok(only)) => {
+            eprintln!("note: English OCR unavailable, Chinese only ({e})");
+            Ok(only)
+        }
+        (Err(e), Err(_)) => recognize(bgra, w, h, None).map_err(|_| e),
+    }
 }
