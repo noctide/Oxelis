@@ -71,9 +71,25 @@ pub fn label_position(sel: Rect, lw: i32, lh: i32, width: i32, height: i32) -> (
     (x, y.min(height - lh).max(0))
 }
 
+/// Text of the selection label: its size, then the screen coordinates of its top-left and
+/// bottom-right vertices (the right/bottom values are exclusive, i.e. `x + w`, `y + h`).
+/// `origin` is the top-left of the captured frame on the virtual desktop; it can be negative
+/// when a monitor sits left of or above the primary one.
+pub fn label_text(sel: Rect, origin: (i32, i32)) -> String {
+    format!(
+        "{} × {}\n({}, {}) → ({}, {})",
+        sel.w,
+        sel.h,
+        origin.0 + sel.x,
+        origin.1 + sel.y,
+        origin.0 + sel.right(),
+        origin.1 + sel.bottom()
+    )
+}
+
 /// Upper bounds for the size label, used to size repaint areas (the real label is smaller).
-pub const LABEL_MAX_W: i32 = 240;
-pub const LABEL_MAX_H: i32 = 48;
+pub const LABEL_MAX_W: i32 = 360;
+pub const LABEL_MAX_H: i32 = 80;
 
 /// Everything that may have been painted for a selection: the border plus the size label, wherever
 /// `label_position` can put it. Repainting the old and new `dirty_rect` on every move leaves no
@@ -181,8 +197,8 @@ mod tests {
                         let Some(sel) = sel else { continue };
                         let dirty = dirty_rect(sel, w);
                         assert!(contains(dirty, sel.inflate(2)), "border {sel:?}");
-                        for lw in [40, 100, 130, LABEL_MAX_W] {
-                            for lh in [16, 34, LABEL_MAX_H] {
+                        for lw in [40, 100, 130, 260, LABEL_MAX_W] {
+                            for lh in [16, 34, 58, LABEL_MAX_H] {
                                 let (lx, ly) = label_position(sel, lw, lh, w, h);
                                 let label = Rect { x: lx, y: ly, w: lw, h: lh };
                                 assert!(contains(dirty, label), "label {label:?} outside {dirty:?} for {sel:?}");
@@ -199,5 +215,27 @@ mod tests {
         // the ghost case: a 5 px wide selection still carries a ~130 px wide label
         let sel = Rect { x: 600, y: 300, w: 5, h: 5 };
         assert!(dirty_rect(sel, 1920).right() >= 600 + 130);
+    }
+
+    #[test]
+    fn label_text_shows_size_and_both_screen_vertices() {
+        let sel = Rect { x: 100, y: 200, w: 334, h: 702 };
+        assert_eq!(label_text(sel, (0, 0)), "334 × 702\n(100, 200) → (434, 902)");
+    }
+
+    #[test]
+    fn label_text_adds_a_negative_monitor_origin() {
+        // a second monitor to the left of and above the primary one
+        let sel = Rect { x: 50, y: 10, w: 20, h: 30 };
+        assert_eq!(label_text(sel, (-1920, -200)), "20 × 30\n(-1870, -190) → (-1850, -160)");
+    }
+
+    #[test]
+    fn the_widest_label_text_fits_the_repaint_bound() {
+        // worst case: negative 5-digit coordinates on both vertices. Roughly 10 px per glyph
+        // at the label font; the bound must leave room for it plus 20 px padding.
+        let text = label_text(Rect { x: 0, y: 0, w: 15360, h: 8640 }, (-15360, -8640));
+        let widest = text.lines().map(|l| l.chars().count()).max().unwrap() as i32;
+        assert!(widest * 10 + 20 <= LABEL_MAX_W, "{widest} glyphs");
     }
 }

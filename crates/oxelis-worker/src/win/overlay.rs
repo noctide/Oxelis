@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    DT_CENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
     SRCCOPY, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -58,6 +58,8 @@ struct Dib {
 struct State {
     width: i32,
     height: i32,
+    /// Top-left of the frame on the virtual desktop (physical pixels, may be negative).
+    origin: (i32, i32),
     orig: Dib,
     dim: Dib,
     font: HFONT,
@@ -141,6 +143,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64) -> Outcome {
         let state = State {
             width: w,
             height: h,
+            origin: (header.origin_x, header.origin_y),
             orig,
             dim,
             font,
@@ -373,7 +376,7 @@ unsafe fn paint(hwnd: HWND) {
                     // border drawn just outside the selection so its pixels stay untouched
                     FrameRect(mem, &to_rect(sel.inflate(1)), st.accent);
                     FrameRect(mem, &to_rect(sel.inflate(2)), st.accent);
-                    draw_label(mem, st, &format!("{} × {}", sel.w, sel.h), Some(sel));
+                    draw_label(mem, st, &select::label_text(sel, st.origin), Some(sel));
                 }
                 None if st.drag.is_none() => {
                     draw_label(mem, st, "拖动鼠标选择区域   ·   Esc 或右键取消", None);
@@ -390,22 +393,25 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
-/// A small dark pill with white text: next to the selection, or centered near the top when
-/// there is no selection yet.
+/// A small dark box with white text: next to the selection, or centered near the top when
+/// there is no selection yet. The text may have several lines.
 unsafe fn draw_label(dc: HDC, st: &State, text: &str, sel: Option<Rect>) {
     let old_font = SelectObject(dc, st.font);
     let wtext = wide(text);
     let mut measure = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    DrawTextW(dc, wtext.as_ptr(), -1, &mut measure, DT_CALCRECT | DT_SINGLELINE);
-    let (lw, lh) = (measure.right - measure.left + 20, measure.bottom - measure.top + 10);
+    DrawTextW(dc, wtext.as_ptr(), -1, &mut measure, DT_CALCRECT);
+    // Never exceed the sizes `select::dirty_rect` repaints, whatever the font measured: an oversize
+    // label would leave a ghost behind when the selection moves (the text is clipped instead).
+    let lw = (measure.right - measure.left + 20).min(select::LABEL_MAX_W);
+    let lh = (measure.bottom - measure.top + 10).min(select::LABEL_MAX_H);
     let (x, y) = match sel {
         Some(sel) => select::label_position(sel, lw, lh, st.width, st.height),
         None => ((st.width - lw) / 2, 48),
     };
-    let mut r = RECT { left: x, top: y, right: x + lw, bottom: y + lh };
-    FillRect(dc, &r, st.label_bg);
+    FillRect(dc, &RECT { left: x, top: y, right: x + lw, bottom: y + lh }, st.label_bg);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, WHITE);
-    DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    let mut r = RECT { left: x + 10, top: y + 5, right: x + lw - 10, bottom: y + lh - 5 };
+    DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_CENTER);
     SelectObject(dc, old_font);
 }
