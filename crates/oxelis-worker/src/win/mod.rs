@@ -1,9 +1,12 @@
+mod clip;
 mod http;
 mod manager;
 mod mem;
 mod ocr_win;
 mod overlay;
+mod pin;
 mod ppocr;
+mod textmask;
 mod translate;
 
 use crate::bmp::write_bmp;
@@ -88,6 +91,27 @@ pub fn run() -> i32 {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         return match manager::run() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("oxelis-worker: {e}");
+                1
+            }
+        };
+    }
+    // `oxelis-worker --pin <file> <x> <y>`: a pinned picture
+    if std::env::args().nth(1).as_deref() == Some("--pin") {
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let a: Vec<String> = std::env::args().skip(2).collect();
+        let (file, x, y) = match (a.first(), a.get(1).and_then(|v| v.parse::<i32>().ok()), a.get(2).and_then(|v| v.parse::<i32>().ok())) {
+            (Some(f), Some(x), Some(y)) => (f.clone(), x, y),
+            _ => {
+                eprintln!("usage: oxelis-worker --pin <file> <x> <y>");
+                return 2;
+            }
+        };
+        return match pin::run(std::path::Path::new(&file), x, y) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("oxelis-worker: {e}");

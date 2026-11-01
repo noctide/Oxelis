@@ -27,20 +27,20 @@ const fn item(id: &'static str, tip: &'static str, glyph: &'static str, group: u
 pub fn items() -> Vec<Item> {
     vec![
         item("shape", "形状", "□", 0, true, false),
-        item("text", "文字", "T", 0, false, false),
-        item("number", "序号", "①", 0, false, false),
+        item("text", "文字", "T", 0, true, false),
+        item("number", "序号", "①", 0, true, false),
         item("line", "线条", "╱", 0, true, false),
         item("pen", "手写笔", "✎", 0, true, false),
-        item("eraser", "擦除", "⌫", 0, false, false),
+        item("eraser", "擦除", "⌫", 0, true, false),
         // enabled only while there is something to take back (the overlay decides that)
         item("undo", "撤回", "↶", 1, true, false),
         item("redo", "恢复", "↷", 1, true, false),
         item("clear", "清屏", "⌧", 1, true, false),
-        item("local", "局部（马赛克、放大镜、聚焦、高亮）", "▦", 2, false, false),
-        item("pick", "取色", "⌖", 2, false, false),
+        item("local", "局部（马赛克、放大镜、聚焦、高亮）", "▦", 2, true, false),
+        item("pick", "取色", "⌖", 2, true, false),
         item("translate", "翻译", "译", 3, true, true),
         item("ocr", "文字识别", "识", 3, true, false),
-        item("pin", "钉图", "钉", 4, false, false),
+        item("pin", "钉图", "钉", 4, true, false),
         item("copy", "复制图片", "⧉", 4, true, false),
         item("save", "保存", "存", 4, true, false),
         item("cancel", "取消", "✕", 4, true, false),
@@ -49,7 +49,8 @@ pub fn items() -> Vec<Item> {
 
 /// The buttons of the second row for the tool that is active (docs/design.md 31.4). Shapes and
 /// lines first, then the three cells every drawing tool shares: solid or dashed, colour, width.
-pub fn options(tool: &str, rect_selected: bool) -> Vec<Item> {
+pub fn options(tool: &str, sub: &str) -> Vec<Item> {
+    let rect_selected = sub == "rect";
     let mut v = Vec::new();
     match tool {
         "shape" => {
@@ -67,6 +68,38 @@ pub fn options(tool: &str, rect_selected: bool) -> Vec<Item> {
             v.push(item("line:plain", "直线", "╱", 0, true, false));
             v.push(item("line:arrow", "箭头", "↗", 0, true, false));
             v.push(item("line:double", "双箭头", "⤢", 0, true, false));
+        }
+        "text" => {
+            v.push(item("color", "颜色", "", 1, true, false));
+            v.push(item("size", "字号", "", 1, true, false));
+            return v;
+        }
+        "number" => {
+            v.push(item("color", "颜色", "", 1, true, false));
+            v.push(item("size", "大小", "", 1, true, false));
+            return v;
+        }
+        "eraser" => {
+            v.push(item("size", "擦除范围（画面上滚轮也能调）", "", 1, true, false));
+            return v;
+        }
+        "local" => {
+            v.push(item("local:mosaic", "马赛克（拖出一个框）", "▦", 0, true, false));
+            v.push(item("local:lens", "放大镜（点一下，拖动改大小）", "◎", 0, true, false));
+            v.push(item("local:focus", "聚焦（框外变暗）", "◩", 0, true, false));
+            v.push(item("local:marker", "高亮笔", "▬", 0, true, false));
+            if sub != "focus" {
+                v.push(item("size", "大小（画面上滚轮也能调）", "", 1, true, false));
+            }
+            if sub == "marker" {
+                v.push(item("color", "颜色", "", 1, true, false));
+            }
+            return v;
+        }
+        "pick" => {
+            v.push(item("pick:format", "颜色格式（Shift 切换）", "", 0, true, false));
+            v.push(item("pick:sample", "取样：1 个像素 / 3×3 平均 / 5×5 平均", "", 0, true, false));
+            return v;
         }
         _ => {}
     }
@@ -174,21 +207,35 @@ mod tests {
     #[test]
     fn every_drawing_tool_has_the_three_common_cells_last() {
         for tool in ["shape", "line", "pen"] {
-            let ids: Vec<&str> = options(tool, true).iter().map(|i| i.id).collect();
+            let ids: Vec<&str> = options(tool, "rect").iter().map(|i| i.id).collect();
             assert_eq!(&ids[ids.len() - 3..], ["dash", "color", "width"], "{tool}");
         }
         // one rectangle (with a corner slider when it is the one selected), no separate rounded square
-        assert_eq!(options("shape", true).len(), 5 + 1 + 3);
-        assert_eq!(options("shape", false).len(), 5 + 3);
-        assert!(!options("shape", true).iter().any(|i| i.id == "shape:round"));
-        assert!(options("shape", true).iter().any(|i| i.id == "corner"));
-        assert!(!options("shape", false).iter().any(|i| i.id == "corner"));
-        assert_eq!(options("line", true).len(), 6);
-        assert_eq!(options("pen", true).len(), 3);
-        let mut ids: Vec<&str> = options("shape", true).iter().map(|i| i.id).collect();
+        assert_eq!(options("shape", "rect").len(), 5 + 1 + 3);
+        assert_eq!(options("shape", "").len(), 5 + 3);
+        assert!(!options("shape", "rect").iter().any(|i| i.id == "shape:round"));
+        assert!(options("shape", "rect").iter().any(|i| i.id == "corner"));
+        assert!(!options("shape", "").iter().any(|i| i.id == "corner"));
+        assert_eq!(options("line", "").len(), 6);
+        assert_eq!(options("pen", "").len(), 3);
+        let mut ids: Vec<&str> = options("shape", "rect").iter().map(|i| i.id).collect();
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 9);
+    }
+
+    #[test]
+    fn every_tool_has_its_options_and_every_button_but_the_history_works() {
+        assert_eq!(options("text", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
+        assert_eq!(options("number", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
+        assert_eq!(options("eraser", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["size"]);
+        let local = |sub: &str| options("local", sub).iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(local("mosaic"), ["local:mosaic", "local:lens", "local:focus", "local:marker", "size"]);
+        assert_eq!(local("focus"), ["local:mosaic", "local:lens", "local:focus", "local:marker"]);
+        assert_eq!(local("marker"), ["local:mosaic", "local:lens", "local:focus", "local:marker", "size", "color"]);
+        assert_eq!(options("pick", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["pick:format", "pick:sample"]);
+        // nothing of the first row is left grey
+        assert!(items().iter().all(|i| i.enabled), "{:?}", items().iter().filter(|i| !i.enabled).map(|i| i.id).collect::<Vec<_>>());
     }
 
     #[test]

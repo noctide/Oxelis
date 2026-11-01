@@ -5,7 +5,11 @@
 //! so transient UI (menus, tooltips) is already in the picture and cannot be lost here.
 use crate::annot::{self, Annotation, Kind};
 use crate::handles::{self, Handle};
+use crate::pick;
 use crate::picker;
+use crate::snap;
+use super::clip;
+use super::textmask;
 use crate::raster::Surface;
 use crate::shapes::ShapeKind;
 use crate::toolbar;
@@ -20,7 +24,7 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
     DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
@@ -29,12 +33,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB};
+use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_APP, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -115,12 +120,21 @@ struct ToolOptions {
     dashed: bool,
     /// How round the corners of a rectangle are, 0 (square) to 1.
     corner: f32,
+    /// The sub-tool of "local": mosaic, lens, focus, marker.
+    local: &'static str,
+    /// Sizes: text height, numbered disc radius, eraser radius, mosaic block, lens radius, marker width.
+    text_px: f32,
+    number_r: f32,
+    erase_r: f32,
+    block: f32,
+    lens_r: f32,
+    marker_w: f32,
 }
 
 impl Default for ToolOptions {
     fn default() -> Self {
         let color = toolbar::PALETTE[0];
-        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, corner: 0.0 }
+        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, corner: 0.0, local: "mosaic", text_px: 24.0, number_r: 14.0, erase_r: 16.0, block: 10.0, lens_r: 70.0, marker_w: 18.0 }
     }
 }
 
@@ -151,6 +165,22 @@ enum Grab {
     Square,
     Hue,
     Slider,
+}
+
+/// Text being typed on the picture.
+struct Typing {
+    at: (f32, f32),
+    text: String,
+    /// The first half of a character outside the Basic Multilingual Plane, waiting for its second half.
+    high: Option<u16>,
+}
+
+/// The colour picker's settings.
+struct PickState {
+    format: pick::Format,
+    sample: pick::Sample,
+    /// What was copied last, shown next to the loupe.
+    copied: Option<String>,
 }
 
 /// The selection while it can still be changed (phase `Editing`).
@@ -241,6 +271,12 @@ struct State {
     draft: Option<Vec<(f32, f32)>>,
     popup: Option<Popup>,
     grab: Option<Grab>,
+    typing: Option<Typing>,
+    pick: PickState,
+    /// The eraser is down.
+    erasing: bool,
+    /// Guide lines to draw while a shape is dragged.
+    guides: Vec<snap::Guide>,
     /// Translate as soon as the recognition is done (the translate button of the toolbar).
     translate_after_ocr: bool,
     /// Where the panels were drawn last (a click on them is no click outside the selection).
@@ -388,6 +424,10 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             draft: None,
             popup: None,
             grab: None,
+            typing: None,
+            pick: PickState { format: pick::Format::Hex, sample: pick::Sample::One, copied: None },
+            erasing: false,
+            guides: Vec::new(),
             translate_after_ocr: false,
             panel_rects: std::cell::RefCell::new(Vec::new()),
             translation: None,
@@ -503,6 +543,7 @@ fn inside(r: Rect, p: (i32, i32)) -> bool {
 /// Back to choosing a region on the same frozen picture: whatever was recognized or translated
 /// belonged to the old region and goes.
 fn reset_to_selecting(st: &mut State, p: (i32, i32)) {
+    st.typing = None;
     st.doc = annot::Document::default();
     st.draft = None;
     st.popup = None;
@@ -738,15 +779,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ed.pressed = Some(k);
                 } else if let Some(handle) = handles::hit(ed.rect, p) {
                     ed.drag = Some((handle, p, ed.rect));
-                } else if inside(ed.rect, p) {
-                    if st.tool.is_some() {
-                        st.draft = Some(vec![(p.0 as f32, p.1 as f32)]);
-                    } else {
-                        return false;
+                } else if inside(ed.rect, p) || (st.tool == Some("pick") && inside(Rect { x: 0, y: 0, w, h }, p)) {
+                    let at = (p.0 as f32, p.1 as f32);
+                    match st.tool {
+                        Some("text") => {
+                            // a click puts the text where it is clicked; what was typed before is kept
+                            commit_typing(st);
+                            st.typing = Some(Typing { at, text: String::new(), high: None });
+                            return false;
+                        }
+                        Some("number") => {
+                            add_number(st, at);
+                            return false;
+                        }
+                        Some("eraser") => {
+                            st.erasing = true;
+                            let r = st.opts.erase_r;
+                            st.doc.erase_at(at, r, true);
+                        }
+                        Some("pick") => {
+                            let color = {
+                                let all = unsafe { std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize) };
+                                pick::sample(all, st.width, st.height, p.0, p.1, st.pick.sample)
+                            };
+                            let text = pick::format(color, st.pick.format);
+                            st.pick.copied = Some(text.clone());
+                            unsafe { clip::copy_text(hwnd, &text) };
+                            return false;
+                        }
+                        Some(_) => {
+                            commit_typing(st);
+                            // the first corner sticks to the guides too
+                            let (xs, ys) = snap_targets(st);
+                            let start = if matches!(st.tool, Some("shape") | Some("line")) || (st.tool == Some("local") && st.opts.local != "marker") {
+                                snap::snap(at, &xs, &ys, 6.0).0
+                            } else {
+                                at
+                            };
+                            st.draft = Some(vec![start]);
+                        }
+                        None => return false,
                     }
                 } else {
                     // a click outside starts a new selection on the same frozen picture
                     st.editing = None;
+                    st.typing = None;
                     st.doc = annot::Document::default();
                     st.draft = None;
                     st.phase = Phase::Selecting;
@@ -774,22 +851,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     popup_drag(st, p);
                     return vec![Rect { x: 0, y: 0, w, h }];
                 }
+                // the eraser rubs out what it passes
+                if st.erasing {
+                    let r = st.opts.erase_r;
+                    let rect = st.editing.as_ref().map(|e| e.rect).unwrap_or(Rect { x: 0, y: 0, w, h });
+                    st.doc.erase_at((p.0 as f32, p.1 as f32), r, false);
+                    st.cursor = p;
+                    return vec![rect.inflate(r as i32 + 4)];
+                }
                 // drawing: the stroke grows with the mouse
-                if let Some(pts) = st.draft.as_mut() {
+                if st.draft.is_some() {
                     let rect = st.editing.as_ref().map(|e| e.rect).unwrap_or(Rect { x: 0, y: 0, w, h });
                     let q = (p.0.clamp(rect.x, rect.right() - 1) as f32, p.1.clamp(rect.y, rect.bottom() - 1) as f32);
-                    if st.tool == Some("pen") || (st.tool == Some("shape") && st.opts.free) {
-                        pts.push(q);
-                    } else {
-                        pts.truncate(1);
-                        pts.push(q);
+                    let freehand = st.tool == Some("pen") || (st.tool == Some("shape") && st.opts.free) || (st.tool == Some("local") && st.opts.local == "marker");
+                    let (xs, ys) = snap_targets(st);
+                    let (q, guides) = if freehand || st.tool == Some("local") && st.opts.local == "lens" { (q, Vec::new()) } else { snap::snap(q, &xs, &ys, 6.0) };
+                    st.guides = guides;
+                    if let Some(pts) = st.draft.as_mut() {
+                        if freehand {
+                            pts.push(q);
+                        } else {
+                            pts.truncate(1);
+                            pts.push(q);
+                        }
                     }
                     return vec![rect];
                 }
+                // the colour picker's loupe follows the mouse
+                let old_cursor = std::mem::replace(&mut st.cursor, p);
+                let loupe_area = (st.tool == Some("pick")).then(|| {
+                    let around = |c: (i32, i32)| Rect { x: c.0 - 20, y: c.1 - 20, w: 260, h: 260 };
+                    around(old_cursor).union(&around(p))
+                });
                 let second = options_geometry(st);
                 let Some(ed) = st.editing.as_mut() else { return Vec::new() };
                 let before = edit_area(ed, w, h).union(&second.as_ref().map_or(ed.rect, |(o, _, _, bw, bh)| Rect { x: o.0 - 4, y: o.1 - 60, w: bw + 8, h: bh + 120 }));
-                if let Some((handle, from, start)) = ed.drag {
+                let mut tail: Vec<Rect> = if let Some((handle, from, start)) = ed.drag {
                     ed.rect = handles::drag(start, handle, p.0 - from.0, p.1 - from.1, shift, w, h);
                     vec![before.union(&edit_area(ed, w, h))]
                 } else if ed.pressed.is_some() {
@@ -811,7 +908,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     } else {
                         Vec::new()
                     }
-                }
+                };
+                tail.extend(loupe_area);
+                tail
             });
             for r in dirty {
                 let rc = to_rect(r);
@@ -826,6 +925,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let st = b.as_mut()?;
                 let (w, h) = (st.width, st.height);
                 if st.grab.take().is_some() {
+                    return None;
+                }
+                if st.erasing {
+                    st.erasing = false;
                     return None;
                 }
                 // a stroke is finished: it becomes an annotation
@@ -867,6 +970,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 InvalidateRect(hwnd, null(), 0);
             }
             0
+        }
+        WM_CHAR => {
+            // text typed with the text tool (an input method delivers its result here too)
+            let c = wparam as u16;
+            let changed = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let Some(t) = b.as_mut().and_then(|st| st.typing.as_mut()) else { return false };
+                match c {
+                    8 => {
+                        t.text.pop();
+                    }
+                    13 => t.text.push('\n'),
+                    0..=31 => return false,
+                    0xD800..=0xDBFF => {
+                        t.high = Some(c);
+                        return false;
+                    }
+                    _ => {
+                        let ch = match t.high.take() {
+                            Some(h) if (0xDC00..=0xDFFF).contains(&c) => char::decode_utf16([h, c]).next().and_then(|r| r.ok()),
+                            _ => char::from_u32(c as u32),
+                        };
+                        if let Some(ch) = ch {
+                            t.text.push(ch);
+                        }
+                    }
+                }
+                true
+            });
+            if changed {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_IME_STARTCOMPOSITION => {
+            // the input method's window opens where the text is typed
+            let at = STATE.with(|s| s.borrow().as_ref().and_then(|st| st.typing.as_ref().map(|t| (t.at, st.opts.text_px, t.text.clone()))));
+            if let Some((at, px, text)) = at {
+                let lines = text.split('\n').count() as f32;
+                let last = text.rsplit('\n').next().unwrap_or("");
+                let w = textmask::render(last, px as i32, false).w as f32;
+                let himc = ImmGetContext(hwnd);
+                if !himc.is_null() {
+                    let form = COMPOSITIONFORM {
+                        dwStyle: CFS_POINT,
+                        ptCurrentPos: POINT { x: (at.0 + w) as i32, y: (at.1 + (lines - 1.0) * px * 1.3) as i32 },
+                        rcArea: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                    };
+                    ImmSetCompositionWindow(himc, &form);
+                    ImmReleaseContext(hwnd, himc);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_OCR_DONE => {
             // SAFETY: lparam is the pointer `post_result` leaked with Box::into_raw, delivered once.
@@ -952,7 +1108,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     if st.tool.is_some() {
-                        st.opts.width = (st.opts.width + notches as f32).clamp(1.0, 40.0);
+                        let (_, _, cur) = size_spec(st);
+                        let step = if matches!(st.tool, Some("shape") | Some("line") | Some("pen")) { 1.0 } else { 2.0 };
+                        set_size(st, cur + notches as f32 * step);
                         st.notice = None;
                     }
                 }
@@ -997,6 +1155,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
     unsafe {
+        // while text is being typed every key but these belongs to the text (it arrives as WM_CHAR)
+        let typing = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some()));
+        if typing {
+            let leave = key == VK_ESCAPE;
+            let done = key == VK_RETURN && ctrl;
+            if leave || done {
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        if done {
+                            commit_typing(st);
+                        } else {
+                            st.typing = None;
+                        }
+                    }
+                });
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return;
+        }
+        // the colour picker: Shift changes the format, the arrow keys move by one pixel
+        let picking = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.tool == Some("pick") && st.phase == Phase::Editing));
+        if picking && (key == VK_SHIFT || matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)) {
+            if key == VK_SHIFT {
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        st.pick.format = st.pick.format.next();
+                    }
+                });
+            } else {
+                let (dx, dy) = match key {
+                    VK_LEFT => (-1, 0),
+                    VK_RIGHT => (1, 0),
+                    VK_UP => (0, -1),
+                    _ => (0, 1),
+                };
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(pt.x + dx, pt.y + dy);
+            }
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
         if key == VK_ESCAPE {
             cancel(hwnd);
         } else if key == VK_TAB {
@@ -1197,8 +1397,12 @@ type OptionsRow = ((i32, i32), Vec<toolbar::Item>, Vec<Rect>, i32, i32);
 fn options_geometry(st: &State) -> Option<OptionsRow> {
     let ed = st.editing.as_ref()?;
     let tool = st.tool?;
-    let rect_selected = tool == "shape" && !st.opts.free && st.opts.shape == ShapeKind::Rect;
-    let items = toolbar::options(tool, rect_selected);
+    let sub = match tool {
+        "shape" if !st.opts.free && st.opts.shape == ShapeKind::Rect => "rect",
+        "local" => st.opts.local,
+        _ => "",
+    };
+    let items = toolbar::options(tool, sub);
     let (rects, w, h) = toolbar::layout(&items);
     let (origin, _, _, bar_h) = bar_geometry(ed, st.width, st.height);
     let below = origin.1 > ed.rect.y;
@@ -1214,6 +1418,34 @@ fn item_enabled(st: &State, id: &str) -> bool {
         "redo" => st.doc.can_redo(),
         "clear" => !st.doc.items().is_empty(),
         other => toolbar::items().iter().any(|i| i.id == other && i.enabled),
+    }
+}
+
+/// The range and the current value of the "size" cell of the active tool: the width of a line, the
+/// height of text, the radius of a disc, an eraser, a lens, the block of a mosaic, a marker.
+fn size_spec(st: &State) -> (f32, f32, f32) {
+    match (st.tool, st.opts.local) {
+        (Some("text"), _) => (10.0, 96.0, st.opts.text_px),
+        (Some("number"), _) => (8.0, 40.0, st.opts.number_r),
+        (Some("eraser"), _) => (4.0, 80.0, st.opts.erase_r),
+        (Some("local"), "mosaic") => (4.0, 40.0, st.opts.block),
+        (Some("local"), "lens") => (30.0, 160.0, st.opts.lens_r),
+        (Some("local"), "marker") => (6.0, 50.0, st.opts.marker_w),
+        _ => (1.0, 40.0, st.opts.width),
+    }
+}
+
+fn set_size(st: &mut State, v: f32) {
+    let (min, max, _) = size_spec(st);
+    let v = v.round().clamp(min, max);
+    match (st.tool, st.opts.local) {
+        (Some("text"), _) => st.opts.text_px = v,
+        (Some("number"), _) => st.opts.number_r = v,
+        (Some("eraser"), _) => st.opts.erase_r = v,
+        (Some("local"), "mosaic") => st.opts.block = v,
+        (Some("local"), "lens") => st.opts.lens_r = v,
+        (Some("local"), "marker") => st.opts.marker_w = v,
+        _ => st.opts.width = v,
     }
 }
 
@@ -1234,13 +1466,29 @@ fn apply_option(st: &mut State, id: &str) {
         "line:arrow" => st.opts.heads = 1,
         "line:double" => st.opts.heads = 2,
         "dash" => st.opts.dashed = !st.opts.dashed,
-        "color" | "width" | "corner" => {
+        "local:mosaic" | "local:lens" | "local:focus" | "local:marker" => {
+            st.opts.local = match id {
+                "local:lens" => "lens",
+                "local:focus" => "focus",
+                "local:marker" => "marker",
+                _ => "mosaic",
+            };
+            // the marker is yellow unless the user chose a colour of his own
+            if st.opts.local == "marker" && st.opts.color == toolbar::PALETTE[0] {
+                st.opts.color = toolbar::PALETTE[2];
+                st.opts.hsv = picker::rgb_to_hsv(st.opts.color);
+            }
+            st.popup = None;
+        }
+        "pick:format" => st.pick.format = st.pick.format.next(),
+        "pick:sample" => st.pick.sample = st.pick.sample.next(),
+        "color" | "width" | "size" | "corner" => {
             if let Some((origin, items, rects, _, _)) = options_geometry(st) {
                 if let Some(k) = items.iter().position(|i| i.id == id) {
                     let anchor = Rect { x: origin.0 + rects[k].x, y: origin.1 + rects[k].y, w: rects[k].w, h: rects[k].h };
                     let kind = match id {
                         "color" => PopupKind::Color(picker::color_layout(anchor, toolbar::PALETTE.len(), st.width, st.height)),
-                        "width" => PopupKind::Slider { which: "width", layout: picker::slider_layout(anchor, st.width, st.height) },
+                        "width" | "size" => PopupKind::Slider { which: "size", layout: picker::slider_layout(anchor, st.width, st.height) },
                         _ => PopupKind::Slider { which: "corner", layout: picker::slider_layout(anchor, st.width, st.height) },
                     };
                     st.popup = Some(Popup { kind });
@@ -1309,8 +1557,10 @@ fn popup_drag(st: &mut State, p: (i32, i32)) {
             st.opts.color = picker::hsv_to_rgb(st.opts.hsv);
         }
         (PopupKind::Slider { which, layout }, Grab::Slider) => {
-            if *which == "width" {
-                st.opts.width = picker::slider_value(layout.track, p, 1.0, 40.0).round();
+            if *which == "size" {
+                let (min, max, _) = size_spec(st);
+                let v = picker::slider_value(layout.track, p, min, max);
+                set_size(st, v);
             } else {
                 st.opts.corner = (picker::slider_value(layout.track, p, 0.0, 1.0) * 20.0).round() / 20.0;
             }
@@ -1323,28 +1573,73 @@ fn popup_drag(st: &mut State, p: (i32, i32)) {
 fn draft_annotation(st: &State) -> Option<Annotation> {
     let pts = st.draft.as_ref()?;
     let (first, last) = (*pts.first()?, *pts.last()?);
-    let kind = match st.tool? {
-        "shape" if st.opts.free => Kind::Freeform(pts.clone()),
-        "shape" => Kind::Shape(st.opts.shape, first, last, if st.opts.shape == ShapeKind::Rect { st.opts.corner } else { 0.0 }),
-        "line" => Kind::Line { a: first, b: last, heads: st.opts.heads },
-        "pen" => Kind::Pen(pts.clone()),
+    let o = &st.opts;
+    let plain = |kind: Kind| Annotation { kind, color: o.color, width: o.width, dashed: o.dashed };
+    Some(match st.tool? {
+        "shape" if o.free => plain(Kind::Freeform(pts.clone())),
+        "shape" => plain(Kind::Shape(o.shape, first, last, if o.shape == ShapeKind::Rect { o.corner } else { 0.0 })),
+        "line" => plain(Kind::Line { a: first, b: last, heads: o.heads }),
+        "pen" => plain(Kind::Pen(pts.clone())),
+        "local" => match o.local {
+            "mosaic" => plain(Kind::Mosaic { a: first, b: last, block: o.block as i32 }),
+            "focus" => plain(Kind::Focus { a: first, b: last }),
+            "lens" => {
+                let drag = ((last.0 - first.0).powi(2) + (last.1 - first.1).powi(2)).sqrt();
+                plain(Kind::Magnifier { at: first, radius: if drag < 8.0 { o.lens_r } else { drag.max(20.0) }, zoom: 2.5 })
+            }
+            _ => Annotation { kind: Kind::Marker(pts.clone()), color: o.color, width: o.marker_w, dashed: false },
+        },
         _ => return None,
-    };
-    Some(Annotation { kind, color: st.opts.color, width: st.opts.width, dashed: st.opts.dashed })
+    })
 }
 
-/// The mouse went up: a stroke that is more than a click is kept.
+/// The mouse went up: a stroke that is more than a click is kept (a lens and a click are one).
 fn commit_draft(st: &mut State) {
     let long_enough = st.draft.as_ref().is_some_and(|pts| {
         let (a, b) = (pts[0], *pts.last().unwrap_or(&pts[0]));
         (a.0 - b.0).abs() + (a.1 - b.1).abs() >= 3.0
-    });
+    }) || (st.tool == Some("local") && st.opts.local == "lens");
     if long_enough {
         if let Some(a) = draft_annotation(st) {
             st.doc.add(a);
         }
     }
     st.draft = None;
+    st.guides.clear();
+}
+
+/// The text being typed, as an annotation (with a caret at its end).
+fn typing_annotation(st: &State) -> Option<Annotation> {
+    let t = st.typing.as_ref()?;
+    let mask = textmask::render(&format!("{}|", t.text), st.opts.text_px as i32, false);
+    Some(Annotation { kind: Kind::Text { at: t.at, mask }, color: st.opts.color, width: 1.0, dashed: false })
+}
+
+/// Makes the text typed so far a part of the picture.
+fn commit_typing(st: &mut State) {
+    if let Some(t) = st.typing.take() {
+        if !t.text.trim().is_empty() {
+            let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
+            st.doc.add(Annotation { kind: Kind::Text { at: t.at, mask }, color: st.opts.color, width: 1.0, dashed: false });
+        }
+    }
+}
+
+/// A numbered disc at `p`: the next number.
+fn add_number(st: &mut State, p: (f32, f32)) {
+    let n = st.doc.numbers() + 1;
+    let r = st.opts.number_r;
+    let mask = textmask::render(&n.to_string(), (r * 1.15) as i32, true);
+    st.doc.add(Annotation { kind: Kind::Number { at: p, n, radius: r, mask }, color: st.opts.color, width: 1.0, dashed: false });
+}
+
+/// Where a dragged corner may snap to: the edges and middles of the selection and of what is drawn.
+fn snap_targets(st: &State) -> (Vec<f32>, Vec<f32>) {
+    let mut boxes: Vec<(f32, f32, f32, f32)> = st.doc.items().iter().map(annot::bbox).collect();
+    if let Some(ed) = &st.editing {
+        boxes.push((ed.rect.x as f32, ed.rect.y as f32, ed.rect.right() as f32, ed.rect.bottom() as f32));
+    }
+    snap::targets(&boxes)
 }
 
 /// The pixels of `r`: the frozen picture with the annotations (and the stroke being drawn) on it.
@@ -1357,12 +1652,15 @@ fn compose(st: &State, r: Rect) -> Vec<u8> {
     if let Some(a) = draft_annotation(st) {
         annot::draw(&mut surface, &a, (r.x, r.y));
     }
+    if let Some(a) = typing_annotation(st) {
+        annot::draw(&mut surface, &a, (r.x, r.y));
+    }
     buf
 }
 
 /// Shows the selection: straight from the frozen picture, or composed with the annotations.
 unsafe fn draw_content(dc: HDC, st: &State, r: Rect) {
-    if st.doc.items().is_empty() && st.draft.is_none() {
+    if st.doc.items().is_empty() && st.draft.is_none() && st.typing.is_none() {
         BitBlt(dc, r.x, r.y, r.w, r.h, st.orig.dc, r.x, r.y, SRCCOPY);
         return;
     }
@@ -1441,14 +1739,40 @@ unsafe fn selection_pixels(hwnd: HWND) -> Option<(Rect, Vec<u8>)> {
     })
 }
 
+/// Pins the selection (with its annotations) on the screen where it was: a small process of its own
+/// shows it, so that the picture stays when this overlay is gone.
+unsafe fn pin_selection(hwnd: HWND) {
+    let Some((r, bgra)) = selection_pixels(hwnd) else { return };
+    let origin = STATE.with(|s| s.borrow().as_ref().map(|st| st.origin).unwrap_or((0, 0)));
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let file = std::env::temp_dir().join(format!("oxelis-pin-{}-{stamp}.raw", std::process::id()));
+    if let Err(e) = std::fs::write(&file, super::pin::encode(r.w, r.h, &bgra)) {
+        eprintln!("cannot write the pin file: {e}");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oxelis-worker.exe"));
+    match std::process::Command::new(exe).arg("--pin").arg(&file).arg((origin.0 + r.x).to_string()).arg((origin.1 + r.y).to_string()).spawn() {
+        Ok(_) => cancel(hwnd),
+        Err(e) => eprintln!("cannot start the pin: {e}"),
+    }
+}
+
 /// What a toolbar button does.
 unsafe fn run_action(hwnd: HWND, id: &str) {
+    if matches!(id, "copy" | "save" | "pin" | "ocr" | "translate") {
+        // what is being typed is part of the picture
+        STATE.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                commit_typing(st);
+            }
+        });
+    }
     match id {
         "ocr" => begin_recognition(hwnd, false),
         "translate" => begin_recognition(hwnd, true),
         "copy" => {
             if let Some((r, bgra)) = selection_pixels(hwnd) {
-                if copy_image(hwnd, &bgra, r.w, r.h) {
+                if clip::copy_image(hwnd, &bgra, r.w, r.h) {
                     cancel(hwnd);
                 } else {
                     eprintln!("copying the image failed");
@@ -1467,17 +1791,25 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
             }
         }
         "cancel" => cancel(hwnd),
-        "shape" | "line" | "pen" => STATE.with(|s| {
+        "shape" | "line" | "pen" | "text" | "number" | "eraser" | "local" | "pick" => STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 let tool: &'static str = match id {
                     "shape" => "shape",
                     "line" => "line",
+                    "text" => "text",
+                    "number" => "number",
+                    "eraser" => "eraser",
+                    "local" => "local",
+                    "pick" => "pick",
                     _ => "pen",
                 };
+                commit_typing(st);
                 st.tool = if st.tool == Some(tool) { None } else { Some(tool) };
                 st.popup = None;
+                st.pick.copied = None;
             }
         }),
+        "pin" => pin_selection(hwnd),
         "undo" | "redo" | "clear" => STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 match id {
@@ -1506,54 +1838,6 @@ fn save_png(bgra: &[u8], w: i32, h: i32) -> Result<std::path::PathBuf, String> {
     let path = dir.join(format!("Oxelis_{:04}{:02}{:02}_{:02}{:02}{:02}.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond));
     std::fs::write(&path, crate::png::encode_bgra(w as u32, h as u32, bgra)).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
-}
-
-/// Puts the pixels on the clipboard as a bitmap (CF_DIB: bottom-up, alpha forced opaque).
-unsafe fn copy_image(hwnd: HWND, bgra: &[u8], w: i32, h: i32) -> bool {
-    let header = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        biSizeImage: (w * h * 4) as u32,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
-    };
-    let head = size_of::<BITMAPINFOHEADER>();
-    let mem = GlobalAlloc(GMEM_MOVEABLE, head + bgra.len());
-    if mem.is_null() {
-        return false;
-    }
-    let dst = GlobalLock(mem) as *mut u8;
-    if dst.is_null() {
-        GlobalFree(mem);
-        return false;
-    }
-    copy_nonoverlapping(&header as *const BITMAPINFOHEADER as *const u8, dst, head);
-    let row = w as usize * 4;
-    for y in 0..h as usize {
-        let from = &bgra[(h as usize - 1 - y) * row..(h as usize - y) * row];
-        let to = std::slice::from_raw_parts_mut(dst.add(head + y * row), row);
-        for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
-            t.copy_from_slice(&[f[0], f[1], f[2], 255]);
-        }
-    }
-    GlobalUnlock(mem);
-    if OpenClipboard(hwnd) == 0 {
-        GlobalFree(mem);
-        return false;
-    }
-    EmptyClipboard();
-    let ok = !SetClipboardData(8 /* CF_DIB */, mem).is_null();
-    if !ok {
-        GlobalFree(mem);
-    }
-    CloseClipboard();
-    ok
 }
 
 /// Handles and size label are drawn by the caller; this draws the eight handles and the move handle.
@@ -1624,6 +1908,77 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
     }
 }
 
+/// Guide lines, the eraser's ring, the colour picker's loupe.
+unsafe fn draw_extras(dc: HDC, st: &State, ed: &Editing) {
+    // guides: thin lines through the selection while a corner is dragged
+    if !st.guides.is_empty() {
+        let line = CreateSolidBrush(rgb(0x00, 0xD0, 0xFF));
+        let r = ed.rect;
+        for g in &st.guides {
+            match *g {
+                snap::Guide::V(x) => FillRect(dc, &RECT { left: x as i32, top: r.y, right: x as i32 + 1, bottom: r.bottom() }, line),
+                snap::Guide::H(y) => FillRect(dc, &RECT { left: r.x, top: y as i32, right: r.right(), bottom: y as i32 + 1 }, line),
+            };
+        }
+        DeleteObject(line);
+    }
+    // the eraser shows how far it reaches
+    if st.tool == Some("eraser") && inside(ed.rect, st.cursor) {
+        let r = st.opts.erase_r as i32;
+        let pen = CreatePen(PS_SOLID, 1, 0x00FF_FFFF);
+        let old_pen = SelectObject(dc, pen);
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, st.cursor.0 - r, st.cursor.1 - r, st.cursor.0 + r, st.cursor.1 + r);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
+    }
+    if st.tool == Some("pick") {
+        draw_loupe(dc, st);
+    }
+}
+
+/// The picker's loupe: the pixels around the cursor blown up, the colour under it in the chosen format.
+unsafe fn draw_loupe(dc: HDC, st: &State) {
+    const CELLS: i32 = 11;
+    const CELL: i32 = 12;
+    let (cx, cy) = st.cursor;
+    if cx < 0 || cy < 0 || cx >= st.width || cy >= st.height {
+        return;
+    }
+    let all = std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize);
+    let color = pick::sample(all, st.width, st.height, cx, cy, st.pick.sample);
+    let side = CELLS * CELL;
+    // beside the cursor, on the side where there is room
+    let x = if cx + 24 + side + 4 > st.width { cx - 24 - side } else { cx + 24 };
+    let y = if cy + 24 + side + 56 > st.height { (cy - 24 - side - 56).max(0) } else { cy + 24 };
+    let frame = Rect { x: x - 3, y: y - 3, w: side + 6, h: side + 6 + 56 };
+    FillRect(dc, &to_rect(frame), st.label_bg);
+    FrameRect(dc, &to_rect(frame), st.accent);
+    blit(dc, x, y, side, side, &pick::loupe(all, st.width, st.height, cx, cy, CELLS, CELL));
+    // the colour: a swatch and its text
+    let swatch = RECT { left: x, top: y + side + 6, right: x + 44, bottom: y + side + 50 };
+    let b = CreateSolidBrush(colorref(color));
+    FillRect(dc, &swatch, b);
+    FrameRect(dc, &swatch, st.white);
+    DeleteObject(b);
+    let old = SelectObject(dc, st.font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, WHITE);
+    let sample = match st.pick.sample {
+        pick::Sample::One => "1 像素",
+        pick::Sample::Avg3 => "3×3 平均",
+        pick::Sample::Avg5 => "5×5 平均",
+    };
+    let line1 = st.pick.copied.as_ref().map_or_else(|| pick::format(color, st.pick.format), |c| format!("已复制 {c}"));
+    let mut r1 = RECT { left: x + 52, top: y + side + 6, right: x + side, bottom: y + side + 28 };
+    DrawTextW(dc, wide(&line1).as_ptr(), -1, &mut r1, DT_SINGLELINE | DT_NOPREFIX);
+    let mut r2 = RECT { left: x + 52, top: y + side + 28, right: x + side, bottom: y + side + 50 };
+    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    DrawTextW(dc, wide(&format!("({cx}, {cy})  {sample}")).as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
 /// The second row: the options of the active tool, and the popup under the colour or width cell.
 unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     let Some((origin, items, rects, bw, bh)) = options_geometry(st) else { return };
@@ -1646,6 +2001,10 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
             "line:arrow" => st.opts.heads == 1,
             "line:double" => st.opts.heads == 2,
             "dash" => st.opts.dashed,
+            "local:mosaic" => st.opts.local == "mosaic",
+            "local:lens" => st.opts.local == "lens",
+            "local:focus" => st.opts.local == "focus",
+            "local:marker" => st.opts.local == "marker",
             _ => false,
         };
         if on {
@@ -1663,13 +2022,31 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
                 FrameRect(dc, &sw, swatch_frame);
                 DeleteObject(b);
             }
-            "width" => {
-                // a dot as big as the width, and the number
-                let d = (st.opts.width as i32).clamp(2, 14);
+            "pick:format" | "pick:sample" => {
+                let text = if it.id == "pick:format" {
+                    match st.pick.format {
+                        pick::Format::Hex => "HEX",
+                        pick::Format::Rgb => "RGB",
+                        pick::Format::Hsl => "HSL",
+                        pick::Format::Hsv => "HSV",
+                    }
+                } else {
+                    match st.pick.sample {
+                        pick::Sample::One => "1px",
+                        pick::Sample::Avg3 => "3×3",
+                        pick::Sample::Avg5 => "5×5",
+                    }
+                };
+                DrawTextW(dc, wide(text).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            "width" | "size" => {
+                // a dot as big as the size, and the number
+                let size = size_spec(st).2;
+                let d = (size as i32).clamp(2, 14);
                 let (cx, cy) = (rc.left + 9, (rc.top + rc.bottom) / 2);
                 FillRect(dc, &RECT { left: cx - d / 2, top: cy - d / 2, right: cx - d / 2 + d, bottom: cy - d / 2 + d }, st.white);
                 let mut tr = RECT { left: rc.left + 17, top: rc.top, right: rc.right, bottom: rc.bottom };
-                DrawTextW(dc, wide(&format!("{}", st.opts.width as i32)).as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DrawTextW(dc, wide(&format!("{}", size as i32)).as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
             "corner" => {
                 // a small corner: the more it is rounded, the rounder the glyph
@@ -1752,7 +2129,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
         }
         PopupKind::Slider { which, layout } => {
             let t = layout.track;
-            let (min, max, value) = if *which == "width" { (1.0, 40.0, st.opts.width) } else { (0.0, 1.0, st.opts.corner) };
+            let (min, max, value) = if *which == "size" { size_spec(st) } else { (0.0, 1.0, st.opts.corner) };
             let knob = picker::slider_knob(t, value, min, max);
             let groove = CreateSolidBrush(rgb(0x3A, 0x46, 0x78));
             let mid = t.y + t.h / 2;
@@ -1768,8 +2145,23 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
                 px.copy_from_slice(&[0x34, 0x1B, 0x14, 255]); // the panel colour, as BGRA
             }
             let mut surface = Surface { data: &mut buf, w: pw, h: ph };
-            let a = if *which == "width" {
-                Annotation { kind: Kind::Line { a: (14.0, ph as f32 / 2.0), b: (pw as f32 - 14.0, ph as f32 / 2.0), heads: 0 }, color: st.opts.color, width: st.opts.width, dashed: st.opts.dashed }
+            let a = if *which == "size" && matches!(st.tool, Some("text") | Some("number") | Some("eraser") | Some("local")) && st.opts.local != "marker" {
+                // not a line: a disc as big as the size says, or the text itself
+                if st.tool == Some("text") {
+                    let mask = textmask::render("Aa 文字", (st.opts.text_px as i32).min(ph - 6), false);
+                    Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), mask }, color: st.opts.color, width: 1.0, dashed: false }
+                } else {
+                    let r = (value / 2.0).clamp(2.0, ph as f32 / 2.0 - 2.0);
+                    let pts: Vec<(f32, f32)> = (0..40).map(|i| (pw as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).cos(), ph as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).sin())).collect();
+                    Annotation { kind: Kind::Freeform(pts), color: if st.tool == Some("eraser") { 0xFFFFFF } else { st.opts.color }, width: 2.0, dashed: false }
+                }
+            } else if *which == "size" {
+                let w = if st.tool == Some("local") { value / 2.0 } else { value };
+                let mut a = Annotation { kind: Kind::Line { a: (14.0, ph as f32 / 2.0), b: (pw as f32 - 14.0, ph as f32 / 2.0), heads: 0 }, color: st.opts.color, width: w.min(ph as f32 - 4.0), dashed: st.opts.dashed && st.tool != Some("local") };
+                if st.tool == Some("local") {
+                    a.kind = Kind::Marker(vec![(14.0, ph as f32 / 2.0), (pw as f32 - 14.0, ph as f32 / 2.0)]);
+                }
+                a
             } else {
                 Annotation {
                     kind: Kind::Shape(ShapeKind::Rect, (14.0, 5.0), (pw as f32 - 14.0, ph as f32 - 5.0), st.opts.corner),
@@ -1784,7 +2176,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             let old = SelectObject(dc, st.font);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, WHITE);
-            let label = if *which == "width" { format!("{}", st.opts.width as i32) } else { format!("{}%", (st.opts.corner * 100.0).round() as i32) };
+            let label = if *which == "size" { format!("{}", value as i32) } else { format!("{}%", (st.opts.corner * 100.0).round() as i32) };
             let mut lr = RECT { left: layout.frame.x, top: layout.preview.y, right: layout.frame.right() - 12, bottom: layout.preview.bottom() };
             DrawTextW(dc, wide(&label).as_ptr(), -1, &mut lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old);
@@ -1834,6 +2226,7 @@ unsafe fn paint(hwnd: HWND) {
                     if let Some(ed) = &st.editing {
                         reveal(ed.rect);
                         draw_label(mem, st, &select::label_text(ed.rect, st.origin), Some(ed.rect));
+                        draw_extras(mem, st, ed);
                         draw_handles(mem, st, ed);
                         draw_toolbar(mem, st, ed);
                     }
