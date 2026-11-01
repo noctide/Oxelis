@@ -231,3 +231,51 @@ fn the_llm_plugin_rejects_an_answer_with_the_wrong_number_of_texts() {
     let err = plugin.translate("llm", &["a".to_string(), "b".to_string()], None, "zh-CN").unwrap_err();
     assert!(err.contains("1 translations for 2"), "{err}");
 }
+
+#[test]
+fn a_plugin_can_describe_buttons_panels_theme_and_layout() {
+    let src = r#"
+        module.exports = { onload(o) {
+          o.ui.addButton({ id: 'upper', group: 'recognize', icon: 'Aa', tip: 'UPPERCASE', run() { o.app.copy(o.app.text().toUpperCase()); o.app.notify('done'); } });
+          o.ui.addPanel({ id: 'stats', title: 'Stats', anchor: 'bottom', render(s) { return ['chars: ' + (o.app.text() || '').length, 'sel: ' + s.w + 'x' + s.h]; } });
+          o.ui.hide(['star', 'eraser']);
+          o.theme.set({ accent: '#ff8800' });
+          o.theme.set({ accent: '#00aa55', bar: '#101010' });
+          o.layout.set({ barPosition: 'bottom' });
+        } };"#;
+    let p = load(r#"{"id":"looks","version":"1.0.0","provides":["buttons","panels"]}"#, src, Net::new(vec![]), Limits::default()).unwrap();
+    assert_eq!(p.manifest.provides, vec!["buttons", "panels"]);
+    let regs = p.registrations();
+    let get = |k: &str, id: &str| regs.iter().find(|r| r.kind == k && r.id == id).unwrap_or_else(|| panic!("{k}/{id} missing")).data.clone();
+    assert_eq!(get("button", "upper")["group"], "recognize");
+    assert_eq!(get("button", "upper")["icon"], "Aa");
+    assert_eq!(get("panel", "stats")["anchor"], "bottom");
+    assert_eq!(get("hide", "hide"), serde_json::json!(["star", "eraser"]));
+    assert_eq!(get("theme", "theme"), serde_json::json!({ "accent": "#00aa55", "bar": "#101010" }), "the last theme.set wins");
+    assert_eq!(get("layout", "layout")["barPosition"], "bottom");
+
+    p.set_context(&serde_json::json!({ "text": "hello" })).unwrap();
+    p.call("button", "upper", &serde_json::json!({})).unwrap();
+    assert_eq!(p.take_requests(), vec![serde_json::json!({ "type": "copy", "text": "HELLO" }), serde_json::json!({ "type": "notify", "text": "done" })]);
+    assert!(p.take_requests().is_empty());
+    let lines = p.call("panel", "stats", &serde_json::json!({ "w": 10, "h": 4 })).unwrap();
+    assert_eq!(lines, serde_json::json!(["chars: 5", "sel: 10x4"]));
+}
+
+#[test]
+fn event_handlers_can_transform_the_payload_and_cannot_flood_requests() {
+    let src = r#"
+        module.exports = { onload(o) {
+          o.on('ocr', e => e.lines.map(l => l.replace(/0/g, 'O')));
+          o.on('ocr', e => e.concat(['!']));
+          o.on('noop', () => {});
+          o.commands.add({ id: 'spam', name: 'Spam', run() { for (let i = 0; i < 500; i++) o.app.notify('x' + i); } });
+        } };"#;
+    let p = load(r#"{"id":"fix","version":"1.0.0"}"#, src, Net::new(vec![]), Limits::default()).unwrap();
+    // payload goes in as {lines} for the first handler; the first one reads e.lines, so wrap accordingly
+    let out = p.call("event", "ocr", &serde_json::json!({ "lines": ["a0b", "c"] })).unwrap();
+    assert_eq!(out, serde_json::json!(["aOb", "c", "!"]));
+    assert_eq!(p.call("event", "noop", &serde_json::json!(1)).unwrap(), serde_json::Value::Null);
+    p.call("command", "spam", &serde_json::json!({})).unwrap();
+    assert_eq!(p.take_requests().len(), 64);
+}

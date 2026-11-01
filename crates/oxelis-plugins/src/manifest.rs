@@ -59,6 +59,9 @@ pub struct Manifest {
     pub main: String,
     pub permissions: Permissions,
     pub settings: Vec<SettingDef>,
+    /// What the plugin adds to the editor (`buttons`, `panels`, `theme`, `layout`, `events`); shown in the
+    /// plugin manager so the user knows before enabling. Informational: the host does not rely on it.
+    pub provides: Vec<String>,
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -134,6 +137,7 @@ impl Manifest {
             main,
             permissions,
             settings,
+            provides: v.get("provides").and_then(Value::as_array).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         })
     }
 }

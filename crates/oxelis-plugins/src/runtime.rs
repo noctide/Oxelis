@@ -13,12 +13,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What a plugin has registered with the app.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Registration {
-    /// `translate`, `ocr`, `command`
+    /// `translate`, `ocr`, `command`, `button`, `panel`, `theme`, `layout`, `hide`
     pub kind: String,
     pub id: String,
     pub name: String,
+    /// Extra description for the editor (`button`, `panel`, `theme`, `layout`, `hide`); `null` otherwise.
+    pub data: Value,
 }
 
 /// Resource limits of one plugin.
@@ -38,7 +40,10 @@ impl Default for Limits {
 /// The `oxelis` object and the loader, in JavaScript. Written once, small on purpose.
 const SHIM: &str = r#"
 (function () {
-  const reg = { translate: {}, ocr: {}, command: {} };
+  const reg = { translate: {}, ocr: {}, command: {}, button: {}, panel: {} };
+  let ctx = {};
+  const reqs = (r) => __host.request(JSON.stringify(r));
+  const plain = (o) => JSON.parse(JSON.stringify(o));
   const handlers = {};
   const need = (cond, what) => { if (!cond) throw new Error(what); };
   const api = {
@@ -79,6 +84,35 @@ const SHIM: &str = r#"
       need(def && typeof def.id === 'string' && typeof def.run === 'function', 'commands.add needs {id, name, run()}');
       reg.command[def.id] = def; __host.register('command', def.id, def.name || def.id);
     } },
+    ui: {
+      // addButton({ id, group: 'draw'|'history'|'local'|'recognize'|'output', icon: 'text glyph', tip, toggle?, run(state) })
+      addButton(def) {
+        need(def && typeof def.id === 'string' && typeof def.run === 'function', 'ui.addButton needs {id, icon, tip, run()}');
+        reg.button[def.id] = def;
+        __host.registerData('button', def.id, def.tip || def.id, JSON.stringify({ group: def.group || 'output', icon: String(def.icon || '?').slice(0, 2), tip: def.tip || def.id, toggle: !!def.toggle }));
+      },
+      // addPanel({ id, title, anchor: 'right'|'bottom', render(state) -> string[] }): a text panel next to the selection
+      addPanel(def) {
+        need(def && typeof def.id === 'string' && typeof def.render === 'function', 'ui.addPanel needs {id, title, render()}');
+        reg.panel[def.id] = def;
+        __host.registerData('panel', def.id, def.title || def.id, JSON.stringify({ anchor: def.anchor === 'bottom' ? 'bottom' : 'right', toggle: def.toggle !== false, icon: String(def.icon || '▤').slice(0, 2), group: def.group || 'recognize' }));
+      },
+      // hide(['eraser', 'star']): built-in buttons the user does not want
+      hide(ids) { need(Array.isArray(ids), 'ui.hide needs a list of ids'); __host.registerData('hide', 'hide', 'hide', JSON.stringify(ids.map(String))); },
+    },
+    // theme.set({ accent, panel, text, bar, ... }) colours as '#rrggbb'; layout.set({ iconSize, barPosition: 'top'|'bottom', groups: [...] })
+    theme: { set(t) { need(t && typeof t === 'object', 'theme.set needs an object'); __host.registerData('theme', 'theme', 'theme', JSON.stringify(t)); } },
+    layout: { set(l) { need(l && typeof l === 'object', 'layout.set needs an object'); __host.registerData('layout', 'layout', 'layout', JSON.stringify(l)); } },
+    app: {
+      notify(text) { reqs({ type: 'notify', text: String(text) }); },
+      copy(text) { reqs({ type: 'copy', text: String(text) }); },
+      // run('copy_image'|'save'|'pin'|'ocr'|'translate'|'close'): a built-in action of the editor
+      run(action) { reqs({ type: 'run', action: String(action) }); },
+      text() { return ctx.text == null ? null : String(ctx.text); },
+      translation() { return ctx.translation == null ? null : String(ctx.translation); },
+      selection() { return ctx.selection ? plain(ctx.selection) : null; },
+      lines() { return ctx.lines ? plain(ctx.lines) : null; },
+    },
     on(event, fn) { need(typeof fn === 'function', 'on(event, fn)'); (handlers[event] = handlers[event] || []).push(fn); },
   };
   globalThis.oxelis = Object.freeze(api);
@@ -106,9 +140,23 @@ const SHIM: &str = r#"
       const out = await d.run(a);
       return JSON.stringify(out === undefined ? null : out);
     }
-    if (kind === 'event') {
-      for (const fn of handlers[id] || []) await fn(a);
+    if (kind === 'context') { ctx = a; return 'null'; }
+    if (kind === 'button') {
+      const d = reg.button[id]; need(d, 'no such button: ' + id);
+      await d.run(a);
       return 'null';
+    }
+    if (kind === 'panel') {
+      const d = reg.panel[id]; need(d, 'no such panel: ' + id);
+      const out = await d.render(a);
+      need(Array.isArray(out), 'panel render() must return a list of lines');
+      return JSON.stringify(out.map(String));
+    }
+    if (kind === 'event') {
+      // a handler may return a replacement payload (OCR post-processing); the last one wins
+      let cur = a, changed = false;
+      for (const fn of handlers[id] || []) { const r = await fn(cur); if (r !== undefined) { cur = r; changed = true; } }
+      return changed ? JSON.stringify(cur) : 'null';
     }
     throw new Error('unknown call ' + kind);
   };
@@ -152,6 +200,7 @@ pub struct Plugin {
     started: Instant,
     limits: Limits,
     registered: Rc<RefCell<Vec<Registration>>>,
+    requests: Rc<RefCell<Vec<Value>>>,
 }
 
 impl Plugin {
@@ -192,7 +241,10 @@ impl Plugin {
                 }
             }
         }
+        let requests: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
         let reg_list = registered.clone();
+        let reg_data = registered.clone();
+        let req_list = requests.clone();
         let plugin_id = manifest.id.clone();
         ctx.with(|ctx| -> Result<(), String> {
             let host = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
@@ -207,7 +259,33 @@ impl Plugin {
             host.set(
                 "register",
                 Function::new(ctx.clone(), move |kind: String, rid: String, name: String| {
-                    reg_list.borrow_mut().push(Registration { kind, id: rid, name });
+                    reg_list.borrow_mut().push(Registration { kind, id: rid, name, data: Value::Null });
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            host.set(
+                "registerData",
+                Function::new(ctx.clone(), move |kind: String, rid: String, name: String, data: String| {
+                    let data = serde_json::from_str(&data).unwrap_or(Value::Null);
+                    let mut list = reg_data.borrow_mut();
+                    // theme / layout / hide are single: the latest call replaces the earlier one
+                    list.retain(|r| !(r.kind == kind && r.id == rid));
+                    list.push(Registration { kind, id: rid, name, data });
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            host.set(
+                "request",
+                Function::new(ctx.clone(), move |req: String| {
+                    let mut q = req_list.borrow_mut();
+                    // a plugin cannot flood the UI
+                    if q.len() < 64 {
+                        if let Ok(v) = serde_json::from_str(&req) {
+                            q.push(v);
+                        }
+                    }
                 })
                 .map_err(|e| e.to_string())?,
             )
@@ -265,7 +343,7 @@ impl Plugin {
             Ok(())
         })?;
 
-        let plugin = Plugin { manifest, trust, rt, ctx, deadline_ms, started, limits, registered };
+        let plugin = Plugin { manifest, trust, rt, ctx, deadline_ms, started, limits, registered, requests };
         plugin.run("load", |ctx| {
             let f: Function = ctx.globals().get("__load").map_err(|e| e.to_string())?;
             let p: Promise = f.call((source.to_string(),)).catch(ctx).map_err(|e| e.to_string())?;
@@ -285,6 +363,17 @@ impl Plugin {
     /// Everything the plugin registered while loading.
     pub fn registrations(&self) -> Vec<Registration> {
         self.registered.borrow().clone()
+    }
+
+    /// What the plugin asked the editor to do since the last call (notify, copy, run an action).
+    pub fn take_requests(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.requests.borrow_mut())
+    }
+
+    /// Tells the plugin what the editor shows now (`text`, `translation`, `selection`, `lines`);
+    /// `oxelis.app.text()` and friends read it.
+    pub fn set_context(&self, ctx: &Value) -> Result<(), String> {
+        self.call("context", "", ctx).map(|_| ())
     }
 
     /// Calls `kind` (`translate`, `command`, `event`) `id` with JSON arguments; returns JSON.
