@@ -129,7 +129,7 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
             }
         }
         for (xa, xb) in clusters {
-            if xb - xa < 2 {
+            if xb - xa < 1 {
                 continue;
             }
             // a margin of background helps the recognizer, but must not take in a neighbouring box
