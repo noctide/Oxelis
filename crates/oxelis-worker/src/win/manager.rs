@@ -14,13 +14,14 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, GetSysColorBrush, CLEARTYPE_QUALITY, COLOR_BTNFACE, DEFAULT_CHARSET, HFONT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-    LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage,
+    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage,
     BS_PUSHBUTTON, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, IDC_ARROW, IDYES, LBN_SELCHANGE,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONQUESTION, MB_YESNO, MSG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     WS_VSCROLL, LBS_NOTIFY,
 };
 
@@ -30,6 +31,9 @@ const ID_SAVE: usize = 102;
 const ID_OPEN: usize = 103;
 const ID_CLOSE: usize = 104;
 const ID_BROWSE: usize = 106;
+/// Posted by the download threads: the catalog arrived / an install finished.
+const WM_INDEX_DONE: u32 = WM_APP + 1;
+const WM_INSTALL_DONE: u32 = WM_APP + 2;
 /// Setting rows the window has room for.
 const ROWS: usize = 6;
 /// Message to a text box: show every character as this one (0 = show them as they are).
@@ -251,8 +255,35 @@ unsafe fn browse(parent: HWND) {
         return;
     }
     set_text(parent, "Oxelis 插件 — 正在获取在线目录…");
-    let result = fetch_index();
+    set_busy(true);
+    let hwnd = parent as isize;
+    std::thread::spawn(move || post(hwnd, WM_INDEX_DONE, fetch_index()));
+}
+
+/// Sends `value` to the window's message loop (callable from any thread).
+fn post<T: Send + 'static>(hwnd: isize, msg: u32, value: T) {
+    let raw = Box::into_raw(Box::new(value));
+    // SAFETY: plain message post; if the window is gone the allocation is taken back
+    unsafe {
+        if PostMessageW(hwnd as HWND, msg, 0, raw as LPARAM) == 0 {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+/// Greys the buttons that start a download while one is running.
+unsafe fn set_busy(busy: bool) {
+    WINDOW.with(|w| {
+        if let Some(win) = w.borrow().as_ref() {
+            EnableWindow(win.browse, (!busy) as i32);
+            EnableWindow(win.toggle, (!busy) as i32);
+        }
+    });
+}
+
+unsafe fn index_arrived(parent: HWND, result: Result<Vec<Entry>, String>) {
     set_text(parent, "Oxelis 插件");
+    set_busy(false);
     match result {
         Ok(entries) => WINDOW.with(|w| {
             if let Some(win) = w.borrow_mut().as_mut() {
@@ -263,6 +294,24 @@ unsafe fn browse(parent: HWND) {
         }),
         Err(e) => {
             MessageBoxW(parent, wide(&e).as_ptr(), wide("Oxelis 插件").as_ptr(), 0);
+        }
+    }
+}
+
+unsafe fn install_arrived(parent: HWND, entry: Entry, outcome: Result<(), String>) {
+    set_text(parent, "Oxelis 插件");
+    set_busy(false);
+    match outcome {
+        Ok(()) => WINDOW.with(|w| {
+            if let Some(win) = w.borrow_mut().as_mut() {
+                win.items = load_items(&win.root);
+                let keep = selected(win);
+                fill_online(win, keep);
+                set_text(win.info, &format!("已安装「{}」{}。\r\n\r\n点「返回已安装」查看{}", entry.name, entry.version, if entry.tier == Tier::Official { "；官方插件已启用。" } else { "，并确认权限后启用。" }));
+            }
+        }),
+        Err(e) => {
+            MessageBoxW(parent, wide(&format!("没有安装：{e}")).as_ptr(), wide("Oxelis 插件").as_ptr(), 0);
         }
     }
 }
@@ -284,21 +333,12 @@ unsafe fn install_selected(parent: HWND) {
         }
     }
     set_text(parent, "Oxelis 插件 — 正在下载…");
-    let outcome = super::http::WinHttp.request("GET", &entry.url, &[], None).and_then(|bytes| catalog::install(&root, &entry, &bytes));
-    set_text(parent, "Oxelis 插件");
-    match outcome {
-        Ok(_) => WINDOW.with(|w| {
-            if let Some(win) = w.borrow_mut().as_mut() {
-                win.items = load_items(&win.root);
-                let keep = selected(win);
-                fill_online(win, keep);
-                set_text(win.info, &format!("已安装「{}」{}。\r\n\r\n点「返回已安装」查看{}", entry.name, entry.version, if entry.tier == Tier::Official { "；官方插件已启用。" } else { "，并确认权限后启用。" }));
-            }
-        }),
-        Err(e) => {
-            MessageBoxW(parent, wide(&format!("没有安装：{e}")).as_ptr(), wide("Oxelis 插件").as_ptr(), 0);
-        }
-    }
+    set_busy(true);
+    let hwnd = parent as isize;
+    std::thread::spawn(move || {
+        let outcome = super::http::WinHttp.request("GET", &entry.url, &[], None).and_then(|bytes| catalog::install(&root, &entry, &bytes)).map(|_| ());
+        post(hwnd, WM_INSTALL_DONE, (entry, outcome));
+    });
 }
 
 unsafe fn show_selected(win: &Window) {
@@ -471,6 +511,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 _ => {}
             }
+            0
+        }
+        WM_INDEX_DONE => {
+            // SAFETY: the pointer was leaked by `post` for this message and is delivered once
+            let result = *Box::from_raw(lparam as *mut Result<Vec<Entry>, String>);
+            index_arrived(hwnd, result);
+            0
+        }
+        WM_INSTALL_DONE => {
+            // SAFETY: as above
+            let (entry, outcome) = *Box::from_raw(lparam as *mut (Entry, Result<(), String>));
+            install_arrived(hwnd, entry, outcome);
             0
         }
         WM_CLOSE => {
