@@ -1,39 +1,49 @@
 # Oxelis
 
-Lightweight always-on screen translator for Windows — OCR capture, selection translate, WASM plugins.
+Resident screen capture, text recognition and translation tool for Windows, built as a small container with a plugin host.
 
-设计理念：**极致性能 + 常驻低占用 + 插件可以解决一切事务**（极小的内核，其余能力走插件）。
+**设计原则**：极致性能、常驻低占用、由插件承担其余功能。程序本体仅包含截屏、选区与编辑器、版面重建和插件宿主，不内置任何翻译或 OCR 模型；这些能力以插件形式提供，由用户自行安装。他人的成果一律标明原名与来源，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 组成
+
+| 组件 | 作用 |
+|---|---|
+| `oxelis-daemon` | 常驻进程：托盘、全局热键（默认 Ctrl+Shift+Y）、即时截屏，按需启动 worker |
+| `oxelis-worker` | 按需进程：选区覆盖层与编辑器、文字识别、翻译、插件管理页、钉图宿主，以及供 MCP 桥使用的命令行模式 |
+| `oxelis-host` | MCP 桥：使 AI 助手可以读取屏幕文字并翻译（须先启用插件 `mcp-server`） |
+| `oxelis-plugins` | 插件宿主：清单、权限、QuickJS 沙箱、签名目录与安装 |
+| `oxelis-ml` | 供 `oxelis.ml` 使用的 ONNX Runtime 后端 |
+| `oxelis-ppocr` | PaddleOCR 系列 PP-OCR 模型的推理运行器（模型由插件 `paddleocr` 提供） |
+| `oxelis-translate` | 翻译流水线：文本分块、引擎接口、并排版面 |
+| `oxelis-ipc` | daemon 与 worker 共用的帧格式 |
+
+插件库与官方插件：[oxelis-meadow](https://github.com/noctide/oxelis-meadow)。
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
-| `docs/design.md` | 完整设计文档：架构、进程分层、OCR 与翻译方案、插件接口、交互流程、实测结果 |
-| `prototype/` | 版式重建与 OCR 引擎对比的 Python 原型 |
-| `tools/winocr-test/` | 在 Windows 上测试系统 OCR 的脚本与测试图 |
-| `assets/icons/` | 图标概念稿（SVG） |
-| `crates/` | Rust 实现（进行中） |
+| `docs/design.md` | 设计文档：架构、进程分层、OCR 与翻译方案、插件体系、编辑器规格、实测结果 |
+| `plugins/official/` | 官方插件源码 |
+| `tools/` | 获取 OCR 模型包、生成第三方清单、测试系统 OCR 的脚本 |
+| `prototype/` | 版式重建与 OCR 引擎对比的 Python 原型（仅供开发） |
+| `assets/icons/` | 图标草图（SVG） |
+| `THIRD_PARTY_NOTICES.md` | 所有引用的作品、方法与规范，及其作者与许可 |
+
+## 构建与测试
+
+```bash
+cargo test --workspace --release                          # 单元与集成测试（任意平台）
+cargo build --release --target x86_64-pc-windows-gnu      # 在 Linux 上交叉编译 Windows 可执行文件
+cargo build --release                                     # 在 Windows 上直接编译
+```
+
+交叉编译需要 `rustup target add x86_64-pc-windows-gnu` 与 `gcc-mingw-w64-x86-64`。`oxelis-ml` 的真实推理测试需要设置环境变量 `OXELIS_ORT_LIB` 指向 ONNX Runtime 库文件，未设置时跳过。
 
 ## 状态
 
-早期阶段。设计与原型验证已完成，正在搭建 Rust workspace 和常驻 daemon。
+核心功能已实现并在 Linux 上测试；Windows 界面部分（覆盖层、编辑器、插件管理页、钉图、DPAPI、MCP）仅完成交叉编译，各项的验证状态见 `docs/design.md` 第 30 节。
 
-## 构建
+## 许可
 
-```bash
-cargo test --workspace                                   # 协议与 BMP 写入的单元测试（任意平台）
-cargo build --release --target x86_64-pc-windows-gnu     # 在 Linux 上交叉编译 Windows 可执行文件
-cargo build --release                                    # 在 Windows 上直接编译
-```
-
-交叉编译需要 `rustup target add x86_64-pc-windows-gnu` 和 `gcc-mingw-w64-x86-64`。
-
-## Rust 现状（第 1 步：抓屏链路）
-
-| crate | 作用 | 状态 |
-|---|---|---|
-| `oxelis-ipc` | daemon 与 worker 共用的帧格式（共享内存，44 字节表头 + 像素） | 完成，10 个测试 |
-| `oxelis-daemon` | 常驻：托盘、全局热键 Ctrl+Alt+T、开机自启、**按热键立即抓屏**并交给 worker | 能编译，**未在 Windows 上运行验证** |
-| `oxelis-worker` | 按需：读取冻结帧，写成 BMP 供检查 | 能编译，**未在 Windows 上运行验证** |
-
-当前用 GDI `BitBlt(CAPTUREBLT)` 抓屏；计划替换为 Windows Graphics Capture，帧格式不变。
+Apache-2.0，见 [LICENSE](LICENSE)。引用的第三方作品遵循各自的许可。
