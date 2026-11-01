@@ -92,7 +92,7 @@ fn shift(pts: &[Pt], origin: (i32, i32)) -> Vec<Pt> {
 
 /// Draws one annotation into `s`; `origin` is the frame position of the top-left pixel of `s`.
 pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
-    let dash = a.dashed.then(|| (a.width * 3.0 + 3.0, a.width * 2.0 + 3.0));
+    let dash = a.dashed.then_some((a.width * 3.0 + 3.0, a.width * 2.0 + 3.0));
     match &a.kind {
         Kind::Shape(kind, p, q) => {
             let outline = shapes::outline(*kind, (p.0 - origin.0 as f32, p.1 - origin.1 as f32), (q.0 - origin.0 as f32, q.1 - origin.1 as f32));

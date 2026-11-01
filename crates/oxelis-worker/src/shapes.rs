@@ -33,7 +33,7 @@ pub fn outline(kind: ShapeKind, a: Pt, b: Pt) -> Vec<Pt> {
             .collect()
         }
         ShapeKind::RoundRect => {
-            let rad = (rx.min(ry) * 0.4).min(24.0).max(0.0);
+            let rad = (rx.min(ry) * 0.4).clamp(0.0, 24.0);
             let corners = [(r - rad, t + rad, -PI / 2.0), (r - rad, bt - rad, 0.0), (l + rad, bt - rad, PI / 2.0), (l + rad, t + rad, PI)];
             let mut pts = Vec::new();
             for (ccx, ccy, start) in corners {
