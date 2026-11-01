@@ -1,0 +1,135 @@
+[
+ {
+  "text": "/// <summary>",
+  "x": 17,
+  "y": 14,
+  "w": 108,
+  "h": 20
+ },
+ {
+  "text": "/// Re-renders the ball with or without the hover halo (task M1-4).Releases the previous draw",
+  "x": 14,
+  "y": 32,
+  "w": 737,
+  "h": 22
+ },
+ {
+  "text": "/// resources first (the flip-model_swap chain rejects a new back-buffer reference while an old",
+  "x": 14,
+  "y": 51,
+  "w": 743,
+  "h": 22
+ },
+ {
+  "text": "/// one is alive), then draws once a single Present per state change, never per frame.",
+  "x": 15,
+  "y": 70,
+  "w": 685,
+  "h": 22
+ },
+ {
+  "text": "/// </summary>",
+  "x": 14,
+  "y": 90,
+  "w": 119,
+  "h": 21
+ },
+ {
+  "text": "public void Redraw(GraphicsDevice device,float dpi, Logger log, bool hover)",
+  "x": 14,
+  "y": 109,
+  "w": 595,
+  "h": 22
+ },
+ {
+  "text": "{",
+  "x": 18,
+  "y": 132,
+  "w": 14,
+  "h": 15
+ },
+ {
+  "text": "_hover = hover;",
+  "x": 54,
+  "y": 150,
+  "w": 117,
+  "h": 17
+ },
+ {
+  "text": "ReleaseDrawResources();",
+  "x": 45,
+  "y": 166,
+  "w": 188,
+  "h": 22
+ },
+ {
+  "text": "Draw(device, dpi, log, hover);",
+  "x": 45,
+  "y": 185,
+  "w": 240,
+  "h": 22
+ },
+ {
+  "text": "}",
+  "x": 20,
+  "y": 209,
+  "w": 10,
+  "h": 13
+ },
+ {
+  "text": "private void Draw(Graph icsDevice device, float dpi,Logger log, bool hover)",
+  "x": 16,
+  "y": 243,
+  "w": 584,
+  "h": 20
+ },
+ {
+  "text": "{",
+  "x": 18,
+  "y": 267,
+  "w": 14,
+  "h": 13
+ },
+ {
+  "text": "Guid iidSurface =IID.IID_IDXGISurface;",
+  "x": 47,
+  "y": 281,
+  "w": 308,
+  "h": 19
+ },
+ {
+  "text": "IDXGISurface* surface = null;",
+  "x": 47,
+  "y": 300,
+  "w": 232,
+  "h": 19
+ },
+ {
+  "text": "var hr = device.SwapChain->GetBuffer(0,&iidSurface, (void**)&surface);",
+  "x": 46,
+  "y": 319,
+  "w": 555,
+  "h": 20
+ },
+ {
+  "text": "_surface = surface;",
+  "x": 53,
+  "y": 339,
+  "w": 147,
+  "h": 17
+ },
+ {
+  "text": "log.Write($\"IDXGISwapChain1.GetBuffer:0x{(uint)hr.Value:X8}\");",
+  "x": 46,
+  "y": 355,
+  "w": 496,
+  "h": 25
+ },
+ {
+  "text": "ThrowOnFail(hr, \"GetBuffer\");",
+  "x": 50,
+  "y": 376,
+  "w": 226,
+  "h": 19
+ }
+]
