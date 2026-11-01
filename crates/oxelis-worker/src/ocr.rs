@@ -235,7 +235,10 @@ pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
         // block gap. Take the typical value among the spacings close to the smallest one.
         let smallest = diffs.iter().cloned().fold(f32::INFINITY, f32::min);
         let mut normal: Vec<f32> = diffs.iter().cloned().filter(|d| *d <= 1.5 * smallest).collect();
-        median(&mut normal).unwrap_or(1.3 * typ).max(typ)
+        // Whole-line boxes (Lines) are as tall as the glyphs, not the line pitch, so the guard
+        // against jittery tiny spacings must be looser there than for word boxes.
+        let floor = if mode == LayoutMode::Lines { 0.85 * typ } else { typ };
+        median(&mut normal).unwrap_or(1.3 * typ).max(floor)
     } else {
         1.3 * typ // too few rows to measure: derive it from the text height
     };
@@ -553,6 +556,32 @@ mod tests {
             }
         }
         out
+    }
+
+    fn ppocr_words(name: &str) -> Vec<Word> {
+        let path = format!("{}/../../prototype/ppocr_out/{name}.json", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|b| Word {
+                text: b["text"].as_str().unwrap().to_string(),
+                x: b["x"].as_f64().unwrap() as f32,
+                y: b["y"].as_f64().unwrap() as f32,
+                w: b["w"].as_f64().unwrap() as f32,
+                h: b["h"].as_f64().unwrap() as f32,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn real_ppocr_code_keeps_the_blank_line_between_methods() {
+        let out = layout(&ppocr_words("user_code"), LayoutMode::Lines);
+        println!("{}", out.join("\n"));
+        let close = out.iter().position(|l| l == "}").expect("closing brace of Redraw");
+        assert!(out[close + 1].is_empty(), "blank line after the first method:\n{}", out.join("\n"));
+        assert!(out[close + 2].starts_with("private void Draw"));
     }
 
     #[test]

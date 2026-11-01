@@ -62,6 +62,9 @@ fn main() {
     if let Some(v) = std::env::var("PPOCR_MERGE").ok().and_then(|v| v.parse::<f32>().ok()) {
         cfg.merge_gap = v;
     }
+    if let Some(v) = std::env::var("PPOCR_RETRY").ok().and_then(|v| v.parse::<f32>().ok()) {
+        cfg.retry_below = v;
+    }
     if let Some(v) = env("PPOCR_THREADS") {
         cfg.threads = v;
     }

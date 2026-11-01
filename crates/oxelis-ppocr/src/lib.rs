@@ -61,6 +61,9 @@ pub struct Config {
     pub fill_gaps: bool,
     /// Boxes of one line closer than this many text heights are read as one (0 = off).
     pub merge_gap: f32,
+    /// A line read with a score below this is read again with some margin around it; the better
+    /// reading wins (0 = off).
+    pub retry_below: f32,
     /// Grow detected boxes sideways over ink right next to them (a `///` the box left out).
     pub extend_boxes: bool,
     /// Lines wider than this many text heights are cut at blank columns and recognized in pieces
@@ -85,7 +88,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.3, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.3, retry_below: 0.97, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
     }
 }
 
@@ -284,7 +287,10 @@ impl Engine {
                 kept.push(b);
             }
         }
-        let results = self.recognize_split(&crops, &inks)?;
+        let mut results = self.recognize_split(&crops, &inks)?;
+        if self.cfg.retry_below > 0.0 {
+            self.retry_weak(bgra, w, h, &kept, typ, &mut results)?;
+        }
 
         // Is a lone symbol a UI element (a submenu arrow far right of its label)? See post::keep_result.
         let items: Vec<post::RowItem> =
@@ -298,6 +304,34 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// Reads the lines with a weak score once more, with a margin of background around the box.
+    /// The recognizer is sensitive to how tight the crop is; a different margin often fixes a
+    /// glyph (`|//` -> `///`) and the score tells which reading is better.
+    fn retry_weak(&mut self, bgra: &[u8], w: usize, h: usize, kept: &[&det::DetBox], typ: f32, results: &mut [(String, f32)]) -> Result<(), Error> {
+        let weak: Vec<usize> = (0..results.len()).filter(|&i| results[i].1 < self.cfg.retry_below && !results[i].0.trim().is_empty()).collect();
+        if weak.is_empty() {
+            return Ok(());
+        }
+        let (px, py) = (0.35 * typ, 0.25 * typ);
+        let bg = gaps::background(bgra, w, h);
+        let mut crops = Vec::with_capacity(weak.len());
+        let mut inks = Vec::with_capacity(weak.len());
+        for &i in &weak {
+            let b = kept[i];
+            let (x0, y0) = ((b.x0 - px).floor().max(0.0) as usize, (b.y0 - py).floor().max(0.0) as usize);
+            let (x1, y1) = (((b.x1 + px).ceil() as usize).min(w), ((b.y1 + py).ceil() as usize).min(h));
+            crops.push((image::crop(bgra, w, x0, y0, x1, y1), x1 - x0, y1 - y0));
+            inks.push((x0..x1).map(|x| (y0..y1).any(|y| gaps::is_ink(bgra, y * w + x, bg))).collect::<Vec<bool>>());
+        }
+        let again = self.recognize_split(&crops, &inks)?;
+        for (&i, r) in weak.iter().zip(again) {
+            if r.1 > results[i].1 {
+                results[i] = r;
+            }
+        }
+        Ok(())
     }
 
     /// Recognizes crops; a very wide one is cut at blank columns and recognized in pieces that are
