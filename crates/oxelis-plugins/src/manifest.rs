@@ -49,6 +49,19 @@ pub struct SettingDef {
     pub default: String,
 }
 
+/// Somebody else's work a plugin uses (a model, a service, a program). The name is written exactly
+/// as its owner writes it; the app shows these lines wherever the plugin is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credit {
+    /// The work's own name, unchanged: `PaddleOCR`, `MTranServer`, `Hy-MT2`.
+    pub name: String,
+    /// Who made it.
+    pub by: String,
+    /// Its license as the owner states it, or a plain note when it could not be checked.
+    pub license: String,
+    pub url: String,
+}
+
 /// Files of a model pack: a plugin that brings an OCR engine's models. The engine code that reads
 /// them is a generic runner in the app (`engine`: the model family it speaks); the models, the
 /// dictionary and the runtime library are the plugin's, so the app ships without any of them.
@@ -79,6 +92,17 @@ pub struct Manifest {
     /// plugin manager so the user knows before enabling. Informational: the host does not rely on it.
     pub provides: Vec<String>,
     pub ocr: Option<OcrPack>,
+    /// Third-party work the plugin uses; required when it uses a model, a service or a program of others.
+    pub credits: Vec<Credit>,
+}
+
+impl Manifest {
+    /// Does the plugin build on others' work (a network service, a model) without crediting it?
+    /// The publisher tool refuses such plugins.
+    pub fn lacks_credits(&self) -> bool {
+        let uses_others = !self.permissions.net.is_empty() || !self.permissions.net_from_settings.is_empty() || self.permissions.ml || self.ocr.is_some();
+        uses_others && self.credits.is_empty()
+    }
 }
 
 fn inside_folder(p: &str) -> bool {
@@ -162,7 +186,19 @@ impl Manifest {
                 Some(pack)
             }
         };
+        let mut credits = Vec::new();
+        if let Some(list) = v.get("credits").and_then(Value::as_array) {
+            for c in list {
+                let field = |k: &str| text(c, k).filter(|t| !t.trim().is_empty() && t.chars().count() <= 200).ok_or_else(|| format!("manifest.json: every credit needs \"{k}\" (at most 200 characters)"));
+                let url = field("url")?;
+                if !url.starts_with("https://") {
+                    return Err(format!("manifest.json: credit url {url:?} must be an https:// address"));
+                }
+                credits.push(Credit { name: field("name")?, by: field("by")?, license: field("license")?, url });
+            }
+        }
         Ok(Manifest {
+            credits,
             ocr,
             name: text(&v, "name").unwrap_or_else(|| id.clone()),
             id,
@@ -197,6 +233,20 @@ mod tests {
         assert!(Manifest::parse(r#"{"id":"ocr-x","version":"1.0.0","ocr":{"engine":"ppocr","det":"../d","rec":"r","dict":"k"}}"#).unwrap_err().contains("inside"));
         assert!(Manifest::parse(r#"{"id":"ocr-x","version":"1.0.0","ocr":{"engine":"ppocr","det":"d"}}"#).unwrap_err().contains("ocr.rec"));
         assert!(Manifest::parse(r#"{"id":"plain","version":"1.0.0"}"#).unwrap().ocr.is_none());
+    }
+
+    #[test]
+    fn credits_are_read_checked_and_required_for_plugins_that_build_on_others() {
+        let m = Manifest::parse(r#"{"id":"c1","version":"1.0.0","permissions":{"ml":true},"credits":[{"name":"Hy-MT2","by":"Tencent Hunyuan","license":"see the model page","url":"https://github.com/Tencent-Hunyuan/Hy-MT2"}]}"#).unwrap();
+        assert_eq!((m.credits[0].name.as_str(), m.credits[0].by.as_str()), ("Hy-MT2", "Tencent Hunyuan"));
+        assert!(!m.lacks_credits());
+        assert!(Manifest::parse(r#"{"id":"c1","version":"1.0.0","permissions":{"ml":true}}"#).unwrap().lacks_credits());
+        assert!(Manifest::parse(r#"{"id":"c1","version":"1.0.0","permissions":{"net":["api.x.com"]}}"#).unwrap().lacks_credits());
+        assert!(Manifest::parse(r#"{"id":"c1","version":"1.0.0","ocr":{"engine":"ppocr","det":"d","rec":"r","dict":"k"}}"#).unwrap().lacks_credits());
+        // a plugin that only computes needs none
+        assert!(!Manifest::parse(r#"{"id":"c1","version":"1.0.0","provides":["buttons"]}"#).unwrap().lacks_credits());
+        assert!(Manifest::parse(r#"{"id":"c1","version":"1.0.0","credits":[{"name":"X","by":"Y","license":"MIT","url":"http://x.org"}]}"#).unwrap_err().contains("https"));
+        assert!(Manifest::parse(r#"{"id":"c1","version":"1.0.0","credits":[{"name":"X","by":"","license":"MIT","url":"https://x.org"}]}"#).unwrap_err().contains("\"by\""));
     }
 
     #[test]

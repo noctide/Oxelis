@@ -42,6 +42,8 @@ pub struct Entry {
     /// from its manifest so that people see it before installing.
     pub kinds: Vec<String>,
     pub net: Vec<String>,
+    /// Others' work the plugin uses, copied from its manifest (signed with the rest).
+    pub credits: Vec<crate::manifest::Credit>,
     pub url: String,
     pub sha256: String,
     pub size: usize,
@@ -109,6 +111,16 @@ pub fn parse_index(text: &str, public_key_hex: &str) -> Result<Vec<Entry>, Strin
             description: s("description").unwrap_or_default(),
             kinds: list(p, "kinds"),
             net: list(p, "net"),
+            credits: p
+                .get("credits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    let f = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_string);
+                    Some(crate::manifest::Credit { name: f("name")?, by: f("by")?, license: f("license")?, url: f("url")? })
+                })
+                .collect(),
             id,
             version,
             tier,
@@ -279,7 +291,7 @@ mod tests {
     fn entry_for(bytes: &[u8], id: &str, version: &str, tier: Tier) -> Entry {
         Entry {
             id: id.into(), name: id.into(), version: version.into(), author: String::new(), description: String::new(), tier,
-            kinds: vec![], net: vec![], url: "https://raw.githubusercontent.com/x/y.zip".into(), sha256: hex(&Sha256::digest(bytes)), size: bytes.len(),
+            kinds: vec![], net: vec![], credits: vec![], url: "https://raw.githubusercontent.com/x/y.zip".into(), sha256: hex(&Sha256::digest(bytes)), size: bytes.len(),
         }
     }
 

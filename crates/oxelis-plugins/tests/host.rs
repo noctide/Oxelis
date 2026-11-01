@@ -498,3 +498,27 @@ fn the_mtran_plugin_reads_the_usual_answer_shapes_and_maps_codes() {
     let p = load(&m, &js, down, Limits::default()).unwrap();
     assert!(p.translate("mtran", &t("a"), None, "en").unwrap_err().contains("HTTP 401"));
 }
+
+#[test]
+fn the_hymt2_plugin_uses_the_models_own_prompt_and_every_official_plugin_credits_others() {
+    let (m, js) = sample("translate-hymt2");
+    let net = Net::new(vec![("http://localhost:8080/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":" 你好 "}}]}"#)]);
+    let p = load(&m, &js, net.clone(), Limits::default()).unwrap();
+    assert_eq!(p.translate("hymt2", &["Hello".to_string(), "Hello again".to_string()], None, "zh-CN").unwrap(), vec!["你好", "你好"]);
+    assert_eq!(net.seen.lock().unwrap().len(), 2, "one request per text");
+    let down = Net::new(vec![("http://localhost:8080/", 500, "oops")]);
+    assert!(load(&m, &js, down, Limits::default()).unwrap().translate("hymt2", &["a".to_string()], None, "en").unwrap_err().contains("HTTP 500"));
+
+    // the policy: a plugin that builds on others' work names them, in the owners' own words
+    let root = format!("{}/../../plugins/official", env!("CARGO_MANIFEST_DIR"));
+    let mut checked = 0;
+    for entry in std::fs::read_dir(root).unwrap() {
+        let dir = entry.unwrap().path();
+        let manifest = Manifest::parse(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert!(!manifest.lacks_credits(), "{} uses others' work but has no credits", manifest.id);
+        checked += 1;
+    }
+    assert!(checked >= 10);
+    let m = Manifest::parse(&std::fs::read_to_string(format!("{}/../../plugins/official/paddleocr/manifest.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+    assert!(m.credits.iter().any(|c| c.name.starts_with("PaddleOCR") && c.license == "Apache-2.0"), "the original name, not a new one");
+}

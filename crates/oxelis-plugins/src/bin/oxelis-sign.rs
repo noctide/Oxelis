@@ -61,6 +61,10 @@ fn index(repo: &Path, base: &str, key_file: &Path) -> Result<(), String> {
                 println!("skipping {} (model pack: publish its archive as a release asset)", m.id);
                 continue;
             }
+            // others' work must be named: the publisher tool will not list a plugin without credits
+            if m.lacks_credits() {
+                return Err(format!("{}: the plugin uses a service, model or program of others but its manifest has no \"credits\" (name, by, license, url)", m.id));
+            }
             let bytes = pack(&dir)?;
             let name = format!("{}-{}.zip", m.id, m.version);
             std::fs::write(dist.join(&name), &bytes).map_err(|e| e.to_string())?;
@@ -72,6 +76,7 @@ fn index(repo: &Path, base: &str, key_file: &Path) -> Result<(), String> {
                 "id": m.id, "name": m.name, "version": m.version, "author": m.author, "description": m.description,
                 "tier": if tier == Tier::Official { "official" } else { "community" },
                 "kinds": kinds, "net": m.permissions.net,
+                "credits": m.credits.iter().map(|c| json!({ "name": c.name, "by": c.by, "license": c.license, "url": c.url })).collect::<Vec<_>>(),
                 "url": format!("{base}/{name}"), "sha256": hex(&Sha256::digest(&bytes)), "size": bytes.len(),
             }));
             println!("packed {name} ({} bytes)", bytes.len());

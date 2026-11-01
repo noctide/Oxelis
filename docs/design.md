@@ -1248,7 +1248,7 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 
 ### 30.12 OCR 模型包、本机翻译、密钥加密
 
-- **OCR 模型包**：清单里的 `ocr: {engine, det, rec, dict, runtime}` 声明一个模型包插件（官方的是 `ocr-ppocr`）。程序本体不带任何模型和 `onnxruntime.dll`；`oxelis_plugins::ocr_packs` 找出已启用且文件齐全的包，worker 从包里加载。没有包时回退到 Windows 自带 OCR。模型包不需要 `main.js`。`tools/fetch-ocr-assets.py` 生成 `ocr-ppocr` 文件夹（模型不进仓库）。
+- **OCR 模型包**：清单里的 `ocr: {engine, det, rec, dict, runtime}` 声明一个模型包插件（官方的是 `paddleocr`）。程序本体不带任何模型和 `onnxruntime.dll`；`oxelis_plugins::ocr_packs` 找出已启用且文件齐全的包，worker 从包里加载。没有包时回退到 Windows 自带 OCR。模型包不需要 `main.js`。`tools/fetch-ocr-assets.py` 生成 `paddleocr` 文件夹（模型不进仓库）。
 - **诚实的折中**：PP-OCR 的检测、识别、版面代码（`oxelis-ppocr`）仍在程序里，当作"PP-OCR 系列模型的通用运行器"；换成别的模型族要加新的运行器，或者以后做 `api.ml`/WASM 层让插件自带推理代码。纯 JS 做检测后处理太慢，所以这一步没有走 JS。
 - **离线翻译**：没有把神经翻译模型嵌进程序（本环境访问不到模型站，也无法验证推理正确性，所以不写盲写的解码器）。改为让插件访问本机服务：`http://localhost`/`127.0.0.1` 允许明文 http（其他地址仍只许 https），`translate-openai` 可指向本机 Ollama（`http://localhost:11434/v1`，无需密钥），新增 `translate-libre`（本机 LibreTranslate/Argos）。要完全离线，禁用联网的翻译插件即可。
 - **MTranServer**（xxnuo/MTranServer，Apache-2.0，Firefox Translations 的 Bergamot 模型，纯 CPU）：新增官方插件 `translate-mtran`，调用它的 `POST /translate/batch`（默认 `http://localhost:8989`，可选 Bearer 令牌）。它的文档没有写响应格式，插件按常见的几种形状（`translations`/`results`/数组，元素为字符串或带 `text`/`translatedText` 的对象）读取，读不出来时把服务器返回的开头贴在错误里；语言码把 `zh-CN`→`zh-Hans`、`zh-TW`→`zh-Hant`。源语言默认 `auto`，服务器若不支持，在插件设置里填 `en`。**没有对真实服务器测过**，只用模拟响应测过。
@@ -1286,6 +1286,17 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 - **实现**：`oxelis-plugins` 里只有张量类型和 `Ml` trait（无原生依赖，用假引擎测试）；`oxelis-ml` 是 ONNX Runtime 后端，用和 OCR 相同的方式运行时加载库（OCR 模型包里的 `onnxruntime.dll`），第一个插件加载模型时才初始化。用真实 ONNX 模型在 Linux 上测过 float/int64 张量、错误输入和缺文件。
 - **已知限制**：①张量经 JSON 传递，几万个元素的输出（如大词表 logits）每次要几十毫秒，足够做短句翻译，但做图像检测要换成二进制传递；②一次 `run` 在原生代码里执行，60 秒的超时打断不了它；③同一进程里 OCR 引擎和 `oxelis.ml` 各初始化一次 ONNX Runtime，同一个库文件应当没问题，但没有在 Windows 上验证；④WASM 层不做：`oxelis.ml` 已覆盖重计算的需求。
 - **现在能做什么**：写一个离线翻译插件（OPUS-MT 之类的 ONNX 编码器/解码器 + JS 里的分词和束搜索），或一个其他 OCR 引擎插件，不需要改程序。本环境拿不到模型，所以没有随附具体的模型插件。
+
+### 30.17 他人的成果：署名、原名、不随程序安装
+
+用户定的规矩：用了谁的东西都要标出来，名字不能改，别人的模型放在插件里、不随程序安装，因为那是别人的成就。具体做法：
+
+1. **原名**：第三方的名字一律照原样写（`PaddleOCR`、`MTranServer`、`Hy-MT2`、`LibreTranslate`、`ONNX Runtime`），不起我们自己的别名。OCR 插件因此从 `ocr-ppocr` 改名为 `paddleocr`。`oxelis-ppocr` 这个 crate 只是 PP-OCR 模型的运行器，文件头写明模型是 PaddleOCR 的。
+2. **署名**：清单里的 `credits`（`name`、`by`、`license`、`url`，都必填，url 必须是 https）。插件管理页在详情里列出，在线目录里也带着（随目录一起签名），安装前就能看到。许可查不到时如实写"没有写明，使用前请读模型页面"，不替别人编许可。
+3. **强制**：用到别人的服务或模型的插件（有 `net`、`netFromSettings`、`ml` 或 `ocr`）没有 `credits`，发布者工具 `oxelis-sign index` 拒绝收录；测试里也检查仓库里每个官方插件都有。
+4. **不随程序安装**：程序本体不含任何翻译或 OCR 模型。模型和运行库放在插件里，由用户从官方目录或模型主人那里安装；`paddleocr` 因为太大不进目录，由 `tools/fetch-ocr-assets.py` 从原发布包取。翻译类的 `translate-hymt2`、`translate-mtran`、`translate-libre` 只连用户自己运行的本机服务，模型由用户从主人那里下载。
+5. **总清单**：`THIRD_PARTY_NOTICES.md` 由 `tools/gen-notices.py` 生成（87 个 Rust 库来自 `cargo metadata`，模型、程序、服务手写），依赖变了就重新生成。
+6. **Hy-MT2**：官方插件 `translate-hymt2` 用它 README 里的提示词和推荐采样参数，一条一请求，服务器是 llama.cpp / vLLM / Ollama 的 OpenAI 兼容接口。它的 README 没写许可证，插件和清单里照实写明，使用前要自己读模型页面（我这里访问不到 Hugging Face，没法替你确认）。**没有对真实服务器测过**。
 
 ## 31. 截屏编辑器的布局与功能（用户给定）
 

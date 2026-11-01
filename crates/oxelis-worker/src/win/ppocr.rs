@@ -13,7 +13,7 @@ pub struct Assets {
 }
 
 /// Finds the OCR models. The app carries none: they come from an OCR model-pack plugin
-/// (`plugins/official/ocr-ppocr/`, see docs/design.md 30.12). With `dir` given (development) the old
+/// (`plugins/official/paddleocr/`, see docs/design.md 30.12). With `dir` given (development) the old
 /// layout `<dir>/models/ppocr/{det.onnx,rec.onnx,dict.txt}` + `<dir>/onnxruntime.dll` is used instead.
 pub fn find_assets(dir: Option<&Path>) -> Option<Assets> {
     if let Some(d) = dir {

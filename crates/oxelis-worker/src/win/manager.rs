@@ -130,6 +130,15 @@ fn permissions_text(m: &Manifest) -> String {
     lines.join("\r\n")
 }
 
+/// "Uses the work of others" lines, with the owners' own names.
+fn credits_text(credits: &[oxelis_plugins::Credit]) -> String {
+    if credits.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = credits.iter().map(|c| format!("  · {} — {}（{}）{}", c.name, c.by, c.license, c.url)).collect();
+    format!("\r\n\r\n使用了他人的成果（名称、作者和许可都按原样写出）：\r\n{}", lines.join("\r\n"))
+}
+
 fn details(it: &Item) -> String {
     match (&it.found.manifest, it.manifest()) {
         (Err(e), _) => format!("这个文件夹里的插件无法加载：\r\n{e}\r\n\r\n{}", it.found.dir.display()),
@@ -140,12 +149,13 @@ fn details(it: &Item) -> String {
                 Trust::Dev => "开发中的插件：和社区插件一样，需要你确认权限。",
             };
             format!(
-                "{}  {}\r\n作者：{}\r\n{}\r\n\r\n{trust}\r\n\r\n权限：\r\n{}\r\n\r\n每次调用最多运行 60 秒，内存上限 48 MB。\r\n{}",
+                "{}  {}\r\n作者：{}\r\n{}\r\n\r\n{trust}\r\n\r\n权限：\r\n{}{}\r\n\r\n每次调用最多运行 60 秒，内存上限 48 MB。\r\n{}",
                 m.name,
                 m.version,
                 if m.author.is_empty() { "（未写）" } else { &m.author },
                 m.description,
                 permissions_text(m),
+                credits_text(&m.credits),
                 it.found.dir.display()
             )
         }
@@ -214,13 +224,14 @@ fn online_details(e: &Entry) -> String {
     let who = if e.tier == Tier::Official { "官方插件，由 Oxelis 项目维护；安装后直接启用。" } else { "社区插件，来自第三方；安装后需要你确认权限才会运行。" };
     let net = if e.net.is_empty() { "不联网".to_string() } else { format!("联网（仅 https），只访问：{}", e.net.join("、")) };
     format!(
-        "{}  {}\r\n作者：{}\r\n{}\r\n\r\n{who}\r\n\r\n目录里写明的权限：{net}\r\n大小：{} KB\r\nSHA-256：{}\r\n\r\n目录和文件都经过签名/校验和核对，不符合就不会安装。",
+        "{}  {}\r\n作者：{}\r\n{}\r\n\r\n{who}\r\n\r\n目录里写明的权限：{net}{credits}\r\n大小：{size} KB\r\nSHA-256：{}\r\n\r\n目录和文件都经过签名/校验和核对，不符合就不会安装。",
         e.name,
         e.version,
         if e.author.is_empty() { "（未写）" } else { &e.author },
         e.description,
-        e.size / 1024 + 1,
-        e.sha256
+        e.sha256,
+        credits = credits_text(&e.credits),
+        size = e.size / 1024 + 1
     )
 }
 

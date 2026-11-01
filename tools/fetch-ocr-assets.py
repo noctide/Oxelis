@@ -11,13 +11,13 @@ onnxruntime.dll needs the Microsoft Visual C++ 2015-2022 Redistributable (vc_red
 target machine; most PCs already have it. Without it the DLL fails to load and the worker falls back
 to Windows OCR.
 
-Result: the folder of the OCR model-pack plugin `ocr-ppocr` (docs/design.md 30.12), to be copied to
-plugins/official/ocr-ppocr/ :
+Result: the folder of the OCR model-pack plugin `paddleocr` (docs/design.md 30.12), to be copied to
+plugins/official/paddleocr/ :
   manifest.json  det.onnx  rec.onnx  dict.txt  onnxruntime.dll  onnxruntime_providers_shared.dll
 
 Licenses: the PaddleOCR models are Apache-2.0, ONNX Runtime is MIT.
 
-usage: python3 tools/fetch-ocr-assets.py [output_dir]      (default: dist/ocr-ppocr)
+usage: python3 tools/fetch-ocr-assets.py [output_dir]      (default: dist/paddleocr)
 """
 import hashlib
 import subprocess
@@ -84,7 +84,7 @@ def write_dict(wheel: Path, dest: Path) -> None:
 
 
 def main() -> None:
-    out = Path(sys.argv[1] if len(sys.argv) > 1 else "dist/ocr-ppocr")
+    out = Path(sys.argv[1] if len(sys.argv) > 1 else "dist/paddleocr")
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         print("downloading onnxocr (PP-OCR models) ...")
@@ -99,10 +99,10 @@ def main() -> None:
         )
         for member in ORT_DLLS:
             extract(ort, member, out / Path(member).name)
-    manifest = Path(__file__).resolve().parent.parent / "plugins/official/ocr-ppocr/manifest.json"
+    manifest = Path(__file__).resolve().parent.parent / "plugins/official/paddleocr/manifest.json"
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_bytes(manifest.read_bytes())
-    print(f"done. Copy the folder {out} to plugins/official/ocr-ppocr/ (next to oxelis-worker.exe).")
+    print(f"done. Copy the folder {out} to plugins/official/paddleocr/ (next to oxelis-worker.exe).")
 
 
 if __name__ == "__main__":

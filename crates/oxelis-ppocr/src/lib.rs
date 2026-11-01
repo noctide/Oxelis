@@ -1,4 +1,7 @@
-//! PP-OCR on ONNX Runtime: detect text lines, then recognize each one.
+//! A runner for the PP-OCR models of PaddleOCR (PaddlePaddle authors, Baidu; Apache-2.0,
+//! https://github.com/PaddlePaddle/PaddleOCR) on ONNX Runtime (Microsoft; MIT): detect text lines,
+//! then recognize each one. The models are PaddleOCR's work and are not part of this repository;
+//! they come with the `paddleocr` plugin. See THIRD_PARTY_NOTICES.md.
 //!
 //! Built for screen text: boxes are axis-aligned, there is no angle classifier, and the detector
 //! never enlarges its input. See docs/design.md for the measurements behind those choices.

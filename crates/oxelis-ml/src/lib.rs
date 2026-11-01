@@ -42,7 +42,7 @@ impl LazyOrt {
     fn engine(&self) -> Result<std::sync::Arc<Ort>, String> {
         let mut slot = self.inner.lock().map_err(|_| "poisoned")?;
         slot.get_or_insert_with(|| {
-            let lib = find_runtime(&self.plugins_root, &self.exe_dir).ok_or("no ONNX Runtime library found: install the ocr-ppocr plugin (it carries onnxruntime.dll)")?;
+            let lib = find_runtime(&self.plugins_root, &self.exe_dir).ok_or("no ONNX Runtime library found: install the paddleocr plugin (it carries onnxruntime.dll)")?;
             Ort::new(&lib).map(std::sync::Arc::new)
         })
         .clone()
