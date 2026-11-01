@@ -1,8 +1,10 @@
 //! Text detection (DBNet) pre- and post-processing.
 //!
 //! Screen text is horizontal, so each connected region of the probability map is turned into an
-//! axis-aligned box instead of a rotated rectangle. The rest follows PaddleOCR's DB post-process:
-//! threshold, 2x2 dilation, score filter, unclip.
+//! axis-aligned box instead of a rotated rectangle. The rest follows the DB post-processing of
+//! PaddleOCR (Apache-2.0), itself based on Liao et al., "Real-time Scene Text Detection with
+//! Differentiable Binarization" (AAAI 2020): threshold, 2x2 dilation, score filter, unclip. This is
+//! an independent implementation; no PaddleOCR or OpenCV code is included.
 
 #[derive(Clone, Debug)]
 pub struct DetParams {

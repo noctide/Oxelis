@@ -1,4 +1,5 @@
-//! Text recognition (CRNN + CTC) pre- and post-processing.
+//! Text recognition pre- and post-processing for CRNN models (Shi et al., 2015) with greedy CTC
+//! decoding (Graves et al., 2006), using the character table layout of the PaddleOCR models.
 use crate::image::resize_normalize_chw;
 
 /// Character table in the order the model's output channels use: index 0 is the CTC blank, then the

@@ -1224,79 +1224,106 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 - **MCP 服务器也是插件**：核心里不放 MCP。需要常驻的插件（MCP 服务器）不跑在 daemon 里（daemon 只有 1.4 MB，不加 JS 引擎），而是由一个单独的"插件宿主"进程 `oxelis-host.exe` 承载：AI 客户端用标准输入输出启动它，它加载 MCP 插件；插件通过核心提供的本地通道（命名管道）调用截屏、识别、取色。核心只需要提供这个通道和权限（`api.core`），不知道 MCP 是什么。
 - OCR 引擎也是插件（见 30.6 之后的讨论）：核心只带截图、版式、面板、插件宿主和 ONNX 运行时的加载器；Windows 自带 OCR 一键启用，PP-OCR 等作为官方插件下载，OCR 前后处理用 WASM。这一步还没做。
 
-### 30.10 当前实现状态
+### 30.10 实现状态
 
 | 部分 | 状态 |
 |---|---|
-| `oxelis-plugins`：清单、权限（https、域名白名单、`netFromSettings`）、QuickJS 沙箱（48 MB、60 秒）、`translate` 注册、`http.fetch/fetchAll`、`settings`、`log`、`commands`/`events` 可注册可调用 | 已完成，13 个集成测试 |
-| 翻译核心里没有任何联网引擎 | 已完成 |
-| 官方翻译插件：Google、MyMemory、DeepL、OpenAI 兼容（DeepSeek 等） | 已完成，用模拟网络测过；DeepL 用户在真机上跑通 |
-| 界面扩展（按钮、面板、布局、主题、`ocr` 事件后处理）：见 30.11 | 已完成（编辑器内；Windows 上未实机验证） |
-| 设置页、权限确认界面、应用内浏览安装、签名 | 未做 |
-| OCR 插件、`api.ml`、WASM 层、MCP 插件和 `oxelis-host.exe` | 未做 |
+| 插件宿主：清单、权限（https、主机白名单、`netFromSettings`）、QuickJS 沙箱（48 MB、60 秒）、翻译器注册、`http.fetch/fetchAll`、`settings`、`log`、命令与事件 | 已实现并通过集成测试 |
+| 翻译核心不包含任何联网引擎 | 已实现 |
+| 官方翻译插件：Google Translate、MyMemory、DeepL、OpenAI 兼容接口、LibreTranslate、MTranServer、Hy-MT2 | 已实现；以模拟网络测试，其中 DeepL 已由用户在真机验证 |
+| 编辑器界面扩展（按钮、面板、主题、布局、`ocr` 事件后处理） | 已实现，见 30.11；Windows 上未验证 |
+| OCR 模型包、本机翻译服务、密钥加密 | 已实现，见 30.12；Windows 上未验证 |
+| 签名目录、应用内浏览与安装 | 已实现，见 30.13；Windows 上未验证 |
+| MCP 桥 `oxelis-host.exe` | 已实现，见 30.14；Windows 上未验证 |
+| 钉图合并为单一进程 | 已实现，见 30.15；Windows 上未验证 |
+| `oxelis.ml`（插件自带 ONNX 模型） | 已实现，见 30.16；后端在 Linux 上以真实模型测试 |
+| 署名与原名规则 | 已实现，见 30.17 |
+| WASM 层 | 不实现：`oxelis.ml` 已覆盖需要大量计算的场景 |
 
 ### 30.11 编辑器插件接口
 
-- 清单新增 `provides`（`buttons`、`panels`、`theme`、`layout`、`events`）。只有声明了的插件才会在编辑器里启动；插件管理器显示它，用户启用前就知道它要改什么。
-- 宿主（`oxelis-worker/src/win/uihost.rs`）在选区变为可编辑时加载这些插件，QuickJS 不是 `Send`，所以全部在覆盖层线程里调用；每次调用仍受 60 秒/48 MB 限制。
-- 能力：`oxelis.ui.addButton`（加到所属组末尾）、`addPanel`（文字面板，自带开关按钮）、`hide`（隐藏内置按钮，`cancel`/`translate` 不可隐藏）、`theme.set`（强调色、条背景）、`layout.set`（工具条优先在上方）、`on('selection'|'ocr'|'translated')`。
-- `ocr` 事件可返回新的行数组：识别结果显示前由插件后处理，多个插件依次接力。
-- 插件不能直接动界面：`oxelis.app.notify/copy/run` 只入队（每次调用最多 64 条），调用返回后由界面执行；`copy` 需要清单里 `permissions.clipboard`，`run` 只允许 `copy/save/pin/ocr/translate/cancel`。
-- 纯数据部分（`uiext.rs`：按钮合并、隐藏、颜色解析、请求校验）在任何系统上都有测试；Windows 上的绘制与点击没有实机验证。
-- 官方示例：`text-tools`（合并为一段、去空行、去行尾空格）、`selection-stats`（统计面板）、`theme-amber`（主题 + 布局）。
-- 结果界面（识别后）没有工具条：插件的按钮和面板开关改成识别面板下方的一排小按钮（`draw_plugin_strip`），依赖识别文字的按钮（合并、去空行）在那里使用；面板在两个阶段都显示。
+- **声明**：清单字段 `provides`（`buttons`、`panels`、`theme`、`layout`、`events`）。仅声明了这些项的插件会在编辑器中启动；插件管理器在启用前显示该字段。
+- **宿主**：`oxelis-worker/src/win/uihost.rs` 在选区进入可编辑状态时加载这些插件。QuickJS 运行时不是 `Send`，因此所有调用都在覆盖层线程上进行；每次调用仍受 60 秒和 48 MB 的限制。
+- **能力**：`oxelis.ui.addButton`（追加到所属分组末尾）、`addPanel`（文本面板，附带显示开关）、`hide`（隐藏内置按钮；`cancel` 与 `translate` 不可隐藏）、`theme.set`（强调色、工具条背景）、`layout.set`（工具条优先置于选区上方）、`on('selection' | 'ocr' | 'translated')`。
+- **事件**：`ocr` 事件的处理函数可返回新的行数组，在识别结果显示前对其后处理；多个插件依次处理。
+- **请求队列**：插件不直接操作界面。`oxelis.app.notify/copy/run` 仅将请求入队（每次调用至多 64 条），调用返回后由界面执行。`copy` 需要清单声明 `permissions.clipboard`；`run` 仅允许 `copy`、`save`、`pin`、`ocr`、`translate`、`cancel`。
+- **结果界面**：识别完成后工具条不再显示，插件按钮与面板开关改为显示在识别面板下方（`draw_plugin_strip`）；依赖识别文本的按钮在该位置使用。面板在两个阶段均可显示。
+- **测试**：按钮合并、隐藏、颜色解析与请求校验（`uiext.rs`）在任意平台测试。Windows 上的绘制与点击交互未经验证。
+- **官方示例**：`text-tools`、`selection-stats`、`theme-amber`。
 
-### 30.12 OCR 模型包、本机翻译、密钥加密
+### 30.12 OCR 模型包、本机翻译服务与密钥加密
 
-- **OCR 模型包**：清单里的 `ocr: {engine, det, rec, dict, runtime}` 声明一个模型包插件（官方的是 `paddleocr`）。程序本体不带任何模型和 `onnxruntime.dll`；`oxelis_plugins::ocr_packs` 找出已启用且文件齐全的包，worker 从包里加载。没有包时回退到 Windows 自带 OCR。模型包不需要 `main.js`。`tools/fetch-ocr-assets.py` 生成 `paddleocr` 文件夹（模型不进仓库）。
-- **诚实的折中**：PP-OCR 的检测、识别、版面代码（`oxelis-ppocr`）仍在程序里，当作"PP-OCR 系列模型的通用运行器"；换成别的模型族要加新的运行器，或者以后做 `api.ml`/WASM 层让插件自带推理代码。纯 JS 做检测后处理太慢，所以这一步没有走 JS。
-- **离线翻译**：没有把神经翻译模型嵌进程序（本环境访问不到模型站，也无法验证推理正确性，所以不写盲写的解码器）。改为让插件访问本机服务：`http://localhost`/`127.0.0.1` 允许明文 http（其他地址仍只许 https），`translate-openai` 可指向本机 Ollama（`http://localhost:11434/v1`，无需密钥），新增 `translate-libre`（本机 LibreTranslate/Argos）。要完全离线，禁用联网的翻译插件即可。
-- **MTranServer**（xxnuo/MTranServer，Apache-2.0，Firefox Translations 的 Bergamot 模型，纯 CPU）：新增官方插件 `translate-mtran`，调用它的 `POST /translate/batch`（默认 `http://localhost:8989`，可选 Bearer 令牌）。它的文档没有写响应格式，插件按常见的几种形状（`translations`/`results`/数组，元素为字符串或带 `text`/`translatedText` 的对象）读取，读不出来时把服务器返回的开头贴在错误里；语言码把 `zh-CN`→`zh-Hans`、`zh-TW`→`zh-Hant`。源语言默认 `auto`，服务器若不支持，在插件设置里填 `en`。**没有对真实服务器测过**，只用模拟响应测过。
-- **密钥加密**：清单里 `secret: true` 的设置在 `plugins/data/<id>.json` 里以 `dpapi:<hex>` 保存（Windows DPAPI，绑定当前 Windows 账户）；加密失败时不写入，绝不悄悄存明文；换账户后打不开的值视为未填写。旧的明文值仍可读取，在管理页保存一次后改为加密。非 secret 的设置保持明文便于手改。
-- 状态：以上逻辑在 Linux 上有测试（用假的加密器）；DPAPI 调用、模型包在真机上的加载没有在 Windows 上验证。
+- **OCR 模型包**：清单字段 `ocr: {engine, det, rec, dict, runtime}` 声明一个模型包插件，官方模型包为 `paddleocr`。程序本体不包含任何模型及 ONNX Runtime 库；`oxelis_plugins::ocr_packs` 返回已启用且文件完整的模型包，worker 由其加载。无模型包时回退到 Windows 自带 OCR。模型包无需 `main.js`。`tools/fetch-ocr-assets.py` 生成 `paddleocr` 文件夹，模型文件不进入代码仓库。
+- **运行器**：`oxelis-ppocr` 是 PaddleOCR 系列 PP-OCR 模型的推理与版面后处理代码，保留在程序内；支持其他模型族需要新增运行器，或由插件通过 `oxelis.ml`（30.16）自带推理逻辑。检测结果的后处理在 JavaScript 中执行过慢，因此未采用插件实现。
+- **离线翻译**：程序不内置神经翻译模型。插件可通过本机服务翻译：`http://localhost` 与 `127.0.0.1` 允许使用明文 http，其他地址仍限 https。可用方案包括 `translate-openai` 指向本机 Ollama（`http://localhost:11434/v1`，无需密钥）、`translate-libre`（LibreTranslate）、`translate-mtran`（MTranServer）与 `translate-hymt2`（Hy-MT2）。需要完全离线时，停用联网的翻译插件即可。
+- **MTranServer**（xxnuo/MTranServer，Apache-2.0，使用 Mozilla Firefox Translations 的 Bergamot 模型，仅需 CPU）：插件调用 `POST /translate/batch`（默认 `http://localhost:8989`，可选 Bearer 令牌）。其文档未给出响应格式，插件按常见结构读取（`translations`、`results` 或数组，元素为字符串或含 `text`/`translatedText` 的对象），无法识别时在错误信息中附上响应开头。语言码映射：`zh-CN` → `zh-Hans`，`zh-TW` → `zh-Hant`。源语言默认 `auto`，服务器不支持时在插件设置中改为 `en`。仅以模拟响应测试，未对真实服务器验证。
+- **密钥加密**：清单中 `secret: true` 的设置在 `plugins/data/<id>.json` 中以 `dpapi:<hex>` 存储（Windows DPAPI，绑定当前 Windows 账户）。加密失败时不写入；换用其他账户后无法解密的值视为未填写。早期的明文值仍可读取，在管理页保存一次后转为密文。非机密设置保持明文，便于手工编辑。
+- **验证状态**：上述逻辑在 Linux 上以模拟加密器测试；DPAPI 调用及模型包在 Windows 上的加载未经验证。
 
 ### 30.13 签名目录与应用内浏览安装
 
-- **信任链**：发布者用 Ed25519 私钥签 `index.json`；程序里编译进公钥（`crates/oxelis-plugins/meadow.pub`）。目录里每个插件有 `tier`（official/community）、`url`、`sha256`、`size`，以及从清单抄来的 `kinds`/`net`，用户安装前就能看到它联网到哪里。签名覆盖整个插件列表（含 tier 和 url），改动任何一项签名都失败。
-- **安装**（`oxelis_plugins::catalog::install`）：只允许 https 且主机在 GitHub 的几个域名内；下载后先核对 SHA-256，再解到临时目录（拒绝 `..`、绝对路径、盘符、反斜杠、链接，限制 128 MB 和 2000 个文件，防压缩炸弹），清单里的 id 和版本必须等于目录里写的，最后才改名到 `official/` 或 `community/`。任何一步失败，已装的旧版本不动。同一个 id 装成另一档时，旧档的副本被删除，信任不会叠加。
-- **信任与启用**：official 档安装后直接启用；community 档安装前确认一次，安装后仍不运行，要在「已安装」里查看权限并启用（沿用原来的权限确认和指纹）。
-- **发布者工具**：`cargo run -p oxelis-plugins --features tool --bin oxelis-sign -- keygen|index|verify`。`index` 把仓库里 `official/` 和 `community/` 的每个插件打成 `dist/<id>-<版本>.zip` 并生成签名的 `index.json`；模型包（`ocr`）太大，不进目录，另作发布附件。
-- **管理页**：「在线浏览…」取回目录并核对签名，列出"未安装/已安装/可更新"，选中后「安装/更新」。下载在后台线程里进行，期间标题栏显示"正在下载…"，下载按钮变灰，窗口不卡。
-- **重要**：现在编译进去的是**测试用公钥**，对应的私钥只在我这台临时机器上。正式使用前请自己 `keygen`，把公钥换进 `meadow.pub`，重新签名并推送 `index.json` 和 `dist/`。私钥务必自己保管；丢了就无法更新目录，泄露等于别人可以冒充官方。
-- 状态：目录签名、安装与攻击用例（篡改、路径逃逸、错的 id、zip 炸弹边界、不是 zip）在 Linux 上有测试；管理页的界面与真实下载没有在 Windows 上验证。
+- **信任链**：发布者以 Ed25519 私钥为 `index.json` 签名，程序内置对应公钥（`crates/oxelis-plugins/meadow.pub`）。每个条目包含 `tier`（`official` 或 `community`）、`url`、`sha256`、`size`，以及抄自清单的 `kinds`、`net`、`credits`，使用户在安装前即可看到插件联网的目标与所用的他人成果。签名覆盖整个插件列表；任何字段被改动，验证即失败。
+- **安装**（`oxelis_plugins::catalog::install`）：仅允许 https，且主机限于 GitHub 的若干域名；先核对 SHA-256，再解压到临时目录（拒绝 `..`、绝对路径、盘符、反斜杠与链接，限制 128 MB 和 2000 个文件），清单中的 id 与版本须与目录条目一致，最后才移动到 `official/` 或 `community/`。任一步失败，已安装的版本保持不变。同一 id 改装到另一档时，删除原档副本，避免信任叠加。
+- **启用**：`official` 档安装后直接启用；`community` 档安装前需确认一次，安装后仍须在「已安装」中查看权限并启用（沿用既有的权限确认与指纹机制）。
+- **发布者工具**：`cargo run -p oxelis-plugins --features tool --bin oxelis-sign -- keygen|index|verify`。`index` 将 `official/` 与 `community/` 中的每个插件打包为 `dist/<id>-<版本>.zip` 并生成签名的 `index.json`；模型包体积较大，不收录，需另行发布。
+- **管理页**：「在线浏览…」获取目录并验证签名，列出“未安装 / 已安装 / 可更新”，选中后可安装或更新。下载在后台线程进行，期间标题栏显示“正在下载…”，相关按钮置灰。
+- **密钥管理**：当前内置的是测试用公钥，对应私钥仅存在于开发用的临时环境中。正式发布前，发布者须自行执行 `keygen`，将公钥写入 `meadow.pub`，重新签名并推送 `index.json` 与 `dist/`。私钥须由发布者妥善保管：丢失则无法再更新目录，泄露则他人可冒充官方。
+- **验证状态**：目录签名、安装流程及攻击用例（篡改、路径逃逸、id 不符、解压体积超限、非 zip 文件）在 Linux 上测试通过；管理页界面与实际下载未在 Windows 上验证。
 
 ### 30.14 MCP：`oxelis-host.exe`
 
-- **是什么**：AI 助手（Claude Desktop、Cursor 等）通过 MCP 使用外部工具时，是自己启动一条命令并经标准输入输出对话。常驻的托盘程序不能当这个角色，所以单独有 `oxelis-host.exe`：只做 MCP 的 JSON-RPC 协议（`initialize`、`ping`、`tools/list`、`tools/call`），不带模型、插件和屏幕数据。
-- **分工**：host 每次调用启动一次 `oxelis-worker.exe --mcp-tools` / `--mcp-call <工具>`（参数走 stdin，结果一行 JSON 走 stdout）。协议部分（`oxelis-host/src/lib.rs`）和工具定义、区域裁剪、缩图、base64（`worker/src/mcp.rs`）在 Linux 上有测试；截屏、OCR、翻译在 `win/mcpcall.rs`，复用已有的捕获、OCR 模型包和翻译插件。
-- **工具**：`read_screen_text`（区域 OCR，可选 `translate_to`）、`translate_text`、`screenshot`（PNG，最宽缩到 1280）。
-- **开关与隐私**：MCP 本身是插件 `mcp-server`（只有清单和设置，没有逻辑）。没装或没启用时，工具列表为空，调用返回"MCP 已关闭"。设置 `allowed_tools` 决定开放哪些工具，默认只有文字类，**截图默认关闭**，要用户自己加 `screenshot`。
+- **角色**：AI 助手（如 Claude Desktop、Cursor）通过 MCP 使用外部工具时，启动一个命令并经标准输入输出通信。常驻托盘进程不适合承担该角色，因此由独立的 `oxelis-host.exe` 实现 MCP 的 JSON-RPC 协议（`initialize`、`ping`、`tools/list`、`tools/call`）；它不包含模型、插件或屏幕数据。
+- **分工**：每次调用时，host 启动 `oxelis-worker.exe --mcp-tools` 或 `--mcp-call <工具名>`（参数经标准输入传入，结果以单行 JSON 从标准输出返回）。协议（`oxelis-host/src/lib.rs`）以及工具定义、区域裁剪、缩放与 base64（`worker/src/mcp.rs`）在 Linux 上测试；截屏、OCR 与翻译位于 `win/mcpcall.rs`，复用现有的捕获、OCR 模型包与翻译插件。
+- **工具**：`read_screen_text`（区域 OCR，可选 `translate_to`）、`translate_text`、`screenshot`（PNG，宽度至多缩放到 1280 像素）。
+- **启用与隐私**：MCP 由插件 `mcp-server` 控制，该插件仅含清单与设置。未安装或未启用时，工具列表为空，调用返回“MCP 已关闭”。设置项 `allowed_tools` 决定开放的工具；默认仅开放文本类工具，屏幕截图默认关闭，须由用户显式加入 `screenshot`。
 - **接入**：Claude Desktop 的 `claude_desktop_config.json`：`{"mcpServers":{"oxelis":{"command":"C:\\路径\\oxelis-host.exe"}}}`。
-- **限制**：每次调用单独启动 worker，加载 PP-OCR 约 1 秒；用 Windows OCR 时更快。AI 看到的是屏幕上此刻的内容，用户应只在需要时启用插件。Windows 上未实机验证，也没有拿真实的 AI 客户端试过。
+- **限制**：每次调用单独启动 worker，使用 PaddleOCR 时加载约需 1 秒，使用 Windows OCR 时更快。AI 助手获取的是调用时刻的屏幕内容，建议仅在需要时启用该插件。未在 Windows 上验证，亦未与真实 AI 客户端联调。
 
-### 30.15 钉图合并为一个进程
+### 30.15 钉图合并为单一进程
 
-之前每个钉图是一个独立进程。现在第一个 `--pin` 成为"钉图宿主"（隐藏的消息窗口，类名 `OxelisPinHost`），之后的 `--pin` 用 `WM_COPYDATA` 把临时文件名和位置交给它就退出；宿主在最后一个钉图关闭时结束。宿主只接受临时目录里 `oxelis-pin-*.raw` 的文件（`pinreq.rs`，有测试），并且文件头必须是 `OXPIN1` 才会读取和删除。两个进程恰好同时启动时可能各成一个宿主，无害。Windows 上未实机验证。
+首个 `--pin` 进程成为钉图宿主（隐藏的消息窗口，类名 `OxelisPinHost`）；后续的 `--pin` 通过 `WM_COPYDATA` 将临时文件名与位置交给宿主后退出。宿主在最后一个钉图关闭时结束。宿主仅接受临时目录中 `oxelis-pin-*.raw` 文件（`pinreq.rs`，已测试），且文件头须为 `OXPIN1` 方会读取与删除。两个进程恰好同时启动时可能各自成为宿主，不影响功能。未在 Windows 上验证。
 
 ### 30.16 `oxelis.ml`：插件自带模型
 
-- **目的**：让翻译、OCR 等引擎完全以插件形式出现，程序不需要认识任何模型族。插件的 JS 只负责准备输入和读输出，推理由宿主用 ONNX Runtime 完成。
-- **接口**：清单 `permissions.ml: true`；`const m = oxelis.ml.load('models/x.onnx')` 得到 `{inputs, outputs, run(feeds, wanted?)}`；张量是 `{dtype, shape, data}`（`float32/int64/int32/uint8/bool`，数据是扁平数字数组）。
-- **边界**：模型必须是插件文件夹内的 `.onnx` 文件（拒绝 `..`、绝对路径、盘符，并解析符号链接后再检查）；每个插件最多 8 个模型；每个张量最多 1600 万个元素；一个插件只能用自己加载的模型。启用时的权限确认会显示"运行它自带的 ONNX 模型"，社区插件的确认指纹因此变化（没有请求 `ml` 的插件指纹不变，旧确认仍有效）。
-- **实现**：`oxelis-plugins` 里只有张量类型和 `Ml` trait（无原生依赖，用假引擎测试）；`oxelis-ml` 是 ONNX Runtime 后端，用和 OCR 相同的方式运行时加载库（OCR 模型包里的 `onnxruntime.dll`），第一个插件加载模型时才初始化。用真实 ONNX 模型在 Linux 上测过 float/int64 张量、错误输入和缺文件。
-- **已知限制**：①张量经 JSON 传递，几万个元素的输出（如大词表 logits）每次要几十毫秒，足够做短句翻译，但做图像检测要换成二进制传递；②一次 `run` 在原生代码里执行，60 秒的超时打断不了它；③同一进程里 OCR 引擎和 `oxelis.ml` 各初始化一次 ONNX Runtime，同一个库文件应当没问题，但没有在 Windows 上验证；④WASM 层不做：`oxelis.ml` 已覆盖重计算的需求。
-- **现在能做什么**：写一个离线翻译插件（OPUS-MT 之类的 ONNX 编码器/解码器 + JS 里的分词和束搜索），或一个其他 OCR 引擎插件，不需要改程序。本环境拿不到模型，所以没有随附具体的模型插件。
+- **目的**：使翻译、OCR 等引擎可完全以插件形式提供，程序无需了解具体模型族。插件的 JavaScript 负责准备输入与读取输出，推理由宿主通过 ONNX Runtime 完成。
+- **接口**：清单声明 `permissions.ml: true`；`const m = oxelis.ml.load('models/x.onnx')` 返回 `{inputs, outputs, run(feeds, wanted?)}`；张量为 `{dtype, shape, data}`，`dtype` 取 `float32`、`int64`、`int32`、`uint8`、`bool`，`data` 为扁平数值数组。
+- **约束**：模型必须是插件文件夹内的 `.onnx` 文件（拒绝 `..`、绝对路径与盘符，并在解析符号链接后复核）；每个插件至多加载 8 个模型；单个张量至多 1600 万个元素；插件只能使用自己加载的模型。权限确认界面显示“运行其自带的 ONNX 模型”。申请 `ml` 的社区插件其权限指纹随之改变，未申请的插件指纹不变，既有确认继续有效。
+- **实现**：`oxelis-plugins` 仅包含张量类型与 `Ml` trait，不依赖原生库，以模拟引擎测试；`oxelis-ml` 是 ONNX Runtime 后端，运行时从 OCR 模型包加载库文件，在首个插件加载模型时才初始化。以真实 ONNX 模型在 Linux 上测试了 float 与 int64 张量、错误输入及缺失文件。
+- **已知限制**：(1) 张量以 JSON 传递，数万元素的输出（例如大词表的 logits）每次调用需数十毫秒，适合短句翻译，不适合图像检测，后者需改用二进制传递；(2) 一次 `run` 在原生代码中执行，60 秒超时无法中断；(3) OCR 引擎与 `oxelis.ml` 在同一进程内各初始化一次 ONNX Runtime，使用同一库文件时预期正常，但未在 Windows 上验证。
+- **用途**：可据此实现离线翻译插件（例如 ONNX 格式的编码器与解码器，配合 JavaScript 实现分词与束搜索）或其他 OCR 引擎插件，无需修改程序。因无法获取具体模型，本项目未附带此类插件。
 
-### 30.17 他人的成果：署名、原名、不随程序安装
+### 30.17 他人的成果：署名、原名与不随程序安装
 
-用户定的规矩：用了谁的东西都要标出来，名字不能改，别人的模型放在插件里、不随程序安装，因为那是别人的成就。具体做法：
+项目原则：使用他人的成果必须注明；名称保持原样，不得更名；他人的模型属于其作者，放在插件中，不随程序安装。具体规则如下。
 
-1. **原名**：第三方的名字一律照原样写（`PaddleOCR`、`MTranServer`、`Hy-MT2`、`LibreTranslate`、`ONNX Runtime`），不起我们自己的别名。OCR 插件因此从 `ocr-ppocr` 改名为 `paddleocr`。`oxelis-ppocr` 这个 crate 只是 PP-OCR 模型的运行器，文件头写明模型是 PaddleOCR 的。
-2. **署名**：清单里的 `credits`（`name`、`by`、`license`、`url`，都必填，url 必须是 https）。插件管理页在详情里列出，在线目录里也带着（随目录一起签名），安装前就能看到。许可查不到时如实写"没有写明，使用前请读模型页面"，不替别人编许可。
-3. **强制**：用到别人的服务或模型的插件（有 `net`、`netFromSettings`、`ml` 或 `ocr`）没有 `credits`，发布者工具 `oxelis-sign index` 拒绝收录；测试里也检查仓库里每个官方插件都有。
-4. **不随程序安装**：程序本体不含任何翻译或 OCR 模型。模型和运行库放在插件里，由用户从官方目录或模型主人那里安装；`paddleocr` 因为太大不进目录，由 `tools/fetch-ocr-assets.py` 从原发布包取。翻译类的 `translate-hymt2`、`translate-mtran`、`translate-libre` 只连用户自己运行的本机服务，模型由用户从主人那里下载。
-5. **总清单**：`THIRD_PARTY_NOTICES.md` 由 `tools/gen-notices.py` 生成（87 个 Rust 库来自 `cargo metadata`，模型、程序、服务手写），依赖变了就重新生成。
-6. **Hy-MT2**：官方插件 `translate-hymt2` 用它 README 里的提示词和推荐采样参数，一条一请求，服务器是 llama.cpp / vLLM / Ollama 的 OpenAI 兼容接口。它的 README 没写许可证，插件和清单里照实写明，使用前要自己读模型页面（我这里访问不到 Hugging Face，没法替你确认）。**没有对真实服务器测过**。
+1. **原名**：第三方名称一律按其所有者的写法书写（`PaddleOCR`、`MTranServer`、`Hy-MT2`、`LibreTranslate`、`ONNX Runtime`），不另起别名。OCR 插件据此由 `ocr-ppocr` 更名为 `paddleocr`。`oxelis-ppocr` 仅是 PaddleOCR 系列 PP-OCR 模型的运行器，其文件头注明模型为 PaddleOCR 作者的成果。
+2. **署名**：清单字段 `credits`，每项须含 `name`、`by`、`license`、`url`（`url` 须为 https）。插件管理页的详情与在线目录均显示这些信息，目录中的署名随目录一同签名。许可无法确认时，如实注明“未说明，使用前请查阅模型页面”，不代为推定。
+3. **强制**：声明了 `net`、`netFromSettings`、`ml` 或 `ocr` 的插件若缺少 `credits`，发布者工具 `oxelis-sign index` 拒绝收录；测试亦检查仓库内每个官方插件均已署名。
+4. **不随程序安装**：程序本体不含任何翻译或 OCR 模型。模型与运行库由插件提供，用户从官方目录或模型作者处获取；`paddleocr` 因体积较大不进入目录，由 `tools/fetch-ocr-assets.py` 从原发布包提取。`translate-hymt2`、`translate-mtran`、`translate-libre` 仅连接用户自行运行的本机服务，模型由用户从其作者处下载。
+5. **总清单**：`THIRD_PARTY_NOTICES.md` 由 `tools/gen-notices.py` 生成（Rust 库来自 `cargo metadata`，模型、程序与服务为手工整理）；依赖变化后须重新生成。
+6. **Hy-MT2**：`translate-hymt2` 采用其 README 给出的提示词模板与推荐采样参数，每段文本单独请求，服务端为 llama.cpp、vLLM 或 Ollama 提供的 OpenAI 兼容接口。其 README 未载明许可证，插件清单照实注明，使用前须查阅模型页面（开发环境无法访问 Hugging Face，未能核实）。仅以模拟响应测试，未对真实服务器验证。
+
+### 30.18 来源核查：哪些是自有的，哪些是引用的
+
+核查范围：仓库内全部源码、插件、工具、原型与测试素材。结论由 `THIRD_PARTY_NOTICES.md` 逐项列出，要点如下。
+
+| 类别 | 内容 | 归属 |
+|---|---|---|
+| 自有 | 程序结构与全部 Rust 源码（捕获、覆盖层、编辑器、版面重建、翻译流水线、插件宿主、目录签名与安装、MCP 桥、钉图宿主）、插件接口设计、官方示例插件（`text-tools`、`selection-stats`、`theme-amber`、`mcp-server`）、各翻译插件的适配代码、`assets/icons` 图标草图、`oxelis-sign` 工具 | Oxelis 项目（Apache-2.0） |
+| 引用的方法（自行实现，未复制代码） | DB 文本检测及其后处理、CRNN 与贪心 CTC 解码、OpenCV 的双线性采样与 2x2 膨胀约定 | 论文作者与 PaddleOCR、OpenCV；已在 `det.rs`、`rec.rs`、`image.rs` 文件头注明 |
+| 引用的文本 | Hy-MT2 的翻译指令模板、推荐采样参数、语言名称表 | 腾讯混元；已在插件源码与署名中注明 |
+| 引用的模型与程序（不随程序分发） | PaddleOCR 模型、onnxocr 转换包、ONNX Runtime、MTranServer、Firefox Translations 模型、LibreTranslate、Argos Translate、Hy-MT2 | 各自作者；通过插件由用户获取，见 30.17 |
+| 引用的规范与格式 | MCP、JSON-RPC 2.0、Ed25519、SHA-256、ZIP、PNG、ONNX | 各规范的制定者 |
+| 链接进程序的库 | 87 个 Rust 库及 QuickJS | 各自作者，许可见清单 |
+| 平台接口 | Windows GDI、WinRT OCR、WinHTTP、DPAPI、输入法接口；系统字体按名称调用，不分发 | Microsoft |
+| 仅用于开发的材料 | `prototype/` 中的 RapidOCR、OpenCV、Pillow、NumPy、Tesseract、Playwright；Windows OCR 的对比数据 | 各自作者；不进入发布版本 |
+| 测试截图 | `prototype/tests/real_*.png`、`user*.png`、`tools/winocr-test/images/`：来自项目所有者的屏幕，含 Visual Studio Code、Google Chrome 的界面以及所有者自己的代码与文字 | 所有者及相应产品；仅作精度测试 |
+
+待项目所有者决定的事项：
+
+1. 测试截图含所有者自己的代码与界面，若仓库公开，需确认其中没有不宜公开的内容，或改为仅保留合成图。
+2. LibreTranslate 为 AGPL-3.0。Oxelis 仅通过网络接口调用，不包含其代码，因此不受其传染；若将来分发其程序或代码，须重新评估。
+3. Hy-MT2 的许可证未能核实，在核实前不得在文档中宣称其许可条件。
 
 ## 31. 截屏编辑器的布局与功能（用户给定）
 

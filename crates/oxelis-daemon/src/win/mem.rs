@@ -1,4 +1,4 @@
-//! Self-reported memory numbers, so the footprint can be measured without guessing.
+//! Self-reported memory figures, so that the resident footprint can be measured directly.
 //! Task Manager's "Processes" tab folds the console host into the app's number; this does not.
 use std::mem::{size_of, zeroed};
 use windows_sys::Win32::System::ProcessStatus::{
