@@ -4,8 +4,10 @@
 
 pub mod manifest;
 pub mod runtime;
+pub mod state;
 pub mod store;
 
 pub use manifest::{Manifest, Permissions, Trust};
 pub use runtime::{https_host, Limits, Plugin, PluginEngine, Registration};
+pub use state::{fingerprint, read_settings, write_settings, Activation, State};
 pub use store::{scan, Found};
