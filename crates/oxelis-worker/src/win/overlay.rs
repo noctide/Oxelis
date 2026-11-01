@@ -142,6 +142,8 @@ struct State {
     ppocr: Option<Sender<super::ppocr::Job>>,
     /// Show the placeholder for pictures (`ocr::ICON`) or leave their cells blank. Key `I`.
     icons: bool,
+    /// Draw the character grid behind the text (key `G`).
+    grid: bool,
     /// Short feedback such as "copied", shown in the panel.
     notice: Option<&'static str>,
     /// First visible line of the result panel (mouse wheel).
@@ -262,6 +264,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             accurate_pending: false,
             ppocr,
             icons: true,
+            grid: true,
             notice: None,
             scroll: 0,
             visible: Cell::new(1),
@@ -598,6 +601,14 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                 }
             });
             InvalidateRect(hwnd, null(), 0);
+        } else if key == b'G' as u16 && !ctrl {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.grid = !st.grid;
+                    st.notice = Some(if st.grid { "网格：显示" } else { "网格：隐藏" });
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
         } else if key == b'C' as u16 && ctrl {
             copy_result(hwnd);
         } else if key == VK_RETURN && copy_result(hwnd) {
@@ -807,7 +818,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
         (None, true, true) => {
             format!("第 {}–{} 行 / 共 {total} 行   滚轮翻页   Ctrl+C 复制全部   Esc 关闭", start + 1, start + max_lines)
         }
-        (None, true, false) => "Ctrl+C 复制   Enter 复制并关闭   I 图标显/隐   Esc 关闭".to_string(),
+        (None, true, false) => "Ctrl+C 复制   Enter 复制并关闭   I 图标   G 网格   Esc 关闭".to_string(),
         (None, false, _) => "Esc 关闭".to_string(),
     };
     // the panel is a grid: every character sits in a cell of this width, a CJK character in two
@@ -831,6 +842,22 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
     FillRect(dc, &to_rect(panel), st.label_bg);
     FrameRect(dc, &to_rect(panel), st.accent);
 
+    let top = y + 8 + hint_h + 8;
+    if st.grid && !body.is_empty() {
+        // one cell per character (a CJK character spans two): the layout's own grid made visible
+        let gb = CreateSolidBrush(rgb(0x26, 0x31, 0x5A));
+        let (gx, cols) = (x + 14, body_w / cell_w);
+        for c in 0..=cols {
+            let r = RECT { left: gx + c * cell_w, top, right: gx + c * cell_w + 1, bottom: top + body.len() as i32 * line_h };
+            FillRect(dc, &r, gb);
+        }
+        for l in 0..=body.len() as i32 {
+            let r = RECT { left: gx, top: top + l * line_h, right: gx + cols * cell_w + 1, bottom: top + l * line_h + 1 };
+            FillRect(dc, &r, gb);
+        }
+        DeleteObject(gb);
+    }
+
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
     let wh = wide(&hint);
@@ -839,7 +866,6 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
 
     SelectObject(dc, st.mono);
     SetTextColor(dc, WHITE);
-    let top = y + 8 + hint_h + 8;
     for (i, line) in body.iter().enumerate() {
         draw_grid_line(dc, line, x + 14, top + i as i32 * line_h, cell_w, line_h);
     }

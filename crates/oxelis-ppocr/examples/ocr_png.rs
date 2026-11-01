@@ -65,6 +65,12 @@ fn main() {
     if let Some(v) = std::env::var("PPOCR_RETRY").ok().and_then(|v| v.parse::<f32>().ok()) {
         cfg.retry_below = v;
     }
+    if std::env::var("PPOCR_EXTEND").as_deref() == Ok("0") {
+        cfg.extend_boxes = false;
+    }
+    if std::env::var("PPOCR_SLASH").as_deref() == Ok("0") {
+        cfg.fix_slashes = false;
+    }
     if let Some(v) = env("PPOCR_THREADS") {
         cfg.threads = v;
     }

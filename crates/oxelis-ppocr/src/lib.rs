@@ -7,6 +7,7 @@ pub mod gaps;
 pub mod image;
 pub mod post;
 pub mod rec;
+pub mod slant;
 
 use ndarray::Array4;
 use ort::session::Session;
@@ -64,6 +65,8 @@ pub struct Config {
     /// A line read with a score below this is read again with some margin around it; the better
     /// reading wins (0 = off).
     pub retry_below: f32,
+    /// Check the first glyphs of every line for a run of slashes read as `1`, `|`, `I` (see `slant`).
+    pub fix_slashes: bool,
     /// Grow detected boxes sideways over ink right next to them (a `///` the box left out).
     pub extend_boxes: bool,
     /// Lines wider than this many text heights are cut at blank columns and recognized in pieces
@@ -88,7 +91,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.3, retry_below: 0.97, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.12, retry_below: 0.97, fix_slashes: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
     }
 }
 
@@ -109,6 +112,7 @@ pub struct Engine {
     rec: Session,
     chars: Vec<String>,
     cfg: Config,
+    rejected: Vec<(f32, f32, f32, f32, bool)>,
 }
 
 impl Engine {
@@ -134,7 +138,7 @@ impl Engine {
         let rec = load(&models.rec)?;
         let dict = std::fs::read_to_string(&models.dict)
             .map_err(|e| Error(format!("cannot read {}: {e}", models.dict.display())))?;
-        Ok(Self { last: Timings::default(), _env: env, det, rec, chars: rec::load_chars(&dict), cfg })
+        Ok(Self { last: Timings::default(), _env: env, det, rec, chars: rec::load_chars(&dict), cfg, rejected: Vec::new() })
     }
 
     /// Runs both models once on dummy data so the first real image does not pay for ONNX Runtime's
@@ -157,6 +161,7 @@ impl Engine {
         if w == 0 || h == 0 || bgra.len() < w * h * 4 {
             return Err(Error(format!("bad image: {w}x{h}, {} bytes", bgra.len())));
         }
+        self.rejected.clear();
         let t = std::time::Instant::now();
         let mut boxes = self.detect(bgra, w, h)?;
         if self.cfg.extend_boxes && !boxes.is_empty() {
@@ -181,6 +186,7 @@ impl Engine {
             let extra = self.fill_gaps(bgra, w, h, &boxes, &out)?;
             out.extend(extra);
         }
+        out.extend(self.icons(&out));
         self.last = Timings { detect, read, gaps: t.elapsed().as_millis() };
         if self.cfg.ascii_punctuation {
             for b in &mut out {
@@ -189,6 +195,27 @@ impl Engine {
         }
         out.sort_by(|a, b| (a.y + a.h / 2.0).total_cmp(&(b.y + b.h / 2.0)).then(a.x.total_cmp(&b.x)));
         Ok(out)
+    }
+
+    /// The pictures next to text that were found and thrown away as unreadable: menu icons and
+    /// submenu arrows. Returned as `post::ICON` boxes so the layout can keep their place.
+    fn icons(&self, found: &[TextBox]) -> Vec<TextBox> {
+        if found.is_empty() || self.rejected.is_empty() {
+            return Vec::new();
+        }
+        let mut hs: Vec<f32> = found.iter().map(|t| t.h).collect();
+        hs.sort_by(|a, b| a.total_cmp(b));
+        let typ = hs[hs.len() / 2];
+        let labels: Vec<post::RowItem> =
+            found.iter().map(|t| post::RowItem { x0: t.x, x1: t.x + t.w, y0: t.y, y1: t.y + t.h, text: &t.text }).collect();
+        let mut out: Vec<TextBox> = Vec::new();
+        for &(x0, y0, x1, y1, readable) in &self.rejected {
+            let r = (x0, y0, x1, y1);
+            if !readable && post::icon_like(r, typ, &labels) && !out.iter().any(|o| o.x < r.2 && r.0 < o.x + o.w && o.y < r.3 && r.1 < o.y + o.h) {
+                out.push(TextBox { x: r.0, y: r.1, w: r.2 - r.0, h: r.3 - r.1, text: post::ICON.to_string(), score: 1.0 });
+            }
+        }
+        out
     }
 
     /// Reads regions that have ink but no detected box (lone braces, lines the detector missed,
@@ -220,6 +247,8 @@ impl Engine {
             let ui_symbol = post::beside_label(&items, base + i);
             if post::keep_result(text, *score, ui_symbol, cfg.gap_score, cfg.lone_symbol_score, cfg.single_char_score) {
                 out.push(TextBox { x: r.x0 as f32, y: r.y0 as f32, w: (r.x1 - r.x0) as f32, h: (r.y1 - r.y0) as f32, text: text.clone(), score: *score });
+            } else {
+                self.rejected.push((r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32, post::reads_as_text(text, *score)));
             }
         }
         Ok(out)
@@ -292,17 +321,29 @@ impl Engine {
             self.retry_weak(bgra, w, h, &kept, typ, &mut results)?;
         }
 
+        if self.cfg.fix_slashes {
+            for (b, r) in kept.iter().zip(results.iter_mut()) {
+                if let Some(fixed) = slant::fix_slash_prefix(bgra, w, h, bg, (b.x0, b.y0, b.x1, b.y1), &r.0) {
+                    r.0 = fixed;
+                }
+            }
+        }
+
         // Is a lone symbol a UI element (a submenu arrow far right of its label)? See post::keep_result.
         let items: Vec<post::RowItem> =
             kept.iter().zip(&results).map(|(b, (text, _))| post::RowItem { x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, text }).collect();
         let mut out = Vec::new();
+        let mut rejected: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
         for (i, (b, (text, score))) in kept.iter().zip(&results).enumerate() {
             let cfg = &self.cfg;
             let ui_symbol = post::beside_label(&items, i);
             if post::keep_result(text, *score, ui_symbol, cfg.text_score, cfg.lone_symbol_score, cfg.single_char_score) {
                 out.push(TextBox { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, text: text.clone(), score: *score });
+            } else {
+                rejected.push((b.x0, b.y0, b.x1, b.y1, post::reads_as_text(text, *score)));
             }
         }
+        self.rejected = rejected;
         Ok(out)
     }
 

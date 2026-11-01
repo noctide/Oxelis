@@ -58,6 +58,33 @@ pub fn is_lone_symbol(text: &str) -> bool {
     }
 }
 
+/// What the engine emits instead of text for a picture (a menu icon): the placeholder character.
+pub const ICON: &str = "\u{25A2}";
+
+/// A rejected reading that still looks like real text (a line number the keep rules dropped as a
+/// lone character): such a region is not a picture.
+pub fn reads_as_text(text: &str, score: f32) -> bool {
+    let t = text.trim();
+    score >= 0.85 && !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Is the rejected region `r` (x0, y0, x1, y1) a picture standing next to a line of text: roughly
+/// as big as a glyph, on the row of a label that is within three text heights of it (to its left,
+/// a menu icon, or to its right, a submenu arrow)?
+pub fn icon_like(r: (f32, f32, f32, f32), typ: f32, labels: &[RowItem]) -> bool {
+    let (w, h) = (r.2 - r.0, r.3 - r.1);
+    if w < 0.35 * typ || h < 0.35 * typ || w > 2.0 * typ || h > 1.6 * typ {
+        return false;
+    }
+    let cy = (r.1 + r.3) / 2.0;
+    labels.iter().any(|l| {
+        let ly = (l.y0 + l.y1) / 2.0;
+        let long = l.text.chars().filter(|c| !c.is_whitespace()).count() >= 3;
+        let gap = if l.x0 >= r.2 - 0.2 * typ { l.x0 - r.2 } else if r.0 >= l.x1 - 0.2 * typ { r.0 - l.x1 } else { f32::INFINITY };
+        long && (cy - ly).abs() <= 0.6 * typ && gap <= 3.0 * typ
+    })
+}
+
 /// One recognized box, for judging what a lone symbol next to other text is.
 pub struct RowItem<'a> {
     pub x0: f32,

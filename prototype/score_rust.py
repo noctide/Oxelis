@@ -9,7 +9,7 @@ res = {}
 for line in open(jsonl, encoding='utf-8'):
     d = json.loads(line)
     name = by_path[d['image']]
-    items = [dict(x0=i['x0'], y0=i['y0'], x1=i['x1'], y1=i['y1'], text=i['text'], score=i['score']) for i in d['items']]
+    items = [dict(x0=i['x0'], y0=i['y0'], x1=i['x1'], y1=i['y1'], text=i['text'].replace('\u25a2', ''), score=i['score']) for i in d['items']]
     cer, sym, lines = score(name, items)
     res[name] = (cer, sym, lines)
 if len(sys.argv) > 2 and sys.argv[2] == '--text':

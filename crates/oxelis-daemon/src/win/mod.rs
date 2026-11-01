@@ -25,6 +25,7 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW,
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
@@ -200,13 +201,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-static WORKER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A worker has been started and its overlay is not on screen yet. A hotkey press in that window
+/// is ignored (a first-run antivirus scan can take seconds, and every extra press would capture
+/// the previous, half-started overlay too). Once an overlay is up, pressing the hotkey again
+/// deliberately captures the screen *with* it: a capture inside a capture.
+static WORKER_STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Clears the busy flag on every early return of `capture_and_dispatch`.
-struct BusyGuard;
-impl Drop for BusyGuard {
+/// Clears the flag on every early return of `capture_and_dispatch`.
+struct StartingGuard;
+impl Drop for StartingGuard {
     fn drop(&mut self) {
-        WORKER_BUSY.store(false, Ordering::Release);
+        WORKER_STARTING.store(false, Ordering::Release);
+    }
+}
+
+/// How many selection overlays (of any worker) exist right now.
+fn overlay_count() -> usize {
+    let class: Vec<u16> = "OxelisSelectionOverlay\0".encode_utf16().collect();
+    let (mut n, mut prev) = (0, null_mut());
+    loop {
+        // SAFETY: plain window enumeration by class name
+        let next = unsafe { FindWindowExW(null_mut(), prev, class.as_ptr(), null()) };
+        if next.is_null() {
+            return n;
+        }
+        n += 1;
+        prev = next;
     }
 }
 
@@ -214,11 +234,12 @@ impl Drop for BusyGuard {
 fn capture_and_dispatch() {
     // One worker at a time. A freshly started worker can take seconds to appear (first-run
     // antivirus scan); without this every extra hotkey press captured the previous overlay too.
-    if WORKER_BUSY.swap(true, Ordering::AcqRel) {
-        println!("hotkey ignored: previous capture is still open or starting");
+    if WORKER_STARTING.swap(true, Ordering::AcqRel) {
+        println!("hotkey ignored: the previous capture is still starting");
         return;
     }
-    let busy = BusyGuard;
+    let starting = StartingGuard;
+    let overlays_before = overlay_count();
     let started = Instant::now();
     let frame = match capture::capture_virtual_screen() {
         Ok(f) => f,
@@ -269,11 +290,22 @@ fn capture_and_dispatch() {
             // the overlay could not take keyboard focus and Esc would do nothing.
             unsafe { AllowSetForegroundWindow(child.id()) };
             // Hold the section until the worker is done with it, then release it.
-            std::mem::forget(busy); // released when the worker exits, below
+            std::mem::forget(starting); // released below, once the overlay is up or the worker is gone
             std::thread::spawn(move || {
+                let begun = Instant::now();
+                loop {
+                    if matches!(child.try_wait(), Ok(Some(_))) || begun.elapsed().as_secs() >= 30 {
+                        break;
+                    }
+                    if overlay_count() > overlays_before {
+                        WORKER_STARTING.store(false, Ordering::Release);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                WORKER_STARTING.store(false, Ordering::Release);
                 let _ = child.wait();
                 drop(shared);
-                WORKER_BUSY.store(false, Ordering::Release);
             });
             mem::report("after capture");
             mem::trim();

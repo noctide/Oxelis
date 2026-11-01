@@ -685,6 +685,24 @@ mod tests {
     }
 
     #[test]
+    fn real_ppocr_full_menu_has_one_label_column_and_one_icon_column() {
+        let mut words = ppocr_words("user_menu_full");
+        mark_icons(&mut words);
+        let out = layout(&words, LayoutMode::Lines);
+        println!("{}", out.join("\n"));
+        let col = |label: &str| out.iter().find(|l| l.contains(label)).map(|l| cells(&l[..l.find(label).unwrap()])).unwrap();
+        let labels = ["New tab", "New window", "Passwords and autofill", "History", "Downloads", "Bookmarks and lists", "Tab groups", "Extensions", "Zoom", "Print...", "Search this tab"];
+        let first = col(labels[0]);
+        for l in labels {
+            assert_eq!(col(l), first, "{l} is not in the label column:\n{}", out.join("\n"));
+        }
+        // the icons of those rows stand in front of the labels, in one column
+        let icon_cols: Vec<usize> = out.iter().filter_map(|l| l.find(ICON).map(|i| cells(&l[..i]))).collect();
+        assert!(icon_cols.len() >= 8, "{} icons", icon_cols.len());
+        assert!(icon_cols.iter().filter(|&&c| c == 0).count() >= 8, "icons not in one column: {icon_cols:?}");
+    }
+
+    #[test]
     fn a_lone_letter_left_of_a_label_is_an_icon_only_in_an_icon_column() {
         let label = |t: &str, y: f32| line(t, 40.0, y, 120.0, 18.0);
         // two letters in one column left of two labels: icons
