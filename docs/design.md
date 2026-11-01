@@ -1126,3 +1126,90 @@ rapidocr 默认把检测输入的短边放大到 736 px，并跑方向分类器�
 - `};` 的分号偶尔丢（模型级；加边距、单独读尾部都试过，引入新错误）。
 - 缩放行的放大镜、全屏图标没有占位（不在检测框也不在漏字区域）。
 - 变色是整段粒度，不是字符。
+
+## 30. 产品定位调整：Oxelis 是一个"容器"，功能都来自插件
+
+### 30.1 决定（来自用户）
+
+- 默认**完全离线**，默认**没有翻译功能**，但有翻译能力（容器）。要翻译就自己装插件：离线翻译、接大模型、Google、DeepL、Edge……全是插件。
+- 插件生态要像 Obsidian 和 dsh（deepseek-harness）：插件可以**换布局、加按钮、加功能、改排版**，不只是"提供一个翻译函数"。
+- 因此第 7 节的"WASM 组件模型 + 只有翻译接口"作废，取而代之的是本节。第 6 节里"内置兜底引擎"也作废：核心里不再带任何网络翻译引擎。
+
+### 30.2 三种生态的比较
+
+| | Obsidian | dsh（deepseek-harness，基于 Cordis） | WASM 优先（原设计） |
+|---|---|---|---|
+| 插件语言 | JavaScript / TypeScript | TypeScript | 任意（要编译到 WASM） |
+| 写插件的门槛 | 低：一个文件夹 `manifest.json` + `main.js`，官方示例仓库、模板、文档 | 中：要理解 Cordis 的上下文、服务、依赖注入 | 高：UI、网络、JSON 都要自己搭 |
+| 扩展面 | 命令、侧栏图标、视图、设置页、事件、编辑器扩展、样式表 | "一切皆插件"，服务和事件总线，连核心功能也是插件 | 只有宿主给的函数 |
+| 分发 | 社区插件目录（一个 JSON 列表指向各 GitHub 仓库的 Release），应用内浏览安装 | 插件仓库加 GitHub 话题 `dsh-plugin` 即可被发现 | 无现成 |
+| 安全 | 弱：插件拥有整个应用的权限 | 未见说明 | 强：沙箱 |
+| 成熟度 | 高，社区插件数以千计 | 开发者预览版，README 明说"会有破坏兼容的改动" | 无 |
+
+dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有单独的插件开发指南（`docs/` 下有 `cordis-primer.md`、`capability-seams.md` 等，我没有逐个读）。所以**生态强度上 Obsidian 是被验证过的样板，dsh 值得借鉴的是"核心功能也走同一套插件机制"和"按话题发现"，不值得照搬其框架**。
+
+**结论：采用 Obsidian 的形态（JS 插件、manifest、社区目录），借用 dsh 的"功能即服务"思想，并补上 Obsidian 缺的权限沙箱。**
+
+### 30.3 运行时：QuickJS（嵌入式 JS 引擎）
+
+沙箱里实测（Rust 的 `rquickjs` 0.9，release）：
+- 交叉编译到 `x86_64-pc-windows-gnu` 成功（QuickJS 是 C 源码，随 crate 编译）；
+- 创建运行时和上下文 **0.4 ms**；每个插件一个运行时，约 **+0.9 MB** 内存；
+- 可设内存上限（实测设了 16 MB）和中断（超时）。
+
+比 WASM 组件模型的优势：写插件的人最多（JS/TS）；不需要编译步骤；UI 描述直接是 JS 对象；体积和启动开销小。劣势：解释执行，不适合重计算（离线翻译的模型推理不在 JS 里做，见 30.6）。
+
+### 30.4 插件长什么样
+
+```
+%APPDATA%\Oxelis\plugins\<id>\
+    manifest.json     { id, name, version, minAppVersion, author, description,
+                        permissions: { net: ["api.deepl.com"], clipboard: false, ... } }
+    main.js           导出一个类，像 Obsidian：onload(api) / onunload()
+    styles.json       可选：主题变量
+```
+
+`api`（v0 草案，只列方向，先做最小的一批）：
+
+| 能力 | 说明 |
+|---|---|
+| `api.commands.add({id, name, hotkey, run})` | 命令；面板里的快捷键、命令面板 |
+| `api.ui.addButton({panel, icon, label, onClick})` | 在识别面板/译文面板的工具条加按钮 |
+| `api.ui.addPanel({id, title, render})` | 新面板；`render` 返回声明式描述（文本网格、行/列、按钮、输入框） |
+| `api.ui.setLayout(fn)` | 替换面板的排布（译文放右边/下面/覆盖……），第一版只开放几个预设 + 参数 |
+| `api.theme.set({...})` | 颜色、字体、格子大小 |
+| `api.on('capture' / 'ocr' / 'translated' / ...)` | 事件；`ocr` 事件的处理函数可以改写识别结果（后处理）|
+| `api.services.translate.register({id, name, translate(texts, from, to)})` | 翻译引擎注册表；**核心不带任何引擎** |
+| `api.http.fetch(url, init)` | 联网；只能访问 manifest 里声明的域名，安装时让用户确认 |
+| `api.settings`、`api.storage`、`api.secrets` | 配置页、私有存储、密钥（由宿主用 DPAPI 保管，不落在插件目录） |
+| `api.clipboard`、`api.log` | 需要权限 |
+
+沿用 dsh 的做法：核心自带的功能（比如"切块规则""显示译文面板"）也通过同一套 API 实现，所以插件能替换它们。
+
+### 30.5 安全与分发
+
+- 每个插件独立的 QuickJS 运行时：内存上限、执行超时、不能访问文件系统（只有自己的存储目录），网络只能访问声明的域名。
+- 首次启用时列出权限让用户确认；权限变更的升级要重新确认。
+- 分发：目录 `plugins/<id>/` 手动放入即可；官方维护一个插件目录（`community-plugins.json`，指向各 GitHub 仓库的 Release），以后做应用内浏览安装；GitHub 话题 `oxelis-plugin` 供发现。
+- 联网只发生在插件的 `api.http.fetch`；核心本身不联网。（可以在设置里一键"禁止所有插件联网"。）
+
+### 30.6 翻译在新结构里的位置
+
+- **留在核心**（离线、与引擎无关）：切块（逻辑块、代码只取注释、跳过已是目标语言/快捷键）、并排排版、译文面板、复制。这部分已经做好并有测试（`oxelis-translate` 的 blocks/render）。
+- **搬出核心，变成官方示例插件（JS）**：Google、MyMemory、Edge（接口已下线，仅示例）、DeepL、OpenAI 兼容大模型。它们本来就只是"HTTP + JSON"，用 JS 写最短。
+- **离线翻译插件**：模型推理需要原生速度。核心已经带着 ONNX Runtime（OCR 在用），所以宿主提供一个 `api.ml`（有权限）：插件带模型文件和分词逻辑，通过宿主跑 ONNX。诚实说明：做一个质量够用的离线翻译插件（例如 Opus-MT 一类的小模型 + SentencePiece 分词）工作量不小，不在第一阶段。
+- 没装翻译插件时按 `T`：面板提示"没有翻译插件"，并给出打开插件目录的按钮。
+
+### 30.7 分阶段
+
+1. 插件宿主（`oxelis-plugins` crate，rquickjs）：加载、manifest、权限、`commands`、`events`、`services.translate`、`http`（WinHTTP）、`settings/storage`。
+2. 把现在内置的 Google/MyMemory 搬成 JS 插件，核心去掉网络引擎；没有引擎时的提示。
+3. UI 扩展：工具条按钮、新面板（声明式描述）、主题变量。
+4. 布局替换、识别后处理事件、插件目录与应用内浏览安装。
+5. `api.ml` 与离线翻译插件。
+
+### 30.8 要和用户确认的点
+
+- JS（QuickJS）而不是 WASM 作为主要插件语言：本节已推荐，等确认。
+- 官方插件和目录放在哪个仓库（建议 `noctide/oxelis-plugins`）。
+- "禁止所有插件联网"默认是否打开（建议默认关闭联网权限需用户逐个确认，不做全局开关默认值）。
