@@ -4,10 +4,16 @@
 
 #[cfg(any(windows, test))]
 mod bmp;
+#[cfg(any(windows, test))]
+mod png;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ocr;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod handles;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod select;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod toolbar;
 
 #[cfg(windows)]
 mod win;

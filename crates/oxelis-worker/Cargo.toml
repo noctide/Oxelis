@@ -20,6 +20,7 @@ windows-sys = { workspace = true, features = [
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_SystemInformation",
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",
@@ -40,5 +41,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+# decodes the PNGs our own writer makes, to test it
+png = "0.17"
 # only to read the real Windows OCR word boxes stored in prototype/winocr_out for tests
 serde_json = "1"

@@ -232,6 +232,7 @@ dependencies = [
  "oxelis-plugins",
  "oxelis-ppocr",
  "oxelis-translate",
+ "png",
  "serde_json",
  "windows",
  "windows-sys",

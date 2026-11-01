@@ -3,6 +3,8 @@
 //! Shows the frozen frame dimmed over the whole virtual desktop; dragging reveals the selected
 //! part at full brightness. The frame was captured by the daemon *before* this window existed,
 //! so transient UI (menus, tooltips) is already in the picture and cannot be lost here.
+use crate::handles::{self, Handle};
+use crate::toolbar;
 use crate::select::{self, Rect};
 use oxelis_ipc::FrameHeader;
 use std::cell::{Cell, RefCell};
@@ -17,7 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
-    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
     SRCCOPY, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -27,7 +29,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCaptur
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
-    IDC_ARROW, IDC_CROSS, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
     WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -81,6 +83,8 @@ const CF_UNICODETEXT: u32 = 13;
 enum Phase {
     /// Dimmed frame, crosshair, dragging.
     Selecting,
+    /// A selection exists: handles, toolbar.
+    Editing,
     /// Selection made, recognition running in the background.
     Recognizing,
     /// Recognized text shown next to the selection.
@@ -90,6 +94,18 @@ enum Phase {
 struct Chosen {
     rect: Rect,
     bgra: Vec<u8>,
+}
+
+/// The selection while it can still be changed (phase `Editing`).
+struct Editing {
+    rect: Rect,
+    /// A handle being dragged: which, where the mouse was, what the selection was.
+    drag: Option<(Handle, (i32, i32), Rect)>,
+    hover_handle: Option<Handle>,
+    hover_item: Option<usize>,
+    /// The toolbar button the mouse went down on (it acts when the mouse comes up on it too).
+    pressed: Option<usize>,
+    items: Vec<toolbar::Item>,
 }
 
 const ACCENT: u32 = rgb(0x4C, 0x8D, 0xFF);
@@ -157,6 +173,12 @@ struct State {
     icons: bool,
     /// Draw the character grid behind the text (key `G`).
     grid: bool,
+    /// The selection being edited, in phase `Editing`.
+    editing: Option<Editing>,
+    /// Translate as soon as the recognition is done (the translate button of the toolbar).
+    translate_after_ocr: bool,
+    /// Where the panels were drawn last (a click on them is no click outside the selection).
+    panel_rects: std::cell::RefCell<Vec<Rect>>,
     /// The translation as a grid of its own, once it has arrived (or why it failed).
     translation: Option<Result<(String, Vec<String>), String>>,
     /// A translation request is running.
@@ -293,6 +315,9 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             marks: Vec::new(),
             icons: true,
             grid: true,
+            editing: None,
+            translate_after_ocr: false,
+            panel_rects: std::cell::RefCell::new(Vec::new()),
             translation: None,
             translating: false,
             show_translation: false,
@@ -391,6 +416,40 @@ fn to_rect(r: Rect) -> RECT {
     RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
 }
 
+fn editing() -> bool {
+    STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.phase == Phase::Editing))
+}
+
+fn result_phase() -> bool {
+    STATE.with(|s| s.borrow().as_ref().is_some_and(|st| matches!(st.phase, Phase::Recognizing | Phase::Result)))
+}
+
+fn inside(r: Rect, p: (i32, i32)) -> bool {
+    p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom()
+}
+
+/// Back to choosing a region on the same frozen picture: whatever was recognized or translated
+/// belonged to the old region and goes.
+fn reset_to_selecting(st: &mut State, p: (i32, i32)) {
+    st.phase = Phase::Selecting;
+    st.editing = None;
+    st.chosen = None;
+    st.text = None;
+    st.source = None;
+    st.alt = None;
+    st.marks = Vec::new();
+    st.translation = None;
+    st.show_translation = false;
+    st.translating = false;
+    st.accurate_pending = false;
+    st.translate_after_ocr = false;
+    st.notice = None;
+    st.scroll = 0;
+    st.shown = None;
+    st.cursor = p;
+    st.drag = Some((p, p));
+}
+
 fn selecting() -> bool {
     STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.phase == Phase::Selecting))
 }
@@ -423,7 +482,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if selecting() {
                 SetCursor(null_mut()); // hidden: the crosshair is drawn by us, with contrast
             } else {
-                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                let shape = STATE.with(|s| {
+                    s.borrow().as_ref().and_then(|st| st.editing.as_ref()).map(|ed| match (ed.drag.map(|d| d.0).or(ed.hover_handle), ed.hover_item) {
+                        (Some(Handle::N | Handle::S), _) => IDC_SIZENS,
+                        (Some(Handle::W | Handle::E), _) => IDC_SIZEWE,
+                        (Some(Handle::NW | Handle::SE), _) => IDC_SIZENWSE,
+                        (Some(Handle::NE | Handle::SW), _) => IDC_SIZENESW,
+                        (Some(Handle::Move), _) => IDC_SIZEALL,
+                        (None, Some(_)) => IDC_HAND,
+                        (None, None) => IDC_ARROW,
+                    })
+                });
+                SetCursor(LoadCursorW(null_mut(), shape.unwrap_or(IDC_ARROW)));
             }
             1
         }
@@ -513,36 +583,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_LBUTTONUP if selecting() => {
-            let hwnd_val = hwnd as isize;
             let action = STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return Action::None };
                 let Some((anchor, cur)) = st.drag.take() else { return Action::None };
                 match select::clamp(select::normalize(anchor, cur), st.width, st.height) {
                     Some(r) if r.w >= MIN_SELECTION && r.h >= MIN_SELECTION => {
-                        let total = st.width as usize * 4 * st.height as usize;
-                        let all = std::slice::from_raw_parts(st.orig.bits, total);
-                        let bgra = select::crop(all, st.width as usize * 4, r);
                         if st.ocr.enabled {
-                            // keep the overlay open: recognize in the background, show the text here
-                            let use_accurate = st.ppocr.is_some();
-                            // Auto: both, Windows OCR first. PP-OCR alone when asked for. No PP-OCR
-                            // files: Windows OCR is the only (and so the accurate) result.
-                            if !use_accurate || st.ocr.engine == EngineChoice::Auto {
-                                let source = if use_accurate { Source::Fast } else { Source::Accurate };
-                                spawn_windows_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone(), source);
-                            }
-                            if let Some(tx) = &st.ppocr {
-                                let job = super::ppocr::Job { hwnd: hwnd_val, bgra: bgra.clone(), w: r.w as usize, h: r.h as usize };
-                                if tx.send(job).is_ok() {
-                                    st.accurate_pending = true;
-                                }
-                            }
-                            st.chosen = Some(Chosen { rect: r, bgra });
-                            st.phase = Phase::Recognizing;
+                            // the selection stays editable: handles and a toolbar; recognition starts
+                            // with its button
+                            st.editing = Some(Editing {
+                                rect: r,
+                                drag: None,
+                                hover_handle: None,
+                                hover_item: None,
+                                pressed: None,
+                                items: toolbar::items(),
+                            });
+                            st.phase = Phase::Editing;
                             st.shown = None;
                             Action::Repaint
                         } else {
+                            let total = st.width as usize * 4 * st.height as usize;
+                            let all = std::slice::from_raw_parts(st.orig.bits, total);
+                            let bgra = select::crop(all, st.width as usize * 4, r);
                             st.outcome = Some(Outcome::Selected { rect: r, bgra, text: None });
                             Action::Close
                         }
@@ -565,12 +629,117 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_LBUTTONDOWN if editing() => {
+            let p = lparam_xy(lparam);
+            let captured = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let Some(st) = b.as_mut() else { return false };
+                let (w, h) = (st.width, st.height);
+                let Some(ed) = st.editing.as_mut() else { return false };
+                let (origin, rects, _, _) = bar_geometry(ed, w, h);
+                if let Some(k) = toolbar::hit(&rects, origin, p) {
+                    ed.pressed = Some(k);
+                } else if let Some(handle) = handles::hit(ed.rect, p) {
+                    ed.drag = Some((handle, p, ed.rect));
+                } else if inside(ed.rect, p) {
+                    // later: drawing tools take the mouse here
+                    return false;
+                } else {
+                    // a click outside starts a new selection on the same frozen picture
+                    st.editing = None;
+                    st.phase = Phase::Selecting;
+                    st.drag = Some((p, p));
+                    st.shown = None;
+                    st.cursor = p;
+                }
+                true
+            });
+            if captured {
+                SetCapture(hwnd);
+            }
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_MOUSEMOVE if editing() => {
+            let p = lparam_xy(lparam);
+            let dirty = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let Some(st) = b.as_mut() else { return Vec::new() };
+                let (w, h) = (st.width, st.height);
+                let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                let Some(ed) = st.editing.as_mut() else { return Vec::new() };
+                let before = edit_area(ed, w, h);
+                if let Some((handle, from, start)) = ed.drag {
+                    ed.rect = handles::drag(start, handle, p.0 - from.0, p.1 - from.1, shift, w, h);
+                    vec![before.union(&edit_area(ed, w, h))]
+                } else if ed.pressed.is_some() {
+                    Vec::new()
+                } else {
+                    let (origin, rects, _, _) = bar_geometry(ed, w, h);
+                    let item = toolbar::hit(&rects, origin, p);
+                    let handle = if item.is_none() { handles::hit(ed.rect, p) } else { None };
+                    if item != ed.hover_item || handle != ed.hover_handle {
+                        ed.hover_item = item;
+                        ed.hover_handle = handle;
+                        vec![before]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            });
+            for r in dirty {
+                let rc = to_rect(r);
+                InvalidateRect(hwnd, &rc, 0);
+            }
+            0
+        }
+        WM_LBUTTONUP if editing() => {
+            let p = lparam_xy(lparam);
+            let action = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let st = b.as_mut()?;
+                let (w, h) = (st.width, st.height);
+                let ed = st.editing.as_mut()?;
+                ed.drag = None;
+                let pressed = ed.pressed.take()?;
+                let (origin, rects, _, _) = bar_geometry(ed, w, h);
+                (toolbar::hit(&rects, origin, p) == Some(pressed) && ed.items[pressed].enabled).then(|| ed.items[pressed].id)
+            });
+            ReleaseCapture();
+            if let Some(id) = action {
+                run_action(hwnd, id);
+            }
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_LBUTTONDOWN if result_phase() => {
+            // a click outside the selection and its panels: choose another region
+            let p = lparam_xy(lparam);
+            let restarted = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let Some(st) = b.as_mut() else { return false };
+                let on_something = st.chosen.as_ref().is_some_and(|c| inside(c.rect, p)) || st.panel_rects.borrow().iter().any(|r| inside(*r, p));
+                if on_something {
+                    return false;
+                }
+                reset_to_selecting(st, p);
+                true
+            });
+            if restarted {
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_OCR_DONE => {
             // SAFETY: lparam is the pointer `post_result` leaked with Box::into_raw, delivered once.
             let (source, result, ms, marks) = *Box::from_raw(lparam as *mut OcrPayload);
-            STATE.with(|s| {
+            let translate_now = STATE.with(|s| {
                 let mut b = s.borrow_mut();
-                let Some(st) = b.as_mut() else { return };
+                let Some(st) = b.as_mut() else { return false };
+                if st.chosen.is_none() {
+                    return false; // the region was dropped while this was running
+                }
                 println!("ocr ({source:?}) finished in {ms} ms");
                 match source {
                     // a late quick result never replaces an accurate one
@@ -609,7 +778,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     }
                 }
+                // the translate button of the toolbar: translate as soon as the accurate text is there
+                if source == Source::Accurate && st.translate_after_ocr {
+                    st.translate_after_ocr = false;
+                    matches!(&st.text, Some((Ok(l), _)) if !l.is_empty())
+                } else {
+                    false
+                }
             });
+            if translate_now {
+                start_translation(hwnd);
+            }
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -618,6 +797,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let result = *Box::from_raw(lparam as *mut Result<(String, Vec<String>), String>);
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
+                    if st.chosen.is_none() {
+                        return; // the region was dropped while this was running
+                    }
                     st.translating = false;
                     st.show_translation = true;
                     st.notice = Some(if result.is_ok() { "译文已生成" } else { "翻译失败" });
@@ -682,6 +864,14 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                 }
             });
             InvalidateRect(hwnd, null(), 0);
+        } else if key == b'T' as u16 && !ctrl && editing() {
+            run_action(hwnd, "translate");
+        } else if key == b'R' as u16 && !ctrl && editing() {
+            run_action(hwnd, "ocr");
+        } else if key == VK_RETURN && editing() {
+            run_action(hwnd, "copy");
+        } else if key == b'S' as u16 && ctrl && editing() {
+            run_action(hwnd, "save");
         } else if key == b'T' as u16 && !ctrl {
             start_translation(hwnd);
         } else if key == b'I' as u16 && !ctrl {
@@ -845,6 +1035,221 @@ fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<St
     });
 }
 
+/// Toolbar position and button rectangles (relative to the bar) for the selection being edited.
+fn bar_geometry(ed: &Editing, width: i32, height: i32) -> ((i32, i32), Vec<Rect>, i32, i32) {
+    let (rects, w, h) = toolbar::layout(&ed.items);
+    (toolbar::place(ed.rect, w, h, width, height), rects, w, h)
+}
+
+/// Everything painted for the selection being edited: handles, size label, toolbar, tooltip.
+fn edit_area(ed: &Editing, width: i32, height: i32) -> Rect {
+    let (origin, _, w, h) = bar_geometry(ed, width, height);
+    // the bar with room for its tooltip above or below it
+    let bar = Rect { x: origin.0 - 4, y: origin.1 - 56, w: w + 8, h: h + 8 + 112 };
+    handles::paint_area(ed.rect).union(&select::dirty_rect(ed.rect, width)).union(&bar)
+}
+
+/// Starts recognition of the selection being edited (and the translation after it, if asked).
+unsafe fn begin_recognition(hwnd: HWND, translate: bool) {
+    let hwnd_val = hwnd as isize;
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else { return };
+        let Some(ed) = st.editing.take() else { return };
+        let r = ed.rect;
+        let total = st.width as usize * 4 * st.height as usize;
+        let all = std::slice::from_raw_parts(st.orig.bits, total);
+        let bgra = select::crop(all, st.width as usize * 4, r);
+        // Auto: both, Windows OCR first. PP-OCR alone when asked for. No PP-OCR files: Windows OCR
+        // is the only (and so the accurate) result.
+        let use_accurate = st.ppocr.is_some();
+        if !use_accurate || st.ocr.engine == EngineChoice::Auto {
+            let source = if use_accurate { Source::Fast } else { Source::Accurate };
+            spawn_windows_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone(), source);
+        }
+        if let Some(tx) = &st.ppocr {
+            let job = super::ppocr::Job { hwnd: hwnd_val, bgra: bgra.clone(), w: r.w as usize, h: r.h as usize };
+            if tx.send(job).is_ok() {
+                st.accurate_pending = true;
+            }
+        }
+        st.chosen = Some(Chosen { rect: r, bgra });
+        st.phase = Phase::Recognizing;
+        st.translate_after_ocr = translate;
+        st.shown = None;
+    });
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// The pixels of the selection being edited.
+unsafe fn selection_pixels(hwnd: HWND) -> Option<(Rect, Vec<u8>)> {
+    let _ = hwnd;
+    STATE.with(|s| {
+        let b = s.borrow();
+        let st = b.as_ref()?;
+        let r = st.editing.as_ref()?.rect;
+        let all = std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize);
+        Some((r, select::crop(all, st.width as usize * 4, r)))
+    })
+}
+
+/// What a toolbar button does.
+unsafe fn run_action(hwnd: HWND, id: &str) {
+    match id {
+        "ocr" => begin_recognition(hwnd, false),
+        "translate" => begin_recognition(hwnd, true),
+        "copy" => {
+            if let Some((r, bgra)) = selection_pixels(hwnd) {
+                if copy_image(hwnd, &bgra, r.w, r.h) {
+                    cancel(hwnd);
+                } else {
+                    eprintln!("copying the image failed");
+                }
+            }
+        }
+        "save" => {
+            if let Some((r, bgra)) = selection_pixels(hwnd) {
+                match save_png(&bgra, r.w, r.h) {
+                    Ok(path) => {
+                        println!("saved {}", path.display());
+                        cancel(hwnd);
+                    }
+                    Err(e) => eprintln!("saving failed: {e}"),
+                }
+            }
+        }
+        "cancel" => cancel(hwnd),
+        other => eprintln!("button {other} does nothing yet"),
+    }
+}
+
+/// `%USERPROFILE%\Pictures\Oxelis\Oxelis_YYYYMMDD_HHMMSS.png`
+fn save_png(bgra: &[u8], w: i32, h: i32) -> Result<std::path::PathBuf, String> {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).ok_or("no USERPROFILE")?;
+    let dir = home.join("Pictures").join("Oxelis");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // SAFETY: fills a plain struct
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    let path = dir.join(format!("Oxelis_{:04}{:02}{:02}_{:02}{:02}{:02}.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond));
+    std::fs::write(&path, crate::png::encode_bgra(w as u32, h as u32, bgra)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Puts the pixels on the clipboard as a bitmap (CF_DIB: bottom-up, alpha forced opaque).
+unsafe fn copy_image(hwnd: HWND, bgra: &[u8], w: i32, h: i32) -> bool {
+    let header = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: (w * h * 4) as u32,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    let head = size_of::<BITMAPINFOHEADER>();
+    let mem = GlobalAlloc(GMEM_MOVEABLE, head + bgra.len());
+    if mem.is_null() {
+        return false;
+    }
+    let dst = GlobalLock(mem) as *mut u8;
+    if dst.is_null() {
+        GlobalFree(mem);
+        return false;
+    }
+    copy_nonoverlapping(&header as *const BITMAPINFOHEADER as *const u8, dst, head);
+    let row = w as usize * 4;
+    for y in 0..h as usize {
+        let from = &bgra[(h as usize - 1 - y) * row..(h as usize - y) * row];
+        let to = std::slice::from_raw_parts_mut(dst.add(head + y * row), row);
+        for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            t.copy_from_slice(&[f[0], f[1], f[2], 255]);
+        }
+    }
+    GlobalUnlock(mem);
+    if OpenClipboard(hwnd) == 0 {
+        GlobalFree(mem);
+        return false;
+    }
+    EmptyClipboard();
+    let ok = !SetClipboardData(8 /* CF_DIB */, mem).is_null();
+    if !ok {
+        GlobalFree(mem);
+    }
+    CloseClipboard();
+    ok
+}
+
+/// Handles and size label are drawn by the caller; this draws the eight handles and the move handle.
+unsafe fn draw_handles(dc: HDC, st: &State, ed: &Editing) {
+    for h in [Handle::N, Handle::S, Handle::W, Handle::E, Handle::NW, Handle::NE, Handle::SW, Handle::SE] {
+        let r = to_rect(handles::handle_rect(ed.rect, h));
+        FillRect(dc, &r, st.white);
+        FrameRect(dc, &r, st.accent);
+    }
+    let m = handles::handle_rect(ed.rect, Handle::Move);
+    let mut r = to_rect(m);
+    FillRect(dc, &r, st.label_bg);
+    FrameRect(dc, &r, st.accent);
+    let old = SelectObject(dc, st.font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, WHITE);
+    DrawTextW(dc, wide("✥").as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+const PURPLE: u32 = rgb(0x7B, 0x4B, 0xE0);
+const HOVER: u32 = rgb(0x2E, 0x3C, 0x6E);
+const DISABLED: u32 = rgb(0x6A, 0x72, 0x8C);
+
+/// The toolbar: five groups of buttons, a tooltip for the one under the mouse.
+unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
+    let (origin, rects, bw, bh) = bar_geometry(ed, st.width, st.height);
+    let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
+    FillRect(dc, &to_rect(bar), st.label_bg);
+    FrameRect(dc, &to_rect(bar), st.accent);
+    let old = SelectObject(dc, st.font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let (purple, hover, line) = (CreateSolidBrush(PURPLE), CreateSolidBrush(HOVER), CreateSolidBrush(rgb(0x3A, 0x46, 0x78)));
+    for (i, (it, r)) in ed.items.iter().zip(&rects).enumerate() {
+        let mut rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
+        if it.primary {
+            FillRect(dc, &rc, purple);
+        } else if ed.hover_item == Some(i) && it.enabled {
+            FillRect(dc, &rc, hover);
+        }
+        SetTextColor(dc, if it.enabled { WHITE } else { DISABLED });
+        DrawTextW(dc, wide(it.glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        // a thin line in the wide gap between two groups
+        if let (Some(next_item), Some(next)) = (ed.items.get(i + 1), rects.get(i + 1)) {
+            if next_item.group != it.group {
+                let x = origin.0 + (r.right() + next.x) / 2;
+                FillRect(dc, &RECT { left: x, top: origin.1 + 10, right: x + 1, bottom: origin.1 + bh - 10 }, line);
+            }
+        }
+    }
+    DeleteObject(purple);
+    DeleteObject(hover);
+    DeleteObject(line);
+    SelectObject(dc, old);
+    if let Some(i) = ed.hover_item {
+        let tip = if ed.items[i].enabled { ed.items[i].tip.to_string() } else { format!("{}（还没做）", ed.items[i].tip) };
+        let (wtext, lw, lh) = measure_label(dc, st, &tip, (select::LABEL_MAX_W, select::LABEL_MAX_H));
+        let x = (origin.0 + rects[i].x).min(st.width - lw).max(0);
+        let below = bar.bottom() + 6;
+        let y = if below + lh <= st.height { below } else { (bar.y - 6 - lh).max(0) };
+        paint_label(dc, st, &wtext, x, y, lw, lh);
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps); // may send WM_ERASEBKGND, so no state borrow is held yet
@@ -883,12 +1288,21 @@ unsafe fn paint(hwnd: HWND) {
                     }
                     draw_crosshair(mem, st);
                 }
+                Phase::Editing => {
+                    if let Some(ed) = &st.editing {
+                        reveal(ed.rect);
+                        draw_label(mem, st, &select::label_text(ed.rect, st.origin), Some(ed.rect));
+                        draw_handles(mem, st, ed);
+                        draw_toolbar(mem, st, ed);
+                    }
+                }
                 Phase::Recognizing | Phase::Result => {
                     if let Some(c) = &st.chosen {
                         reveal(c.rect);
                         draw_label(mem, st, &select::label_text(c.rect, st.origin), Some(c.rect));
                         let panel = draw_panel(mem, st, c.rect);
-                        draw_translation(mem, st, panel);
+                        let second = draw_translation(mem, st, panel);
+                        *st.panel_rects.borrow_mut() = std::iter::once(panel).chain(second).collect();
                     }
                 }
             }
@@ -1054,9 +1468,9 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
 
 /// The translation next to the original: to its right if there is room, else below, else above.
 /// Rows line up with the original's rows (same row height, same scroll position).
-unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) {
+unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) -> Option<Rect> {
     if !st.show_translation && !st.translating {
-        return;
+        return None;
     }
     let (title, mut body): (String, Vec<String>) = match &st.translation {
         None => ("译文".to_string(), vec!["翻译中…".to_string()]),
@@ -1124,6 +1538,7 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) {
         draw_grid_line(dc, line, (x + 14, top + i as i32 * line_h), (cell_w, line_h), (st.mono, st.cjk));
     }
     SelectObject(dc, old);
+    Some(panel)
 }
 
 /// Measures a (possibly multi-line) label and returns `(text, width, height)` including padding.
