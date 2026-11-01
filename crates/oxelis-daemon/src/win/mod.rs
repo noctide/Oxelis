@@ -200,8 +200,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+static WORKER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears the busy flag on every early return of `capture_and_dispatch`.
+struct BusyGuard;
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        WORKER_BUSY.store(false, Ordering::Release);
+    }
+}
+
 /// The critical path. Nothing visible may be created before the screen has been copied.
 fn capture_and_dispatch() {
+    // One worker at a time. A freshly started worker can take seconds to appear (first-run
+    // antivirus scan); without this every extra hotkey press captured the previous overlay too.
+    if WORKER_BUSY.swap(true, Ordering::AcqRel) {
+        println!("hotkey ignored: previous capture is still open or starting");
+        return;
+    }
+    let busy = BusyGuard;
     let started = Instant::now();
     let frame = match capture::capture_virtual_screen() {
         Ok(f) => f,
@@ -252,9 +269,11 @@ fn capture_and_dispatch() {
             // the overlay could not take keyboard focus and Esc would do nothing.
             unsafe { AllowSetForegroundWindow(child.id()) };
             // Hold the section until the worker is done with it, then release it.
+            std::mem::forget(busy); // released when the worker exits, below
             std::thread::spawn(move || {
                 let _ = child.wait();
                 drop(shared);
+                WORKER_BUSY.store(false, Ordering::Release);
             });
             mem::report("after capture");
             mem::trim();
