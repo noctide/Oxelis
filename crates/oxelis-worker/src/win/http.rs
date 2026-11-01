@@ -59,6 +59,15 @@ pub struct WinHttp;
 
 impl Http for WinHttp {
     fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        let (status, body) = self.request_full(method, url, headers, body)?;
+        if (200..300).contains(&status) {
+            Ok(body)
+        } else {
+            Err(format!("HTTP {status}"))
+        }
+    }
+
+    fn request_full(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
         let (secure, host, port, path) = parse_url(url)?;
         // SAFETY: every pointer handed to WinHTTP below points to a buffer that lives until the call
         // returns, and every handle is owned by an `Owned` that closes it.
@@ -137,10 +146,7 @@ impl Http for WinHttp {
                     return Err("answer too large".into());
                 }
             }
-            if !(200..300).contains(&status) {
-                return Err(format!("HTTP {status}"));
-            }
-            Ok(out)
+            Ok((status as u16, out))
         }
     }
 }

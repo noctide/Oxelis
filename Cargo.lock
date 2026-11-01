@@ -223,15 +223,13 @@ dependencies = [
 [[package]]
 name = "oxelis-translate"
 version = "0.0.1"
-dependencies = [
- "serde_json",
-]
 
 [[package]]
 name = "oxelis-worker"
 version = "0.0.1"
 dependencies = [
  "oxelis-ipc",
+ "oxelis-plugins",
  "oxelis-ppocr",
  "oxelis-translate",
  "serde_json",
