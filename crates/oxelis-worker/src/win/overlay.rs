@@ -1161,8 +1161,11 @@ fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<St
     });
 }
 
+/// The second row: where it is, its items, their rectangles, its size.
+type OptionsRow = ((i32, i32), Vec<toolbar::Item>, Vec<Rect>, i32, i32);
+
 /// The second row (options of the active tool), under the first bar or above it.
-fn options_geometry(st: &State) -> Option<((i32, i32), Vec<toolbar::Item>, Vec<Rect>, i32, i32)> {
+fn options_geometry(st: &State) -> Option<OptionsRow> {
     let ed = st.editing.as_ref()?;
     let tool = st.tool?;
     let items = toolbar::options(tool);
