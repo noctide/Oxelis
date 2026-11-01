@@ -59,6 +59,9 @@ fn main() {
     }
     // knobs for the memory/speed experiments
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+    if let Some(v) = std::env::var("PPOCR_MERGE").ok().and_then(|v| v.parse::<f32>().ok()) {
+        cfg.merge_gap = v;
+    }
     if let Some(v) = env("PPOCR_THREADS") {
         cfg.threads = v;
     }

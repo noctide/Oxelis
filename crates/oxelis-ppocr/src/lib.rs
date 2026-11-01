@@ -59,6 +59,8 @@ pub struct Config {
     pub gap_score: f32,
     /// Look for text the detector missed (lone braces and the like).
     pub fill_gaps: bool,
+    /// Boxes of one line closer than this many text heights are read as one (0 = off).
+    pub merge_gap: f32,
     /// Grow detected boxes sideways over ink right next to them (a `///` the box left out).
     pub extend_boxes: bool,
     /// Lines wider than this many text heights are cut at blank columns and recognized in pieces
@@ -83,7 +85,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.3, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
     }
 }
 
@@ -163,6 +165,9 @@ impl Engine {
                 })
                 .collect();
             boxes = grown;
+        }
+        if self.cfg.merge_gap > 0.0 {
+            boxes = gaps::merge_neighbours(boxes, self.cfg.merge_gap);
         }
         let detect = t.elapsed().as_millis();
         let t = std::time::Instant::now();

@@ -199,6 +199,30 @@ pub fn extend_over_ink(bgra: &[u8], w: usize, h: usize, b: &DetBox, others: &[De
 
 #[cfg(test)]
 mod tests {
+    fn bx(x0: f32, x1: f32) -> DetBox {
+        DetBox { x0, y0: 10.0, x1, y1: 30.0, score: 0.9 }
+    }
+
+    #[test]
+    fn merge_joins_touching_boxes_of_one_line() {
+        // `///` and `<summary>` cut apart with a 1 px hair between them
+        let m = merge_neighbours(vec![bx(17.0, 48.0), bx(49.0, 125.0)], 0.3);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].x0, m[0].x1), (17.0, 125.0));
+    }
+
+    #[test]
+    fn merge_keeps_items_a_word_space_apart() {
+        // 20 px text: a gap of 12 px (0.6 heights) is a real separation, e.g. two menu items
+        assert_eq!(merge_neighbours(vec![bx(0.0, 40.0), bx(52.0, 90.0)], 0.3).len(), 2);
+    }
+
+    #[test]
+    fn merge_ignores_other_lines() {
+        let below = DetBox { x0: 41.0, y0: 40.0, x1: 90.0, y1: 60.0, score: 0.9 };
+        assert_eq!(merge_neighbours(vec![bx(0.0, 40.0), below], 0.3).len(), 2);
+    }
+
     use super::*;
 
     const W: usize = 120;
@@ -413,5 +437,39 @@ mod tests {
         ink(&mut px, 0, 14, 60, 26);
         let g = extend_over_ink(&px, W, H, &text_box(0.0, 62.0), &[], background(&px, W, H));
         assert!(g.x0 >= 0.0 && g.x1 <= W as f32, "{g:?}");
+    }
+}
+
+/// Joins boxes of one line that the detector cut apart although nothing but a hair of space
+/// separates them (`///` and `<summary>` came out as two boxes). The recognizer reads a whole
+/// line far better than the stub of a few glyphs, which has no context. The joining distance is
+/// well below a word space, so separate UI items and table cells stay apart.
+pub fn merge_neighbours(mut boxes: Vec<DetBox>, max_gap_ratio: f32) -> Vec<DetBox> {
+    loop {
+        let mut merged = false;
+        'search: for i in 0..boxes.len() {
+            for j in 0..boxes.len() {
+                if i == j {
+                    continue;
+                }
+                let (a, b) = (boxes[i], boxes[j]);
+                let (ha, hb) = (a.y1 - a.y0, b.y1 - b.y0);
+                let overlap = a.y1.min(b.y1) - a.y0.max(b.y0);
+                if overlap < 0.6 * ha.min(hb) {
+                    continue;
+                }
+                let gap = b.x0 - a.x1; // a is the left one
+                if gap > max_gap_ratio * ha.min(hb) || gap < -0.5 * ha.min(hb) || b.x0 < a.x0 {
+                    continue;
+                }
+                boxes[i] = DetBox { x0: a.x0, y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1), score: a.score.min(b.score) };
+                boxes.remove(j);
+                merged = true;
+                break 'search;
+            }
+        }
+        if !merged {
+            return boxes;
+        }
     }
 }
