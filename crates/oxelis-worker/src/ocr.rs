@@ -855,6 +855,33 @@ mod tests {
     }
 
     #[test]
+    fn real_ppocr_text_translates_block_by_block_and_lines_up() {
+        use oxelis_translate::{translate_lines, EchoEngine};
+        for name in ["user_wide2", "user_wide3", "user_code2", "user_menu_full"] {
+            let mut words = ppocr_words(name);
+            mark_icons(&mut words);
+            let lines = layout(&words, LayoutMode::Lines);
+            let out = translate_lines(&lines, "zh-CN", &mut EchoEngine).unwrap();
+            if std::env::var_os("OXELIS_DEBUG_BLOCKS").is_some() {
+                for b in oxelis_translate::split(&lines, "zh-CN") {
+                    println!("  block line {} x{} col {} translate={} {:?}", b.first_line, b.lines, b.col, b.translate, b.text.chars().take(60).collect::<String>());
+                }
+            }
+            println!("== {name}\n{}", out.join("\n"));
+            assert!(!out.is_empty(), "{name}");
+        }
+        // the menu next to the paragraph: every entry translated on the row of its original
+        let mut words = ppocr_words("user_wide3");
+        mark_icons(&mut words);
+        let lines = layout(&words, LayoutMode::Lines);
+        let out = translate_lines(&lines, "zh-CN", &mut EchoEngine).unwrap();
+        let row = |s: &str| out.iter().position(|r| r.contains(s)).unwrap_or_else(|| panic!("{s} missing:\n{}", out.join("\n")));
+        assert_eq!(row("Search this tab"), lines.iter().position(|l| l.contains("Search this tab")).unwrap());
+        // the Chinese half of the bilingual bullets is not translated again
+        assert!(!out.iter().any(|r| r.contains("支持滚动区域截图")), "{}", out.join("\n"));
+    }
+
+    #[test]
     fn a_menu_half_a_line_off_a_paragraph_pairs_up_line_by_line() {
         // paragraph lines every 28 px, menu items every 28 px, half a line lower
         let mut w = Vec::new();

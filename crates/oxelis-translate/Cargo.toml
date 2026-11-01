@@ -1,0 +1,9 @@
+[package]
+name = "oxelis-translate"
+description = "Translation core for Oxelis: logical blocks from a laid-out text grid, engines, side-by-side rendering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
