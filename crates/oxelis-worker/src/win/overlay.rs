@@ -23,7 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_TAB};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
@@ -68,6 +68,11 @@ pub struct OcrOptions {
 
 /// Posted by the OCR thread; `lparam` carries a `Box<OcrPayload>`.
 const WM_OCR_DONE: u32 = WM_APP + 1;
+/// Posted by the translation thread; `lparam` carries a `Box<Result<Vec<String>, String>>`.
+const WM_TRANSLATE_DONE: u32 = WM_APP + 2;
+/// A recognition result kept for Tab: lines (or the error), time taken, engine, doubtful stretches.
+type Recognition = (Result<Vec<String>, String>, u128, Source, Vec<Vec<crate::ocr::Mark>>);
+
 /// Lines of recognized text (or the error) and how long recognition took.
 type OcrPayload = (Source, Result<Vec<String>, String>, u128, Vec<Vec<crate::ocr::Mark>>);
 const CF_UNICODETEXT: u32 = 13;
@@ -136,7 +141,7 @@ struct State {
     text: Option<(Result<Vec<String>, String>, u128)>,
     /// The other engine's result, kept when the accurate one replaced the quick one, so Tab can
     /// switch back and forth: the accurate result is not always the better one.
-    alt: Option<(Result<Vec<String>, String>, u128, Source, Vec<Vec<crate::ocr::Mark>>)>,
+    alt: Option<Recognition>,
     /// Uncertain stretches of `text`, per line (cell ranges and scores), tinted in the panel.
     marks: Vec<Vec<crate::ocr::Mark>>,
     /// Which engine produced `text`.
@@ -149,6 +154,12 @@ struct State {
     icons: bool,
     /// Draw the character grid behind the text (key `G`).
     grid: bool,
+    /// The translation as a grid of its own, once it has arrived (or why it failed).
+    translation: Option<Result<Vec<String>, String>>,
+    /// A translation request is running.
+    translating: bool,
+    /// Show the translation panel (key `T`).
+    show_translation: bool,
     /// Short feedback such as "copied", shown in the panel.
     notice: Option<&'static str>,
     /// First visible line of the result panel (mouse wheel).
@@ -272,6 +283,9 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             marks: Vec::new(),
             icons: true,
             grid: true,
+            translation: None,
+            translating: false,
+            show_translation: false,
             notice: None,
             scroll: 0,
             visible: Cell::new(1),
@@ -573,6 +587,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 }
                                 st.text = Some((result, ms));
                                 st.marks = marks;
+                                st.translation = None; // it belonged to the text that was just replaced
+                                st.show_translation = false;
                                 st.source = Some(Source::Accurate);
                                 st.phase = Phase::Result;
                                 st.scroll = 0;
@@ -580,6 +596,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             }
                         }
                     }
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_TRANSLATE_DONE => {
+            // SAFETY: lparam is the pointer `post_translation` leaked with Box::into_raw, delivered once.
+            let result = *Box::from_raw(lparam as *mut Result<Vec<String>, String>);
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.translating = false;
+                    st.show_translation = true;
+                    st.notice = Some(if result.is_ok() { "译文已生成" } else { "翻译失败" });
+                    st.translation = Some(result);
                 }
             });
             InvalidateRect(hwnd, null(), 0);
@@ -631,6 +661,8 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                         st.alt = Some((cur.0, cur.1, src, std::mem::take(&mut st.marks)));
                         st.marks = alt_marks;
                         st.text = Some((alt, alt_ms));
+                        st.translation = None;
+                        st.show_translation = false;
                         st.source = Some(alt_source);
                         st.scroll = 0;
                         st.notice = Some(if alt_source == Source::Fast { "已切换到快速结果" } else { "已切换到精准结果" });
@@ -638,6 +670,8 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                 }
             });
             InvalidateRect(hwnd, null(), 0);
+        } else if key == b'T' as u16 && !ctrl {
+            start_translation(hwnd);
         } else if key == b'I' as u16 && !ctrl {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
@@ -654,6 +688,8 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                 }
             });
             InvalidateRect(hwnd, null(), 0);
+        } else if key == b'C' as u16 && ctrl && GetKeyState(VK_SHIFT as i32) < 0 {
+            copy_translation(hwnd);
         } else if key == b'C' as u16 && ctrl {
             copy_result(hwnd);
         } else if key == VK_RETURN && copy_result(hwnd) {
@@ -672,6 +708,61 @@ unsafe fn cancel(hwnd: HWND) {
         }
     });
     DestroyWindow(hwnd);
+}
+
+/// Key `T`: translates the recognized text (first press), then shows or hides the translation.
+unsafe fn start_translation(hwnd: HWND) {
+    let job = STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let st = b.as_mut()?;
+        if st.translating {
+            return None;
+        }
+        if st.translation.as_ref().is_some_and(|t| t.is_ok()) {
+            st.show_translation = !st.show_translation;
+            return Some(None);
+        }
+        let lines: Vec<String> = match &st.text {
+            Some((Ok(l), _)) if !l.is_empty() => l.iter().map(|l| crate::ocr::show_icons(l, false)).collect(),
+            _ => return None,
+        };
+        st.translating = true;
+        st.translation = None;
+        st.notice = Some("翻译中…");
+        Some(Some(lines))
+    });
+    if let Some(Some(lines)) = job {
+        super::translate::spawn(hwnd as isize, lines);
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// Delivers a translation to the overlay's message loop (callable from any thread).
+pub(super) fn post_translation(hwnd: isize, result: Result<Vec<String>, String>) {
+    let raw = Box::into_raw(Box::new(result));
+    // SAFETY: plain message post; if the window is already gone, take the allocation back.
+    unsafe {
+        if PostMessageW(hwnd as HWND, WM_TRANSLATE_DONE, 0, raw as LPARAM) == 0 {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+/// Copies the translation (Ctrl+Shift+C).
+unsafe fn copy_translation(hwnd: HWND) -> bool {
+    let text = STATE.with(|s| match s.borrow().as_ref().and_then(|st| st.translation.as_ref()) {
+        Some(Ok(lines)) if !lines.is_empty() => Some(lines.join("\r\n")),
+        _ => None,
+    });
+    let Some(text) = text else { return false };
+    let ok = copy_text(hwnd, &text);
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.notice = Some(if ok { "译文已复制" } else { "复制失败" });
+        }
+    });
+    InvalidateRect(hwnd, null(), 0);
+    ok
 }
 
 /// Copies the recognized text to the clipboard. `true` if there was text and it was copied.
@@ -780,7 +871,8 @@ unsafe fn paint(hwnd: HWND) {
                     if let Some(c) = &st.chosen {
                         reveal(c.rect);
                         draw_label(mem, st, &select::label_text(c.rect, st.origin), Some(c.rect));
-                        draw_panel(mem, st, c.rect);
+                        let panel = draw_panel(mem, st, c.rect);
+                        draw_translation(mem, st, panel);
                     }
                 }
             }
@@ -836,7 +928,7 @@ unsafe fn text_size(dc: HDC, text: &str) -> (i32, i32) {
 }
 
 /// The recognized text, in a panel next to the selection (below it, or above, or over its top).
-unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
+unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     let ready = matches!(&st.text, Some((Ok(l), _)) if !l.is_empty());
     let mut body: Vec<String> = match &st.text {
         None => vec!["识别中…".to_string()],
@@ -864,7 +956,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
             format!("第 {}–{} 行 / 共 {total} 行   滚轮翻页   Ctrl+C 复制全部   Esc 关闭", start + 1, start + max_lines)
         }
         (None, true, false) => format!(
-            "Ctrl+C 复制   Enter 复制并关闭   I 图标   G 网格   {}Esc 关闭",
+            "Ctrl+C 复制   Enter 复制并关闭   T 翻译   I 图标   G 网格   {}Esc 关闭",
             if st.alt.is_some() { "Tab 切换快速/精准   " } else { "" }
         ),
         (None, false, _) => "Esc 关闭".to_string(),
@@ -932,6 +1024,72 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
     let mut hr = RECT { left: x + 14, top: y + 8, right: x + pw - 14, bottom: y + 8 + hint_h };
     DrawTextW(dc, wh.as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_NOPREFIX);
 
+    SelectObject(dc, st.mono);
+    SetTextColor(dc, WHITE);
+    for (i, line) in body.iter().enumerate() {
+        draw_grid_line(dc, line, x + 14, top + i as i32 * line_h, cell_w, line_h);
+    }
+    SelectObject(dc, old);
+    panel
+}
+
+/// The translation next to the original: to its right if there is room, else below, else above.
+/// Rows line up with the original's rows (same row height, same scroll position).
+unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) {
+    if !st.show_translation && !st.translating {
+        return;
+    }
+    let (title, mut body): (String, Vec<String>) = match &st.translation {
+        None => ("译文".to_string(), vec!["翻译中…".to_string()]),
+        Some(Ok(lines)) if lines.is_empty() => ("译文".to_string(), vec!["（没有需要翻译的文字）".to_string()]),
+        Some(Ok(lines)) => (format!("译文   {}", super::translate::settings().0), lines.clone()),
+        Some(Err(e)) => ("翻译失败".to_string(), vec![e.clone()]),
+    };
+    let old = SelectObject(dc, st.mono);
+    let line_h = text_size(dc, "Ag").1.max(14) + 2;
+    let cell_w = text_size(dc, "M").0.max(6);
+    let max_lines = st.visible.get().max(3);
+    let total = body.len();
+    let start = if total > max_lines { st.scroll.min(total - max_lines) } else { 0 };
+    if total > max_lines {
+        body = body[start..start + max_lines].to_vec();
+    }
+    SelectObject(dc, st.font);
+    let (title_w, title_h) = text_size(dc, &title);
+    SelectObject(dc, st.mono);
+    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
+    let tw = (body_w.max(title_w) + 28).clamp(160, st.width - 20);
+    let th = title_h + 8 + body.len() as i32 * line_h + 22;
+    let (x, y) = if original.right() + 10 + tw <= st.width - 10 {
+        (original.right() + 10, original.y)
+    } else if original.bottom() + 10 + th <= st.height - 10 {
+        (original.x, original.bottom() + 10)
+    } else if original.y - 10 - th >= 10 {
+        (original.x, original.y - 10 - th)
+    } else {
+        (original.x, (st.height - th - 10).max(10))
+    };
+    let panel = Rect { x, y, w: tw, h: th };
+    FillRect(dc, &to_rect(panel), st.label_bg);
+    FrameRect(dc, &to_rect(panel), st.accent);
+    let top = y + 8 + title_h + 8;
+    if st.grid && !body.is_empty() {
+        let gb = CreateSolidBrush(rgb(0x26, 0x31, 0x5A));
+        let (gx, cols) = (x + 14, body_w / cell_w);
+        for c in 0..=cols {
+            FillRect(dc, &RECT { left: gx + c * cell_w, top, right: gx + c * cell_w + 1, bottom: top + body.len() as i32 * line_h }, gb);
+        }
+        for l in 0..=body.len() as i32 {
+            FillRect(dc, &RECT { left: gx, top: top + l * line_h, right: gx + cols * cell_w + 1, bottom: top + l * line_h + 1 }, gb);
+        }
+        DeleteObject(gb);
+    }
+    SetBkMode(dc, TRANSPARENT as i32);
+    SelectObject(dc, st.font);
+    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    let wt = wide(&title);
+    let mut tr = RECT { left: x + 14, top: y + 8, right: x + tw - 14, bottom: y + 8 + title_h };
+    DrawTextW(dc, wt.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, st.mono);
     SetTextColor(dc, WHITE);
     for (i, line) in body.iter().enumerate() {

@@ -1,7 +1,9 @@
+mod http;
 mod mem;
 mod ocr_win;
 mod overlay;
 mod ppocr;
+mod translate;
 
 use crate::bmp::write_bmp;
 use oxelis_ipc::{FrameHeader, PixelFormat, HEADER_LEN};
