@@ -174,10 +174,23 @@ pub fn https_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
+/// Host of the URL a plugin wants to reach: any `https://` address, or `http://` to this very
+/// machine (`localhost`, `127.0.0.1`) for servers the user runs himself (Ollama, LibreTranslate).
+/// Plain http to anything else is refused: nothing leaves the machine unencrypted.
+pub fn request_host(url: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let host = authority.rsplit_once(':').map_or(authority, |(h, port)| if port.bytes().all(|c| c.is_ascii_digit()) { h } else { authority });
+        let host = host.to_ascii_lowercase();
+        return matches!(host.as_str(), "localhost" | "127.0.0.1").then_some(host);
+    }
+    https_host(url)
+}
+
 /// One request of a plugin: only `https://`, only hosts the manifest declares.
 fn fetch_one(plugin_id: &str, perms: &crate::manifest::Permissions, http: &(dyn Http + Send + Sync), req: &Value) -> Result<Value, String> {
     let url = req["url"].as_str().ok_or("fetch: no url")?;
-    let host = https_host(url).ok_or_else(|| format!("fetch: only https:// URLs are allowed ({url})"))?;
+    let host = request_host(url).ok_or_else(|| format!("fetch: only https:// URLs (or http:// to localhost) are allowed ({url})"))?;
     if !perms.net_allows(&host) {
         return Err(format!("permission denied: plugin {plugin_id} may not contact {host} (declare it in manifest permissions.net)"));
     }
@@ -235,7 +248,7 @@ impl Plugin {
         let mut perms = manifest.permissions.clone();
         // hosts the user typed into settings (an API address) are reachable too
         for key in &manifest.permissions.net_from_settings {
-            if let Some(host) = values.get(key).and_then(|v| https_host(v)) {
+            if let Some(host) = values.get(key).and_then(|v| request_host(v)) {
                 if !perms.net.contains(&host) {
                     perms.net.push(host);
                 }

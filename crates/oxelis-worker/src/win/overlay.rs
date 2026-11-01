@@ -380,7 +380,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
                 Some(assets) => Some(super::ppocr::start(assets)),
                 None => {
                     if ocr.engine == EngineChoice::PpOcr {
-                        eprintln!("PP-OCR files not found (models/ppocr/*.onnx, dict.txt, onnxruntime.dll); using Windows OCR");
+                        eprintln!("no OCR model pack found (install the ocr-ppocr plugin into plugins\\official); using Windows OCR");
                     }
                     None
                 }

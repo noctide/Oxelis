@@ -7,7 +7,7 @@ pub mod runtime;
 pub mod state;
 pub mod store;
 
-pub use manifest::{Manifest, Permissions, Trust};
-pub use runtime::{https_host, Limits, Plugin, PluginEngine, Registration};
-pub use state::{fingerprint, read_settings, write_settings, Activation, State};
-pub use store::{scan, Found};
+pub use manifest::{Manifest, OcrPack, Permissions, Trust};
+pub use runtime::{https_host, request_host, Limits, Plugin, PluginEngine, Registration};
+pub use state::{fingerprint, install_protector, read_settings, write_settings, Activation, Protector, State};
+pub use store::{ocr_packs, scan, Found, OcrFiles};

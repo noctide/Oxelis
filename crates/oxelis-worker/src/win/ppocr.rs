@@ -12,20 +12,28 @@ pub struct Assets {
     pub ort_lib: PathBuf,
 }
 
-/// Looks for `<dir>/models/ppocr/{det.onnx,rec.onnx,dict.txt}` and `<dir>/onnxruntime.dll`, where
-/// `<dir>` is `dir` if given, otherwise the folder of this executable. `None` unless all four exist.
+/// Finds the OCR models. The app carries none: they come from an OCR model-pack plugin
+/// (`plugins/official/ocr-ppocr/`, see docs/design.md 30.12). With `dir` given (development) the old
+/// layout `<dir>/models/ppocr/{det.onnx,rec.onnx,dict.txt}` + `<dir>/onnxruntime.dll` is used instead.
 pub fn find_assets(dir: Option<&Path>) -> Option<Assets> {
-    let base = match dir {
-        Some(d) => d.to_path_buf(),
-        None => std::env::current_exe().ok()?.parent()?.to_path_buf(),
-    };
-    let ppocr = base.join("models").join("ppocr");
-    let assets = Assets {
-        models: ModelPaths { det: ppocr.join("det.onnx"), rec: ppocr.join("rec.onnx"), dict: ppocr.join("dict.txt") },
-        ort_lib: base.join("onnxruntime.dll"),
-    };
-    let all = [&assets.models.det, &assets.models.rec, &assets.models.dict, &assets.ort_lib];
-    all.iter().all(|p| p.is_file()).then_some(assets)
+    if let Some(d) = dir {
+        let ppocr = d.join("models").join("ppocr");
+        let assets = Assets {
+            models: ModelPaths { det: ppocr.join("det.onnx"), rec: ppocr.join("rec.onnx"), dict: ppocr.join("dict.txt") },
+            ort_lib: d.join("onnxruntime.dll"),
+        };
+        let all = [&assets.models.det, &assets.models.rec, &assets.models.dict, &assets.ort_lib];
+        return all.iter().all(|p| p.is_file()).then_some(assets);
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    oxelis_plugins::ocr_packs(&super::translate::plugins_root()).into_iter().filter(|p| p.engine == "ppocr").find_map(|p| {
+        // the pack's own runtime library, else one next to the executable
+        let ort_lib = p.runtime.clone().unwrap_or_else(|| exe_dir.join("onnxruntime.dll"));
+        ort_lib.is_file().then(|| {
+            println!("OCR model pack: {}", p.plugin);
+            Assets { models: ModelPaths { det: p.det, rec: p.rec, dict: p.dict }, ort_lib }
+        })
+    })
 }
 
 pub struct Job {

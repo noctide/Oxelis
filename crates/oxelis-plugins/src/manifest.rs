@@ -47,6 +47,20 @@ pub struct SettingDef {
     pub default: String,
 }
 
+/// Files of a model pack: a plugin that brings an OCR engine's models. The engine code that reads
+/// them is a generic runner in the app (`engine`: the model family it speaks); the models, the
+/// dictionary and the runtime library are the plugin's, so the app ships without any of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OcrPack {
+    /// Model family; `ppocr` is the one the app can run.
+    pub engine: String,
+    pub det: String,
+    pub rec: String,
+    pub dict: String,
+    /// The ONNX Runtime library (`onnxruntime.dll`), if the pack carries its own.
+    pub runtime: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub id: String,
@@ -62,6 +76,11 @@ pub struct Manifest {
     /// What the plugin adds to the editor (`buttons`, `panels`, `theme`, `layout`, `events`); shown in the
     /// plugin manager so the user knows before enabling. Informational: the host does not rely on it.
     pub provides: Vec<String>,
+    pub ocr: Option<OcrPack>,
+}
+
+fn inside_folder(p: &str) -> bool {
+    !p.is_empty() && !p.contains("..") && !p.starts_with('/') && !p.contains('\\') && !p.contains(':')
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -78,7 +97,7 @@ fn valid_id(id: &str) -> bool {
 fn valid_host_pattern(p: &str) -> bool {
     let name = p.strip_prefix("*.").unwrap_or(p);
     !name.is_empty()
-        && name.contains('.')
+        && (name.contains('.') || name == "localhost")
         && name.split('.').all(|label| !label.is_empty() && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
 }
 
@@ -127,7 +146,21 @@ impl Manifest {
                 });
             }
         }
+        let ocr = match v.get("ocr") {
+            None => None,
+            Some(o) => {
+                let get = |k: &str| text(o, k).ok_or_else(|| format!("manifest.json: ocr.{k} is missing"));
+                let pack = OcrPack { engine: get("engine")?, det: get("det")?, rec: get("rec")?, dict: get("dict")?, runtime: text(o, "runtime") };
+                for f in [Some(&pack.det), Some(&pack.rec), Some(&pack.dict), pack.runtime.as_ref()].into_iter().flatten() {
+                    if !inside_folder(f) {
+                        return Err(format!("manifest.json: ocr file {f:?} must be a path inside the plugin folder"));
+                    }
+                }
+                Some(pack)
+            }
+        };
         Ok(Manifest {
+            ocr,
             name: text(&v, "name").unwrap_or_else(|| id.clone()),
             id,
             version,
@@ -151,6 +184,16 @@ mod tests {
         let m = Manifest::parse(r#"{"id":"hello","version":"0.1.0"}"#).unwrap();
         assert_eq!((m.name.as_str(), m.main.as_str()), ("hello", "main.js"));
         assert!(m.permissions.net.is_empty() && !m.permissions.clipboard);
+    }
+
+    #[test]
+    fn a_model_pack_names_files_inside_its_folder() {
+        let m = Manifest::parse(r#"{"id":"ocr-x","version":"1.0.0","ocr":{"engine":"ppocr","det":"d.onnx","rec":"models/r.onnx","dict":"k.txt","runtime":"onnxruntime.dll"}}"#).unwrap();
+        let p = m.ocr.unwrap();
+        assert_eq!((p.engine.as_str(), p.rec.as_str(), p.runtime.as_deref()), ("ppocr", "models/r.onnx", Some("onnxruntime.dll")));
+        assert!(Manifest::parse(r#"{"id":"ocr-x","version":"1.0.0","ocr":{"engine":"ppocr","det":"../d","rec":"r","dict":"k"}}"#).unwrap_err().contains("inside"));
+        assert!(Manifest::parse(r#"{"id":"ocr-x","version":"1.0.0","ocr":{"engine":"ppocr","det":"d"}}"#).unwrap_err().contains("ocr.rec"));
+        assert!(Manifest::parse(r#"{"id":"plain","version":"1.0.0"}"#).unwrap().ocr.is_none());
     }
 
     #[test]

@@ -103,18 +103,75 @@ fn settings_path(root: &Path, id: &str) -> PathBuf {
     root.join("data").join(format!("{id}.json"))
 }
 
-/// The user's settings of a plugin (strings only); missing or damaged: empty.
+/// Encrypts and decrypts secrets for the current user. The Windows build installs DPAPI
+/// (`CryptProtectData`); the key never leaves the system, and a copy of the file on another
+/// account or machine cannot be read.
+#[derive(Clone, Copy)]
+pub struct Protector {
+    pub protect: fn(&[u8]) -> Option<Vec<u8>>,
+    pub unprotect: fn(&[u8]) -> Option<Vec<u8>>,
+}
+
+static PROTECTOR: std::sync::OnceLock<Protector> = std::sync::OnceLock::new();
+
+/// Installs the protector used by `read_settings` and `write_settings` (once per process).
+pub fn install_protector(p: Protector) {
+    let _ = PROTECTOR.set(p);
+}
+
+const SEALED: &str = "dpapi:";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    s.len().is_multiple_of(2).then_some(())?;
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// The user's settings of a plugin (strings only); missing or damaged: empty. Sealed secrets are
+/// opened; one that cannot be opened (another account) is left out, as if never entered.
 pub fn read_settings(root: &Path, id: &str) -> std::collections::HashMap<String, String> {
+    read_settings_with(root, id, PROTECTOR.get())
+}
+
+fn read_settings_with(root: &Path, id: &str, protector: Option<&Protector>) -> std::collections::HashMap<String, String> {
     let Ok(text) = std::fs::read_to_string(settings_path(root, id)) else { return Default::default() };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(map)) => map.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect(),
-        _ => Default::default(),
-    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else { return Default::default() };
+    map.into_iter()
+        .filter_map(|(k, v)| {
+            let v = v.as_str()?;
+            match v.strip_prefix(SEALED) {
+                None => Some((k, v.to_string())),
+                Some(sealed) => {
+                    let plain = protector.and_then(|p| (p.unprotect)(&unhex(sealed)?)).and_then(|b| String::from_utf8(b).ok());
+                    if plain.is_none() {
+                        eprintln!("plugin {id}: the stored value of {k:?} cannot be opened on this account; enter it again");
+                    }
+                    plain.map(|p| (k, p))
+                }
+            }
+        })
+        .collect()
 }
 
 /// Stores `values` for the declared `keys` of a plugin and leaves every other key of the file
-/// alone. An empty value removes the key.
-pub fn write_settings(root: &Path, id: &str, keys: &[String], values: &std::collections::HashMap<String, String>) -> Result<(), String> {
+/// alone. An empty value removes the key. Keys in `secret` are sealed with the installed protector
+/// (where there is none, as on a test machine, they are stored as they are); if sealing fails
+/// nothing is written, so a secret is never silently stored in the clear.
+pub fn write_settings(root: &Path, id: &str, keys: &[String], secret: &[String], values: &std::collections::HashMap<String, String>) -> Result<(), String> {
+    write_settings_with(root, id, keys, secret, values, PROTECTOR.get())
+}
+
+fn write_settings_with(
+    root: &Path,
+    id: &str,
+    keys: &[String],
+    secret: &[String],
+    values: &std::collections::HashMap<String, String>,
+    protector: Option<&Protector>,
+) -> Result<(), String> {
     let path = settings_path(root, id);
     let mut map: Map<String, Value> = match std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         Some(Value::Object(m)) => m,
@@ -123,7 +180,11 @@ pub fn write_settings(root: &Path, id: &str, keys: &[String], values: &std::coll
     for key in keys {
         match values.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
             Some(v) => {
-                map.insert(key.clone(), Value::String(v.to_string()));
+                let stored = match (protector, secret.contains(key)) {
+                    (Some(p), true) => format!("{SEALED}{}", hex(&(p.protect)(v.as_bytes()).ok_or_else(|| format!("cannot encrypt {key:?} for this account; nothing was saved"))?)),
+                    _ => v.to_string(),
+                };
+                map.insert(key.clone(), Value::String(stored));
             }
             None => {
                 map.remove(key);
@@ -147,6 +208,38 @@ mod tests {
 
     fn manifest(net: &str) -> Manifest {
         Manifest::parse(&format!(r#"{{"id":"p1","version":"1.0.0","permissions":{{"net":[{net}]}}}}"#)).unwrap()
+    }
+
+    fn xor_protector() -> Protector {
+        Protector { protect: |b| Some(b.iter().map(|x| x ^ 0x5a).collect()), unprotect: |b| Some(b.iter().map(|x| x ^ 0x5a).collect()) }
+    }
+
+    #[test]
+    fn secrets_are_sealed_on_disk_and_open_again_on_reading() {
+        let root = temp("seal");
+        let p = xor_protector();
+        let keys = vec!["api_key".to_string(), "model".to_string()];
+        let values = HashMap::from([("api_key".to_string(), "sk-secret".to_string()), ("model".to_string(), "gpt".to_string())]);
+        write_settings_with(&root, "x", &keys, &["api_key".to_string()], &values, Some(&p)).unwrap();
+        let on_disk = std::fs::read_to_string(settings_path(&root, "x")).unwrap();
+        assert!(!on_disk.contains("sk-secret") && on_disk.contains("dpapi:"), "{on_disk}");
+        assert!(on_disk.contains("\"gpt\""), "other settings stay readable: {on_disk}");
+        let back = read_settings_with(&root, "x", Some(&p));
+        assert_eq!((back["api_key"].as_str(), back["model"].as_str()), ("sk-secret", "gpt"));
+        // an old file with the key in the clear is still read
+        std::fs::write(settings_path(&root, "x"), r#"{"api_key":"old-plain"}"#).unwrap();
+        assert_eq!(read_settings_with(&root, "x", Some(&p))["api_key"], "old-plain");
+        // a sealed value that cannot be opened (no protector, or the wrong account) counts as not entered
+        write_settings_with(&root, "x", &keys, &["api_key".to_string()], &values, Some(&p)).unwrap();
+        assert!(!read_settings_with(&root, "x", None).contains_key("api_key"));
+        let other = Protector { protect: |b| Some(b.to_vec()), unprotect: |_| None };
+        assert!(!read_settings_with(&root, "x", Some(&other)).contains_key("api_key"));
+        // sealing that fails writes nothing
+        let broken = Protector { protect: |_| None, unprotect: |_| None };
+        let before = std::fs::read_to_string(settings_path(&root, "x")).unwrap();
+        assert!(write_settings_with(&root, "x", &keys, &["api_key".to_string()], &values, Some(&broken)).is_err());
+        assert_eq!(std::fs::read_to_string(settings_path(&root, "x")).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -194,14 +287,14 @@ mod tests {
     fn settings_are_merged_not_replaced() {
         let root = temp("settings");
         let keys = vec!["api_key".to_string(), "plan".to_string()];
-        write_settings(&root, "p1", &keys, &HashMap::from([("api_key".to_string(), " secret ".to_string()), ("plan".to_string(), "pro".to_string())])).unwrap();
+        write_settings(&root, "p1", &keys, &[], &HashMap::from([("api_key".to_string(), " secret ".to_string()), ("plan".to_string(), "pro".to_string())])).unwrap();
         // a key the manifest does not declare (written by hand) is kept
         let path = root.join("data").join("p1.json");
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         v["extra"] = json!("keep me");
         std::fs::write(&path, v.to_string()).unwrap();
         // clearing a field removes the key
-        write_settings(&root, "p1", &keys, &HashMap::from([("api_key".to_string(), "".to_string()), ("plan".to_string(), "free".to_string())])).unwrap();
+        write_settings(&root, "p1", &keys, &[], &HashMap::from([("api_key".to_string(), "".to_string()), ("plan".to_string(), "free".to_string())])).unwrap();
         let read = read_settings(&root, "p1");
         assert_eq!(read.get("plan").map(String::as_str), Some("free"));
         assert!(!read.contains_key("api_key"));

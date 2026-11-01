@@ -7,6 +7,7 @@ mod overlay;
 mod pin;
 mod ppocr;
 mod textmask;
+mod secret;
 mod translate;
 mod uihost;
 
@@ -86,6 +87,7 @@ fn now_ms() -> u64 {
 }
 
 pub fn run() -> i32 {
+    secret::install();
     // `oxelis-worker --plugins`: the plugin manager instead of the capture overlay
     if std::env::args().nth(1).as_deref() == Some("--plugins") {
         unsafe {

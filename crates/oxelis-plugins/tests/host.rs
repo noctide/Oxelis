@@ -317,3 +317,44 @@ fn the_official_editor_plugins_work() {
     assert!(regs.iter().any(|r| r.kind == "theme" && r.data["accent"] == "#ffb300"));
     assert!(regs.iter().any(|r| r.kind == "layout" && r.data["barPosition"] == "top"));
 }
+
+#[test]
+fn plain_http_is_only_allowed_to_this_machine() {
+    use oxelis_plugins::request_host;
+    assert_eq!(request_host("http://localhost:11434/v1").as_deref(), Some("localhost"));
+    assert_eq!(request_host("http://127.0.0.1:5000/translate").as_deref(), Some("127.0.0.1"));
+    assert_eq!(request_host("https://api.deepl.com/v2").as_deref(), Some("api.deepl.com"));
+    for bad in ["http://example.com/", "http://localhost.evil.com/", "http://evil.com:80/localhost", "ftp://localhost/", "http://user@localhost/"] {
+        assert_eq!(request_host(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_local_llm_works_without_a_key_and_nothing_else_is_reachable() {
+    let (m, js) = sample("translate-openai");
+    let answer = r#"{"choices":[{"message":{"content":"[\"你好\"]"}}]}"#;
+    let net = Net::new(vec![("http://localhost:11434/v1/chat/completions", 200, answer), ("http://example.com/", 200, answer)]);
+    let manifest = Manifest::parse(&m).unwrap();
+    let local = Plugin::load(manifest.clone(), Trust::Official, &js, net.clone(), HashMap::from([("base_url".to_string(), "http://localhost:11434/v1".to_string())]), Limits::default()).unwrap();
+    assert_eq!(local.translate("llm", &["Hello".to_string()], None, "zh-CN").unwrap(), vec!["你好"]);
+    // an http address elsewhere is refused by the plugin and would be refused by the host
+    let remote = Plugin::load(manifest, Trust::Official, &js, net.clone(), HashMap::from([("base_url".to_string(), "http://example.com".to_string())]), Limits::default()).unwrap();
+    assert!(remote.translate("llm", &["Hello".to_string()], None, "zh-CN").is_err());
+    assert!(net.seen.lock().unwrap().iter().all(|(_, u)| !u.contains("example.com")));
+}
+
+#[test]
+fn the_libre_plugin_sends_one_list_and_maps_language_codes() {
+    let (m, js) = sample("translate-libre");
+    let net = Net::new(vec![("http://localhost:5000/translate", 200, r#"{"translatedText":["你好","世界"]}"#)]);
+    let p = load(&m, &js, net.clone(), Limits::default()).unwrap();
+    // the default address is local, so it is reachable without the user typing anything
+    assert_eq!(p.translate("libre", &["Hello".to_string(), "World".to_string()], None, "zh-CN").unwrap(), vec!["你好", "世界"]);
+    assert_eq!(net.seen.lock().unwrap().len(), 1);
+    let bad = Net::new(vec![("http://localhost:5000/translate", 200, r#"{"translatedText":["x"]}"#)]);
+    let p = load(&m, &js, bad, Limits::default()).unwrap();
+    assert!(p.translate("libre", &["a".to_string(), "b".to_string()], None, "en").unwrap_err().contains("1 translations for 2"));
+    let down = Net::new(vec![("http://localhost:5000/translate", 500, r#"{"error":"model missing"}"#)]);
+    let p = load(&m, &js, down, Limits::default()).unwrap();
+    assert!(p.translate("libre", &["a".to_string()], None, "en").unwrap_err().contains("model missing"));
+}

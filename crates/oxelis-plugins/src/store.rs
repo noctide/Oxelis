@@ -16,7 +16,12 @@ impl Found {
     /// The script of the plugin.
     pub fn read_source(&self) -> Result<String, String> {
         let m = self.manifest.as_ref().map_err(|e| e.clone())?;
-        std::fs::read_to_string(self.dir.join(&m.main)).map_err(|e| format!("{}: {e}", m.main))
+        match std::fs::read_to_string(self.dir.join(&m.main)) {
+            Ok(s) => Ok(s),
+            // a model pack needs no script
+            Err(e) if m.ocr.is_some() && e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("{}: {e}", m.main)),
+        }
     }
 }
 
@@ -44,6 +49,43 @@ pub fn scan(root: &Path) -> Vec<Found> {
         }
     }
     found
+}
+
+/// The files of an OCR model pack that is installed, enabled and complete.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OcrFiles {
+    pub plugin: String,
+    pub engine: String,
+    pub det: PathBuf,
+    pub rec: PathBuf,
+    pub dict: PathBuf,
+    pub runtime: Option<PathBuf>,
+}
+
+/// Model packs the user can use now, in plugin-folder order (official first). A pack that is off,
+/// asks for new permissions or lacks a file is skipped.
+pub fn ocr_packs(root: &Path) -> Vec<OcrFiles> {
+    let state = crate::state::State::load(root);
+    scan(root)
+        .into_iter()
+        .filter_map(|f| {
+            let m = f.manifest.as_ref().ok()?;
+            let pack = m.ocr.as_ref()?;
+            if state.activation(m, f.trust) != crate::state::Activation::Active {
+                return None;
+            }
+            let files = OcrFiles {
+                plugin: m.id.clone(),
+                engine: pack.engine.clone(),
+                det: f.dir.join(&pack.det),
+                rec: f.dir.join(&pack.rec),
+                dict: f.dir.join(&pack.dict),
+                runtime: pack.runtime.as_ref().map(|r| f.dir.join(r)),
+            };
+            let complete = [&files.det, &files.rec, &files.dict].iter().all(|p| p.is_file()) && files.runtime.as_ref().is_none_or(|r| r.is_file());
+            complete.then_some(files)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -77,6 +119,32 @@ mod tests {
         assert!(found[2].manifest.as_ref().unwrap_err().contains("does not match"), "{:?}", found[2].manifest);
         assert_eq!(found[3].trust, Trust::Dev);
         assert_eq!(found[0].read_source().unwrap(), "module.exports = {};");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_packs_are_found_when_enabled_and_complete() {
+        let root = temp("packs");
+        let make = |kind: &str, id: &str, files: &[&str]| {
+            let dir = root.join(kind).join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                format!(r#"{{"id":"{id}","version":"1.0.0","ocr":{{"engine":"ppocr","det":"det.onnx","rec":"rec.onnx","dict":"dict.txt","runtime":"ort.dll"}}}}"#),
+            )
+            .unwrap();
+            for f in files {
+                std::fs::write(dir.join(f), "x").unwrap();
+            }
+        };
+        make("official", "ocr-full", &["det.onnx", "rec.onnx", "dict.txt", "ort.dll"]);
+        make("official", "ocr-partial", &["det.onnx", "rec.onnx", "dict.txt"]);
+        make("community", "ocr-community", &["det.onnx", "rec.onnx", "dict.txt", "ort.dll"]);
+        let packs = ocr_packs(&root);
+        // no main.js anywhere: packs need no script; the community one is off until confirmed
+        assert_eq!(packs.iter().map(|p| p.plugin.as_str()).collect::<Vec<_>>(), ["ocr-full"]);
+        assert_eq!(packs[0].runtime, Some(root.join("official/ocr-full/ort.dll")));
+        assert_eq!(scan(&root)[0].read_source().unwrap(), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 

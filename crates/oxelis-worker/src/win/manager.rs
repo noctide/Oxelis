@@ -280,7 +280,8 @@ unsafe fn save_settings(parent: HWND) {
         let m = win.items[selected(win)?].manifest()?.clone();
         let keys: Vec<String> = m.settings.iter().take(ROWS).map(|s| s.key.clone()).collect();
         let values: HashMap<String, String> = keys.iter().enumerate().map(|(i, k)| (k.clone(), get_text(win.edits[i]))).collect();
-        Some(write_settings(&win.root, &m.id, &keys, &values))
+        let secret: Vec<String> = m.settings.iter().filter(|s| s.secret).map(|s| s.key.clone()).collect();
+        Some(write_settings(&win.root, &m.id, &keys, &secret, &values))
     });
     match outcome {
         Some(Ok(())) => set_text(parent, "Oxelis 插件 — 已保存（下一次翻译起生效）"),
