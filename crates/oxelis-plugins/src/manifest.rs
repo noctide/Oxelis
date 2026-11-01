@@ -1,0 +1,184 @@
+//! `manifest.json` of a plugin and the permissions it asks for.
+
+use serde_json::Value;
+
+/// Where a plugin comes from decides how far it is trusted. The host assigns it from the folder
+/// the plugin was found in; a plugin cannot claim it for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    /// Maintained by the Oxelis project, in `plugins/official/`.
+    Official,
+    /// Written by someone else, in `plugins/community/`: permissions are shown and confirmed one by one.
+    Community,
+    /// A folder under development, in `plugins/dev/`: treated like community, with a visible mark.
+    Dev,
+}
+
+/// What a plugin may do beyond computing. Everything is off unless the manifest asks for it and
+/// the user agrees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Permissions {
+    /// Hosts the plugin may talk to over HTTPS: `api.deepl.com` or `*.openai.azure.com`.
+    pub net: Vec<String>,
+    /// Names of settings whose value is a URL the plugin may talk to (an API address the user
+    /// types in, for a plugin that works with any OpenAI-compatible server). The user sees the
+    /// address when entering it; the host adds its host name to `net` when the plugin starts.
+    pub net_from_settings: Vec<String>,
+    pub clipboard: bool,
+}
+
+impl Permissions {
+    /// May the plugin contact `host`? Exact names, or `*.suffix` for subdomains (not the bare suffix).
+    pub fn net_allows(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.net.iter().any(|p| match p.strip_prefix("*.") {
+            Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{suffix}")),
+            None => *p == host,
+        })
+    }
+}
+
+/// A setting the plugin shows on its settings page; the host stores the value (secrets protected).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingDef {
+    pub key: String,
+    pub label: String,
+    pub secret: bool,
+    pub default: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub min_app_version: Option<String>,
+    pub author: String,
+    pub description: String,
+    /// Script file, relative to the plugin folder.
+    pub main: String,
+    pub permissions: Permissions,
+    pub settings: Vec<SettingDef>,
+}
+
+fn text(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (2..=64).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+fn valid_host_pattern(p: &str) -> bool {
+    let name = p.strip_prefix("*.").unwrap_or(p);
+    !name.is_empty()
+        && name.contains('.')
+        && name.split('.').all(|label| !label.is_empty() && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+}
+
+impl Manifest {
+    pub fn parse(json: &str) -> Result<Manifest, String> {
+        let v: Value = serde_json::from_str(json).map_err(|e| format!("manifest.json: {e}"))?;
+        let id = text(&v, "id").ok_or("manifest.json: \"id\" is missing")?;
+        if !valid_id(&id) {
+            return Err(format!("manifest.json: \"id\" {id:?} must be 2-64 characters of a-z 0-9 . - _"));
+        }
+        let version = text(&v, "version").ok_or("manifest.json: \"version\" is missing")?;
+        if version.split('.').count() < 2 || !version.split('.').all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())) {
+            return Err(format!("manifest.json: \"version\" {version:?} must look like 1.2.3"));
+        }
+        let main = text(&v, "main").unwrap_or_else(|| "main.js".to_string());
+        if main.contains("..") || main.starts_with('/') || main.contains('\\') || main.contains(':') {
+            return Err(format!("manifest.json: \"main\" {main:?} must be a path inside the plugin folder"));
+        }
+        let mut permissions = Permissions::default();
+        if let Some(p) = v.get("permissions") {
+            if let Some(list) = p.get("net").and_then(Value::as_array) {
+                for item in list {
+                    let host = item.as_str().ok_or("manifest.json: permissions.net must be a list of host names")?.to_ascii_lowercase();
+                    if !valid_host_pattern(&host) {
+                        return Err(format!("manifest.json: permissions.net {host:?} is not a host name (no scheme, no path)"));
+                    }
+                    permissions.net.push(host);
+                }
+            }
+            if let Some(list) = p.get("netFromSettings").and_then(Value::as_array) {
+                for item in list {
+                    permissions.net_from_settings.push(item.as_str().ok_or("manifest.json: permissions.netFromSettings must be a list of setting keys")?.to_string());
+                }
+            }
+            permissions.clipboard = p.get("clipboard").and_then(Value::as_bool).unwrap_or(false);
+        }
+        let mut settings = Vec::new();
+        if let Some(list) = v.get("settings").and_then(Value::as_array) {
+            for s in list {
+                let key = text(s, "key").ok_or("manifest.json: a setting has no \"key\"")?;
+                settings.push(SettingDef {
+                    label: text(s, "label").unwrap_or_else(|| key.clone()),
+                    secret: s.get("secret").and_then(Value::as_bool).unwrap_or(false),
+                    default: text(s, "default").unwrap_or_default(),
+                    key,
+                });
+            }
+        }
+        Ok(Manifest {
+            name: text(&v, "name").unwrap_or_else(|| id.clone()),
+            id,
+            version,
+            min_app_version: text(&v, "minAppVersion"),
+            author: text(&v, "author").unwrap_or_default(),
+            description: text(&v, "description").unwrap_or_default(),
+            main,
+            permissions,
+            settings,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_minimal_manifest_gets_defaults() {
+        let m = Manifest::parse(r#"{"id":"hello","version":"0.1.0"}"#).unwrap();
+        assert_eq!((m.name.as_str(), m.main.as_str()), ("hello", "main.js"));
+        assert!(m.permissions.net.is_empty() && !m.permissions.clipboard);
+    }
+
+    #[test]
+    fn bad_manifests_say_what_is_wrong() {
+        assert!(Manifest::parse("{").unwrap_err().contains("manifest.json"));
+        assert!(Manifest::parse(r#"{"version":"1.0.0"}"#).unwrap_err().contains("\"id\""));
+        assert!(Manifest::parse(r#"{"id":"Bad Id","version":"1.0.0"}"#).unwrap_err().contains("a-z"));
+        assert!(Manifest::parse(r#"{"id":"ok","version":"one"}"#).unwrap_err().contains("version"));
+        assert!(Manifest::parse(r#"{"id":"ok","version":"1.0.0","main":"../x.js"}"#).unwrap_err().contains("inside"));
+        assert!(Manifest::parse(r#"{"id":"ok","version":"1.0.0","permissions":{"net":["https://a.com/x"]}}"#).unwrap_err().contains("host name"));
+    }
+
+    #[test]
+    fn net_permissions_match_exact_hosts_and_subdomain_wildcards() {
+        let m = Manifest::parse(r#"{"id":"ok","version":"1.0.0","permissions":{"net":["api.deepl.com","*.openai.azure.com"]}}"#).unwrap();
+        let p = &m.permissions;
+        assert!(p.net_allows("api.deepl.com") && p.net_allows("API.DeepL.com"));
+        assert!(!p.net_allows("deepl.com") && !p.net_allows("evil-api.deepl.com") && !p.net_allows("api.deepl.com.evil.net"));
+        assert!(p.net_allows("my.openai.azure.com") && p.net_allows("a.b.openai.azure.com"));
+        assert!(!p.net_allows("openai.azure.com") && !p.net_allows("xopenai.azure.com"));
+    }
+
+    #[test]
+    fn net_from_settings_is_read() {
+        let m = Manifest::parse(r#"{"id":"llm","version":"1.0.0","permissions":{"netFromSettings":["base_url"]}}"#).unwrap();
+        assert_eq!(m.permissions.net_from_settings, vec!["base_url"]);
+    }
+
+    #[test]
+    fn settings_are_read_with_their_secret_flag() {
+        let m = Manifest::parse(r#"{"id":"ok","version":"1.0.0","settings":[{"key":"api_key","label":"API key","secret":true},{"key":"model","default":"gpt"}]}"#).unwrap();
+        assert!(m.settings[0].secret && m.settings[0].label == "API key");
+        assert_eq!((m.settings[1].label.as_str(), m.settings[1].default.as_str()), ("model", "gpt"));
+    }
+}

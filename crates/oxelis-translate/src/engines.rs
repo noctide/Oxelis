@@ -15,6 +15,13 @@ const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537
 pub trait Http {
     /// Sends a request and returns the body of a 2xx answer.
     fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<Vec<u8>, String>;
+
+    /// Like `request`, but also tells the status code and returns the body of any answer, so that a
+    /// plugin can read the error message of a service ("quota exceeded"). Clients that cannot tell
+    /// the status of a failed request leave the default, which reports successes only.
+    fn request_full(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+        self.request(method, url, headers, body).map(|b| (200, b))
+    }
 }
 
 /// Percent-encodes `s` for a URL query value.

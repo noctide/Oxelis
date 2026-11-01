@@ -1,0 +1,12 @@
+[package]
+name = "oxelis-plugins"
+description = "Plugin host for Oxelis: manifests, permissions and a sandboxed QuickJS runtime per plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxelis-translate.workspace = true
+serde_json = "1"
+# QuickJS, compiled from C source with the crate (works for the MinGW cross build too)
+rquickjs = { version = "0.9", default-features = false, features = [] }
