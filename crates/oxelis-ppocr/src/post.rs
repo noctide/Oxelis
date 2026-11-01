@@ -58,6 +58,57 @@ pub fn is_lone_symbol(text: &str) -> bool {
     }
 }
 
+/// One recognized box, for judging what a lone symbol next to other text is.
+pub struct RowItem<'a> {
+    pub x0: f32,
+    pub x1: f32,
+    pub y0: f32,
+    pub y1: f32,
+    pub text: &'a str,
+}
+
+/// How far to the right of a text label (in heights of the symbol) a symbol must be to count as a
+/// UI element. Measured: a submenu arrow sits about 3.7 heights after the end of its label; the
+/// `}` of `} else {` is at the start of its row or within a character of its neighbour.
+const UI_GAP: f32 = 2.5;
+
+/// Is item `i` a symbol standing far to the right of a text label on the same row, like the
+/// submenu arrow of a menu entry? Digit-only boxes (a gutter's line numbers) do not count as
+/// labels: they sit beside every code line.
+pub fn beside_label(items: &[RowItem], i: usize) -> bool {
+    let me = &items[i];
+    let own = me.y1 - me.y0;
+    items.iter().enumerate().any(|(j, o)| {
+        let t = o.text.trim();
+        let line_number = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+        let same_row = me.y1.min(o.y1) - me.y0.max(o.y0) > 0.5 * own.min(o.y1 - o.y0);
+        j != i && !t.is_empty() && !line_number && same_row && me.x0 - o.x1 >= UI_GAP * own
+    })
+}
+
+/// Whether a recognized line is kept.
+///
+/// - Normal text: `text_score` (0.5).
+/// - A single character is shaky evidence: menu icons come out as `品`, `☆`, `C` (mostly with low
+///   scores, a few at 0.9+), so it must reach `single_char_score`.
+/// - Exception: a lone `{ } [ ] ( ) ;` is code, and only needs `lone_symbol_score`, unless it is a
+///   UI element (`ui_symbol`: far right of a text label, like a submenu arrow that reads as `)`),
+///   which is dropped whatever its score.
+pub fn keep_result(text: &str, score: f32, ui_symbol: bool, text_score: f32, lone_symbol_score: f32, single_char_score: f32) -> bool {
+    let t = text.trim();
+    // no letter or digit, but a non-ASCII symbol (`□`, `□$`, `☆`): an icon, not text
+    if !t.is_empty() && !t.chars().any(char::is_alphanumeric) && !t.is_ascii() {
+        return false;
+    }
+    match t.chars().count() {
+        0 => false,
+        1 if is_lone_symbol(t) => !ui_symbol && score >= lone_symbol_score,
+        // a symbol that is no letter or digit (`☆`, `□`, `+`) is an icon, however sure the model is
+        1 => t.chars().all(char::is_alphanumeric) && score >= single_char_score,
+        _ => score >= text_score,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +147,99 @@ mod tests {
         for s in [">", "<", "|", "-", "?", ".", "", "a", "1", "{}", "--", "ab", "中"] {
             assert!(!is_lone_symbol(s), "{s:?}");
         }
+    }
+
+    fn item<'a>(x0: f32, x1: f32, y0: f32, y1: f32, text: &'a str) -> RowItem<'a> {
+        RowItem { x0, x1, y0, y1, text }
+    }
+
+    #[test]
+    fn a_submenu_arrow_far_right_of_its_label_is_a_ui_symbol() {
+        // measured: label "Bookmarks and lists" ends at x=236, its arrow is at 303-315, 14 px tall
+        let items = [item(56.0, 236.0, 250.0, 268.0, "Bookmarks and lists"), item(303.0, 315.0, 253.0, 267.0, ")")];
+        assert!(beside_label(&items, 1));
+    }
+
+    #[test]
+    fn a_closing_brace_before_else_is_not_a_ui_symbol() {
+        // "} else {" split into two boxes: the brace is first on its row, with a short gap to the next box
+        let items = [item(6.0, 16.0, 49.0, 63.0, "}"), item(24.0, 90.0, 47.0, 65.0, "else {")];
+        assert!(!beside_label(&items, 0));
+    }
+
+    #[test]
+    fn a_brace_just_after_a_condition_is_not_a_ui_symbol() {
+        // K&R style, split into two boxes with a one-character gap
+        let items = [item(10.0, 120.0, 10.0, 30.0, "if (x == 1)"), item(128.0, 138.0, 12.0, 28.0, "{")];
+        assert!(!beside_label(&items, 1));
+    }
+
+    #[test]
+    fn a_closing_brace_beside_a_line_number_is_not_a_ui_symbol() {
+        // the code image: "10", "11" are the gutter's numbers on the rows of the braces
+        let items = [item(30.0, 55.0, 300.0, 326.0, "10"), item(120.0, 130.0, 305.0, 325.0, "}")];
+        assert!(!beside_label(&items, 1));
+    }
+
+    #[test]
+    fn neighbours_on_other_rows_do_not_count() {
+        let items = [item(10.0, 90.0, 10.0, 30.0, "fn main()"), item(300.0, 310.0, 40.0, 56.0, ")")];
+        assert!(!beside_label(&items, 1));
+    }
+
+    #[test]
+    fn a_lone_symbol_alone_is_not_a_ui_symbol() {
+        assert!(!beside_label(&[item(0.0, 10.0, 0.0, 10.0, "}")], 0));
+    }
+
+    // numbers below were measured on a Chrome menu (see docs/design.md, section 25)
+    const T: f32 = 0.5;
+    const L: f32 = 0.3;
+    const S: f32 = 0.95;
+
+    #[test]
+    fn ordinary_text_needs_the_normal_score() {
+        assert!(keep_result("Settings", 0.97, false, T, L, S));
+        assert!(!keep_result("Setings", 0.42, false, T, L, S));
+        assert!(!keep_result("   ", 0.99, true, T, L, S));
+        assert!(!keep_result("", 0.99, true, T, L, S));
+    }
+
+    #[test]
+    fn menu_icons_read_as_single_characters_are_dropped() {
+        // (text, score) as measured: letters and kanji by score, pure symbols whatever the score
+        for (t, score) in [("□", 0.77), ("C", 0.44), ("☆", 0.99), ("品", 0.90), ("回", 0.62), ("5", 0.67), ("中", 0.68), ("+", 0.90), ("$", 0.9)] {
+            assert!(!keep_result(t, score, false, T, L, S), "{t} {score}");
+        }
+    }
+
+    #[test]
+    fn a_two_character_icon_is_dropped_too() {
+        assert!(!keep_result("□$", 0.9, false, T, L, S)); // "Cast, save, and share" in Chrome
+        assert!(!keep_result("①", 0.9, false, T, L, S));
+        // plain ASCII punctuation lines are code, not icons
+        assert!(keep_result(");", 0.9, false, T, L, S));
+        assert!(keep_result("});", 0.8, false, T, L, S));
+    }
+
+    #[test]
+    fn a_clean_single_character_is_kept() {
+        assert!(keep_result("是", 0.98, true, T, L, S));
+        assert!(keep_result("7", 0.97, false, T, L, S));
+    }
+
+    #[test]
+    fn a_lone_brace_on_its_own_line_is_kept_even_with_a_low_score() {
+        assert!(keep_result("}", 0.44, false, T, L, S)); // the closing brace of the C# sample
+        assert!(keep_result("{", 0.80, false, T, L, S));
+        assert!(keep_result(";", 0.35, false, T, L, S));
+        assert!(!keep_result("}", 0.20, false, T, L, S)); // too unsure even for a code symbol
+    }
+
+    #[test]
+    fn a_ui_symbol_is_dropped_whatever_its_score() {
+        // the submenu arrow of a menu row, read as ")" at 0.33 or even 0.9
+        assert!(!keep_result(")", 0.33, true, T, L, S));
+        assert!(!keep_result(")", 0.90, true, T, L, S));
     }
 }

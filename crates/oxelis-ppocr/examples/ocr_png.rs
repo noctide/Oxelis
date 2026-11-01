@@ -3,6 +3,11 @@
 //!
 //!   cargo run --release -p oxelis-ppocr --example ocr_png -- \
 //!       <det.onnx> <rec.onnx> <dict.txt> <libonnxruntime> <image.png>...
+// the product's own text layout (engine independent), reused so the example shows what the app shows
+#[path = "../../oxelis-worker/src/ocr.rs"]
+#[allow(dead_code)]
+mod ocr;
+
 use oxelis_ppocr::{Config, Engine, ModelPaths};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -52,6 +57,17 @@ fn main() {
     if let Some(v) = std::env::var("PPOCR_MIN_SCORE").ok().and_then(|v| v.parse().ok()) {
         cfg.text_score = v;
     }
+    // knobs for the memory/speed experiments
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+    if let Some(v) = env("PPOCR_THREADS") {
+        cfg.threads = v;
+    }
+    if let Some(v) = env("PPOCR_BATCH") {
+        cfg.rec_batch = v;
+    }
+    if let Some(v) = env("PPOCR_ARENA") {
+        cfg.arena = v != 0;
+    }
     let mut engine = Engine::new(&models, &PathBuf::from(&args[3]), cfg).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1)
@@ -75,6 +91,13 @@ fn main() {
                 )
             })
             .collect();
+        if std::env::var("PPOCR_LAYOUT").is_ok() {
+            let words: Vec<ocr::Word> = boxes.iter().map(|b| ocr::Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h }).collect();
+            eprintln!("--- layout of {path}");
+            for l in ocr::layout(&words, ocr::LayoutMode::Lines) {
+                eprintln!("|{l}");
+            }
+        }
         println!("{{\"image\":\"{}\",\"items\":[{}]}}", json_escape(path), items.join(","));
     }
 }

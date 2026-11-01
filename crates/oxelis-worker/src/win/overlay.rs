@@ -661,7 +661,7 @@ fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<St
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         let lines = super::ocr_win::recognize_for(&bgra, w as usize, h as usize, lang.as_deref())
-            .map(|words| crate::ocr::layout(&words));
+            .map(|words| crate::ocr::layout(&words, crate::ocr::LayoutMode::Words));
         post_result(hwnd, source, lines, started.elapsed().as_millis());
     });
 }

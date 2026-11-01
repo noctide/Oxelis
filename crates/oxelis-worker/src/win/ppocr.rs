@@ -1,7 +1,7 @@
 //! PP-OCR on its own thread. The models start loading as soon as the overlay appears, so by the
 //! time the user has dragged a selection the engine is usually ready.
 use super::overlay::{post_result, Source};
-use crate::ocr::{layout, Word};
+use crate::ocr::{layout, LayoutMode, Word};
 use oxelis_ppocr::{Config, Engine, ModelPaths};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
@@ -41,8 +41,15 @@ pub fn start(assets: Assets) -> Sender<Job> {
     std::thread::spawn(move || {
         let t = Instant::now();
         let mut engine = Engine::new(&assets.models, &assets.ort_lib, Config::default()).map_err(|e| e.to_string());
-        match &engine {
-            Ok(_) => println!("ppocr engine loaded in {} ms", t.elapsed().as_millis()),
+        match &mut engine {
+            Ok(e) => {
+                println!("ppocr engine loaded in {} ms", t.elapsed().as_millis());
+                let t = Instant::now();
+                match e.warm_up() {
+                    Ok(()) => println!("ppocr engine warmed up in {} ms", t.elapsed().as_millis()),
+                    Err(err) => eprintln!("ppocr warm-up failed (continuing): {err}"),
+                }
+            }
             Err(e) => eprintln!("ppocr engine failed to load: {e}"),
         }
         for job in rx {
@@ -53,7 +60,7 @@ pub fn start(assets: Assets) -> Sender<Job> {
                         .iter()
                         .map(|b| Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h })
                         .collect();
-                    layout(&words)
+                    layout(&words, LayoutMode::Lines)
                 }),
                 Err(e) => Err(e.clone()),
             };

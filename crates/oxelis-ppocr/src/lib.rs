@@ -51,8 +51,10 @@ pub struct Config {
     pub det: det::DetParams,
     /// Recognition results below this mean character probability are dropped.
     pub text_score: f32,
-    /// A result that is a single bracket or punctuation mark only has to reach this lower score.
+    /// A lone `{ } [ ] ( ) ;` on a line of its own only has to reach this lower score.
     pub lone_symbol_score: f32,
+    /// Any other single character must reach this score (menu icons read as stray characters).
+    pub single_char_score: f32,
     /// Text recognized in regions the detector missed must reach this score.
     pub gap_score: f32,
     /// Look for text the detector missed (lone braces and the like).
@@ -63,12 +65,15 @@ pub struct Config {
     pub rec_min_width: usize,
     pub rec_batch: usize,
     pub threads: usize,
+    /// ONNX Runtime's CPU memory pool. It makes repeated runs faster but keeps freed memory around;
+    /// here the process is short-lived, so turning it off lowers the peak.
+    pub arena: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, gap_score: 0.6, fill_gaps: true, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 6, threads }
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
     }
 }
 
@@ -105,6 +110,9 @@ impl Engine {
             builder = builder.with_intra_threads(cfg.threads).map_err(|e| ctx(e.to_string()))?;
             // the input size changes with every image: planning memory for one fixed shape only costs time
             builder = builder.with_memory_pattern(false).map_err(|e| ctx(e.to_string()))?;
+            builder = builder
+                .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(cfg.arena).build()])
+                .map_err(|e| ctx(e.to_string()))?;
             builder.commit_from_file(path).map_err(|e| ctx(e.to_string()))
         };
         let det = load(&models.det)?;
@@ -112,6 +120,21 @@ impl Engine {
         let dict = std::fs::read_to_string(&models.dict)
             .map_err(|e| Error(format!("cannot read {}: {e}", models.dict.display())))?;
         Ok(Self { last: Timings::default(), _env: env, det, rec, chars: rec::load_chars(&dict), cfg })
+    }
+
+    /// Runs both models once on dummy data so the first real image does not pay for ONNX Runtime's
+    /// one-time setup (memory allocation, thread pool start). Call it while the user is busy.
+    pub fn warm_up(&mut self) -> Result<(), Error> {
+        let (w, h) = (640usize, 96usize);
+        let mut img = vec![255u8; w * h * 4];
+        for (i, p) in img.chunks_exact_mut(4).enumerate() {
+            // some structure so the detector has something to look at
+            let v = if (i % w / 8 + i / w / 8) % 2 == 0 { 40 } else { 220 };
+            p[..3].fill(v);
+        }
+        self.detect(&img, w, h)?;
+        self.recognize_crops(&[(image::crop(&img, w, 0, 0, 320, 48), 320, 48)])?;
+        Ok(())
     }
 
     /// Recognizes the text in a BGRA image (`w * h * 4` bytes, rows top-down).
@@ -184,23 +207,39 @@ impl Engine {
     }
 
     fn read(&mut self, bgra: &[u8], w: usize, h: usize, boxes: &[det::DetBox]) -> Result<Vec<TextBox>, Error> {
-        // cut every box out of the image
+        if boxes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut heights: Vec<f32> = boxes.iter().map(|b| b.y1 - b.y0).collect();
+        heights.sort_by(|a, b| a.total_cmp(b));
+        let typ = heights[heights.len() / 2];
+
+        // Cut every box out of the image. A box around a tiny glyph (a lone `{`) hugs it; the
+        // recognizer was trained on crops with some margin and reads a hugging crop wrongly (`{` as
+        // `「`), so small boxes get a little background around them.
         let mut crops: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(boxes.len());
         let mut kept: Vec<&det::DetBox> = Vec::with_capacity(boxes.len());
         for b in boxes {
-            let (x0, y0) = (b.x0.floor().max(0.0) as usize, b.y0.floor().max(0.0) as usize);
-            let (x1, y1) = ((b.x1.ceil() as usize).min(w), (b.y1.ceil() as usize).min(h));
+            let small = (b.x1 - b.x0) < 1.5 * typ && (b.y1 - b.y0) < typ;
+            let (px, py) = if small { (0.3 * typ, 0.15 * typ) } else { (0.0, 0.0) };
+            let (x0, y0) = ((b.x0 - px).floor().max(0.0) as usize, (b.y0 - py).floor().max(0.0) as usize);
+            let (x1, y1) = (((b.x1 + px).ceil() as usize).min(w), ((b.y1 + py).ceil() as usize).min(h));
             if x1 > x0 && y1 > y0 {
                 crops.push((image::crop(bgra, w, x0, y0, x1, y1), x1 - x0, y1 - y0));
                 kept.push(b);
             }
         }
         let results = self.recognize_crops(&crops)?;
+
+        // Is a lone symbol a UI element (a submenu arrow far right of its label)? See post::keep_result.
+        let items: Vec<post::RowItem> =
+            kept.iter().zip(&results).map(|(b, (text, _))| post::RowItem { x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, text }).collect();
         let mut out = Vec::new();
-        for (b, (text, score)) in kept.iter().zip(results) {
-            let enough = score >= self.cfg.text_score || (score >= self.cfg.lone_symbol_score && post::is_lone_symbol(&text));
-            if !text.trim().is_empty() && enough {
-                out.push(TextBox { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, text, score });
+        for (i, (b, (text, score))) in kept.iter().zip(&results).enumerate() {
+            let cfg = &self.cfg;
+            let ui_symbol = post::beside_label(&items, i);
+            if post::keep_result(text, *score, ui_symbol, cfg.text_score, cfg.lone_symbol_score, cfg.single_char_score) {
+                out.push(TextBox { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, text: text.clone(), score: *score });
             }
         }
         Ok(out)

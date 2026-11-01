@@ -4,6 +4,17 @@
 //! reduced to what one selection needs: rows by vertical position, indentation and column gaps by
 //! horizontal position, blank lines between separated blocks. Any engine can feed it.
 
+/// What the engine's boxes are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// Boxes are single words (Windows OCR). Punctuation arrives as tiny separate boxes that belong
+    /// to the line they sit on, and words that nearly touch are separated by one ordinary space.
+    Words,
+    /// Boxes are whole lines (PP-OCR). A small box is a line of its own (a lone `{`), and boxes in
+    /// the same row are columns or icons, so their horizontal position is kept as it is.
+    Lines,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Word {
     pub text: String,
@@ -55,13 +66,16 @@ fn typical_height(words: &[Word]) -> f32 {
 ///    based grouping would merge tightly spaced lines; this does not.
 /// 2. Small boxes (punctuation) then join the row whose vertical extent contains their center, or
 ///    the nearest row within one text height, and only form a row of their own when nothing is near.
-fn rows(words: &[Word]) -> Vec<Vec<Word>> {
+fn rows(words: &[Word], mode: LayoutMode) -> Vec<Vec<Word>> {
     let ws: Vec<Word> = words.iter().filter(|w| !w.text.trim().is_empty()).cloned().collect();
     if ws.is_empty() {
         return Vec::new();
     }
     let typ = typical_height(&ws);
-    let (mut anchors, smalls): (Vec<Word>, Vec<Word>) = ws.into_iter().partition(|w| !is_small(w, typ));
+    let (mut anchors, smalls): (Vec<Word>, Vec<Word>) = match mode {
+        LayoutMode::Words => ws.into_iter().partition(|w| !is_small(w, typ)),
+        LayoutMode::Lines => (ws, Vec::new()),
+    };
 
     anchors.sort_by(|a, b| center(a).total_cmp(&center(b)));
     let mut out: Vec<Vec<Word>> = Vec::new();
@@ -124,8 +138,8 @@ fn row_center(row: &[Word], typical_h: f32) -> f32 {
 }
 
 /// Rebuilds the text with the original indentation, column gaps and block separation.
-pub fn layout(words: &[Word]) -> Vec<String> {
-    let rows = rows(words);
+pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
+    let rows = rows(words, mode);
     if rows.is_empty() {
         return Vec::new();
     }
@@ -171,7 +185,7 @@ pub fn layout(words: &[Word]) -> Vec<String> {
             match prev_end {
                 // close to the previous word: an ordinary space, however the columns round.
                 // Chinese characters touch each other: no space between two of them.
-                Some(end) if w.x - end <= 1.6 * cw => {
+                Some(end) if mode == LayoutMode::Words && w.x - end <= 1.6 * cw => {
                     let both_cjk = line.chars().last().is_some_and(is_cjk) && text.chars().next().is_some_and(is_cjk);
                     if !both_cjk {
                         line.push(' ');
@@ -260,8 +274,8 @@ mod tests {
 
     #[test]
     fn empty_input_gives_no_lines() {
-        assert!(layout(&[]).is_empty());
-        assert!(layout(&[word("  ", 0.0, 0.0)]).is_empty());
+        assert!(layout(&[], LayoutMode::Words).is_empty());
+        assert!(layout(&[word("  ", 0.0, 0.0)], LayoutMode::Words).is_empty());
     }
 
     #[test]
@@ -276,7 +290,7 @@ mod tests {
             word("if", 180.0, 60.0),
             word("x", 210.0, 60.0),
         ];
-        let out = layout(&words);
+        let out = layout(&words, LayoutMode::Words);
         assert_eq!(out[0], "fn main()");
         assert_eq!(out[1], "    let x = 1;"); // 40 px = 4 columns of indentation
         assert_eq!(out[2], "        if x"); // 80 px = 8 columns
@@ -286,14 +300,14 @@ mod tests {
     fn ordinary_sentence_keeps_single_spaces_despite_rounding() {
         // proportional text: gaps of 5-8 px between words, which are less than one char width
         let words = [word("Press", 10.0, 0.0), word("the", 67.0, 0.0), word("global", 98.0, 0.0), word("hotkey", 163.0, 0.0)];
-        assert_eq!(layout(&words), vec!["Press the global hotkey"]);
+        assert_eq!(layout(&words, LayoutMode::Words), vec!["Press the global hotkey"]);
     }
 
     #[test]
     fn wide_gap_becomes_a_column() {
         // a menu label and its right-aligned shortcut
         let words = [word("New", 0.0, 0.0), word("tab", 40.0, 0.0), word("Ctrl+T", 300.0, 0.0)];
-        let out = layout(&words);
+        let out = layout(&words, LayoutMode::Words);
         assert_eq!(out.len(), 1);
         assert!(out[0].starts_with("New tab"));
         assert!(out[0].ends_with("Ctrl+T"));
@@ -304,13 +318,13 @@ mod tests {
     fn rows_are_split_by_vertical_position_not_by_overlap() {
         // two lines only 22 px apart (text height 20): must stay two lines
         let words = [word("first", 0.0, 0.0), word("second", 0.0, 22.0)];
-        assert_eq!(layout(&words), vec!["first", "second"]);
+        assert_eq!(layout(&words, LayoutMode::Words), vec!["first", "second"]);
     }
 
     #[test]
     fn separated_blocks_keep_one_blank_line() {
         let words = [word("one", 0.0, 0.0), word("two", 0.0, 30.0), word("three", 0.0, 120.0)];
-        assert_eq!(layout(&words), vec!["one", "two", "", "three"]);
+        assert_eq!(layout(&words, LayoutMode::Words), vec!["one", "two", "", "three"]);
     }
 
     #[test]
@@ -321,7 +335,7 @@ mod tests {
             word("Settings", 0.0, 30.0),
             word("Started", 380.0, 32.0),
         ];
-        let out = layout(&words);
+        let out = layout(&words, LayoutMode::Words);
         assert_eq!(out.len(), 2);
         assert!(out[0].starts_with("Home") && out[0].contains("Getting"));
         assert!(out[1].starts_with("Settings"));
@@ -364,7 +378,7 @@ mod tests {
     fn punctuation_boxes_stay_on_their_text_row() {
         // line height 20; the ';' box (6 px tall) has its center at y = 15, 5 px below the row center
         let words = [word("Draw(device)", 0.0, 0.0), tiny(";", 125.0, 12.0), word("next", 0.0, 25.0)];
-        assert_eq!(layout(&words), vec!["Draw(device) ;", "next"]);
+        assert_eq!(layout(&words, LayoutMode::Words), vec!["Draw(device) ;", "next"]);
     }
 
     #[test]
@@ -378,7 +392,7 @@ mod tests {
             words.push(word("statement", 0.0, y));
             words.push(tiny(";", 95.0, y + 12.0));
         }
-        let out = layout(&words);
+        let out = layout(&words, LayoutMode::Words);
         assert_eq!(out.len(), 5, "{out:?}");
         assert!(out.iter().all(|l| !l.is_empty()), "{out:?}");
     }
@@ -386,7 +400,7 @@ mod tests {
     #[test]
     fn a_small_box_far_from_any_row_still_gets_a_row_of_its_own() {
         let words = [word("text", 0.0, 0.0), tiny(".", 0.0, 200.0)];
-        assert_eq!(layout(&words).len(), 3); // text, blank, "."
+        assert_eq!(layout(&words, LayoutMode::Words).len(), 3); // text, blank, "."
     }
 
     fn cjk(text: &str, x: f32, y: f32) -> Word {
@@ -396,20 +410,20 @@ mod tests {
     #[test]
     fn adjacent_chinese_characters_are_not_separated_by_spaces() {
         let words = [cjk("精", 0.0, 0.0), cjk("度", 18.0, 0.0), cjk("提", 36.0, 0.0), cjk("升", 54.0, 0.0)];
-        assert_eq!(layout(&words), vec!["精度提升"]);
+        assert_eq!(layout(&words, LayoutMode::Words), vec!["精度提升"]);
     }
 
     #[test]
     fn chinese_next_to_latin_keeps_one_space() {
         let words = [word("medium", 0.0, 0.0), cjk("档", 66.0, 0.0), cjk("相", 84.0, 0.0)];
-        assert_eq!(layout(&words), vec!["medium 档相"]);
+        assert_eq!(layout(&words, LayoutMode::Words), vec!["medium 档相"]);
     }
 
     #[test]
     fn chinese_punctuation_boxes_join_their_line() {
         // a small ideographic comma that sits low, as in the screenshot
         let words = [cjk("精度", 0.0, 0.0), tiny("、", 36.0, 13.0), cjk("速度", 44.0, 0.0), word("next", 0.0, 25.0)];
-        assert_eq!(layout(&words), vec!["精度、速度", "next"]);
+        assert_eq!(layout(&words, LayoutMode::Words), vec!["精度、速度", "next"]);
     }
 
     // --- merging the English and the Chinese engine ----------------------------------------
@@ -466,7 +480,7 @@ mod tests {
 
     #[test]
     fn real_chrome_menu_keeps_label_and_shortcut_on_one_row() {
-        let out = layout(&real_words("chrome", "en-US"));
+        let out = layout(&real_words("chrome", "en-US"), LayoutMode::Words);
         println!("{}", out.join("\n"));
         let new_tab = out.iter().find(|l| l.starts_with("New tab")).expect("New tab row");
         assert!(new_tab.trim_end().ends_with("Ctrl+T"), "{new_tab:?}");
@@ -475,7 +489,7 @@ mod tests {
 
     #[test]
     fn real_code_has_no_blank_line_between_consecutive_lines() {
-        let out = layout(&real_words("code", "en-US"));
+        let out = layout(&real_words("code", "en-US"), LayoutMode::Words);
         println!("{}", out.join("\n"));
         // the screenshot shows 13 numbered lines; the engine reads most of them. Whatever it
         // misses may leave a gap, but it must not put a blank line between every pair of lines.
@@ -487,10 +501,59 @@ mod tests {
 
     #[test]
     fn real_chinese_text_has_no_spaces_between_characters() {
-        let out = layout(&real_words("params", "zh-Hans-CN"));
+        let out = layout(&real_words("params", "zh-Hans-CN"), LayoutMode::Words);
         println!("{}", out.join("\n"));
         let joined = out.join("\n");
         assert!(joined.contains("实现截图"), "{joined}");
         assert!(joined.contains("标准答案图"), "{joined}");
+    }
+
+    // --- whole-line engines (PP-OCR) ---------------------------------------------------------
+
+    fn line(text: &str, x: f32, y: f32, w: f32, h: f32) -> Word {
+        Word { text: text.to_string(), x, y, w, h }
+    }
+
+    #[test]
+    fn a_small_box_is_a_line_of_its_own_in_line_mode() {
+        // a lone "{" (10 x 12 px) between two code lines, as PP-OCR returns it; 9 px per character,
+        // the second line indented by four characters
+        let boxes = [
+            line("public void Resize(GraphicsDevice device)", 2.0, 25.0, 369.0, 22.0),
+            line("{", 6.0, 49.0, 10.0, 12.0),
+            line("ReleaseDrawResources();", 38.0, 65.0, 207.0, 19.0),
+        ];
+        assert_eq!(
+            layout(&boxes, LayoutMode::Lines),
+            vec!["public void Resize(GraphicsDevice device)", "{", "    ReleaseDrawResources();"]
+        );
+        // the word mode treats the same box as punctuation of the nearest line: that is the bug
+        // this mode exists to avoid
+        assert_eq!(layout(&boxes, LayoutMode::Words).len(), 2);
+    }
+
+    #[test]
+    fn menu_icons_do_not_shift_their_labels_in_line_mode() {
+        // every label starts at x = 56; some rows also have an icon box at x = 25..45
+        let boxes = [
+            line("New tab", 56.0, 20.0, 60.0, 18.0),
+            line("Downloads", 56.0, 50.0, 80.0, 18.0),
+            line("C", 25.0, 49.0, 20.0, 20.0), // the icon of that row
+            line("Extensions", 56.0, 80.0, 90.0, 18.0),
+        ];
+        let out = layout(&boxes, LayoutMode::Lines);
+        let col = |s: &str, needle: &str| s.find(needle).unwrap();
+        assert_eq!(col(&out[0], "New tab"), col(&out[1], "Downloads"));
+        assert_eq!(col(&out[0], "New tab"), col(&out[2], "Extensions"));
+        assert!(out[1].starts_with('C'), "{:?}", out[1]);
+    }
+
+    #[test]
+    fn nearby_boxes_in_line_mode_keep_their_gap() {
+        // 5 px per character; the second box starts 8 px (1.6 characters) after the first ends.
+        // Word mode treats that as an ordinary space, line mode keeps the position: column 6.
+        let boxes = [line("Name", 0.0, 0.0, 20.0, 20.0), line("Version", 28.0, 0.0, 35.0, 20.0)];
+        assert_eq!(layout(&boxes, LayoutMode::Lines), vec!["Name  Version"]);
+        assert_eq!(layout(&boxes, LayoutMode::Words), vec!["Name Version"]);
     }
 }
