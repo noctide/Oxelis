@@ -13,6 +13,8 @@ mod annot;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod handles;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod picker;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod raster;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod select;

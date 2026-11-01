@@ -5,6 +5,7 @@
 //! so transient UI (menus, tooltips) is already in the picture and cannot be lost here.
 use crate::annot::{self, Annotation, Kind};
 use crate::handles::{self, Handle};
+use crate::picker;
 use crate::raster::Surface;
 use crate::shapes::ShapeKind;
 use crate::toolbar;
@@ -22,7 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
-    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
     SRCCOPY, SetDIBitsToDevice, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -108,21 +109,48 @@ struct ToolOptions {
     /// Arrow heads of the line tool: 0, 1 or 2.
     heads: u8,
     color: u32,
+    /// The same colour as hue, saturation, value: the hue must survive a grey (which has none).
+    hsv: picker::Hsv,
     width: f32,
     dashed: bool,
+    /// How round the corners of a rectangle are, 0 (square) to 1.
+    corner: f32,
 }
 
 impl Default for ToolOptions {
     fn default() -> Self {
-        Self { shape: ShapeKind::Rect, free: false, heads: 0, color: toolbar::PALETTE[0], width: 3.0, dashed: false }
+        let color = toolbar::PALETTE[0];
+        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, corner: 0.0 }
     }
 }
 
-/// A popup under a cell of the second row: the colour palette or the widths.
+/// What a popup under a cell of the second row shows.
+enum PopupKind {
+    /// The colour square, hue bar and ready-made colours.
+    Color(picker::ColorLayout),
+    /// A slider with a preview: the width of the stroke (`"width"`) or the corner of a rectangle (`"corner"`).
+    Slider { which: &'static str, layout: picker::SliderLayout },
+}
+
 struct Popup {
-    kind: &'static str,
-    frame: Rect,
-    cells: Vec<Rect>,
+    kind: PopupKind,
+}
+
+impl Popup {
+    fn frame(&self) -> Rect {
+        match &self.kind {
+            PopupKind::Color(l) => l.frame,
+            PopupKind::Slider { layout, .. } => layout.frame,
+        }
+    }
+}
+
+/// What the mouse is dragging inside a popup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grab {
+    Square,
+    Hue,
+    Slider,
 }
 
 /// The selection while it can still be changed (phase `Editing`).
@@ -212,6 +240,7 @@ struct State {
     /// The points of the stroke being drawn (frame coordinates).
     draft: Option<Vec<(f32, f32)>>,
     popup: Option<Popup>,
+    grab: Option<Grab>,
     /// Translate as soon as the recognition is done (the translate button of the toolbar).
     translate_after_ocr: bool,
     /// Where the panels were drawn last (a click on them is no click outside the selection).
@@ -358,6 +387,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             opts: ToolOptions::default(),
             draft: None,
             popup: None,
+            grab: None,
             translate_after_ocr: false,
             panel_rects: std::cell::RefCell::new(Vec::new()),
             translation: None,
@@ -687,19 +717,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return false };
                 let (w, h) = (st.width, st.height);
-                // a popup under the colour or width cell takes the click first
-                if let Some(pop) = &st.popup {
-                    let hit = pop.cells.iter().position(|c| inside(*c, p));
-                    let kind = pop.kind;
-                    st.popup = None;
-                    if let Some(i) = hit {
-                        if kind == "color" {
-                            st.opts.color = toolbar::PALETTE[i];
-                        } else {
-                            st.opts.width = toolbar::WIDTHS[i];
-                        }
-                    }
-                    return false;
+                // an open popup takes the click first; the mouse stays with it while dragging
+                if st.popup.is_some() {
+                    popup_press(st, p);
+                    return st.grab.is_some();
                 }
                 let second = options_geometry(st);
                 let Some(ed) = st.editing.as_mut() else { return false };
@@ -748,6 +769,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let Some(st) = b.as_mut() else { return Vec::new() };
                 let (w, h) = (st.width, st.height);
                 let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                // dragging inside a popup
+                if st.grab.is_some() {
+                    popup_drag(st, p);
+                    return vec![Rect { x: 0, y: 0, w, h }];
+                }
                 // drawing: the stroke grows with the mouse
                 if let Some(pts) = st.draft.as_mut() {
                     let rect = st.editing.as_ref().map(|e| e.rect).unwrap_or(Rect { x: 0, y: 0, w, h });
@@ -799,6 +825,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut b = s.borrow_mut();
                 let st = b.as_mut()?;
                 let (w, h) = (st.width, st.height);
+                if st.grab.take().is_some() {
+                    return None;
+                }
                 // a stroke is finished: it becomes an annotation
                 if st.draft.is_some() {
                     commit_draft(st);
@@ -1168,13 +1197,14 @@ type OptionsRow = ((i32, i32), Vec<toolbar::Item>, Vec<Rect>, i32, i32);
 fn options_geometry(st: &State) -> Option<OptionsRow> {
     let ed = st.editing.as_ref()?;
     let tool = st.tool?;
-    let items = toolbar::options(tool);
+    let rect_selected = tool == "shape" && !st.opts.free && st.opts.shape == ShapeKind::Rect;
+    let items = toolbar::options(tool, rect_selected);
     let (rects, w, h) = toolbar::layout(&items);
     let (origin, _, _, bar_h) = bar_geometry(ed, st.width, st.height);
     let below = origin.1 > ed.rect.y;
     let y = if below { origin.1 + bar_h + 2 } else { origin.1 - h - 2 };
     let x = origin.0.min(st.width - w).max(0);
-    (y >= 0 && y + h <= st.height).then_some(((x, y), items, rects, w, h)).or(Some(((x, y.clamp(0, (st.height - h).max(0))), toolbar::options(tool), toolbar::layout(&toolbar::options(tool)).0, w, h)))
+    Some(((x, y.clamp(0, (st.height - h).max(0))), items, rects, w, h))
 }
 
 /// Is the button usable now? (Undo and redo depend on what was drawn.)
@@ -1190,31 +1220,99 @@ fn item_enabled(st: &State, id: &str) -> bool {
 /// What a click on a second-row cell does.
 fn apply_option(st: &mut State, id: &str) {
     match id {
-        "shape:rect" | "shape:ellipse" | "shape:round" | "shape:triangle" | "shape:star" | "shape:free" => {
+        "shape:rect" | "shape:ellipse" | "shape:triangle" | "shape:star" | "shape:free" => {
             st.opts.free = id == "shape:free";
             st.opts.shape = match id {
                 "shape:ellipse" => ShapeKind::Ellipse,
-                "shape:round" => ShapeKind::RoundRect,
                 "shape:triangle" => ShapeKind::Triangle,
                 "shape:star" => ShapeKind::Star,
                 _ => ShapeKind::Rect,
             };
+            st.popup = None;
         }
         "line:plain" => st.opts.heads = 0,
         "line:arrow" => st.opts.heads = 1,
         "line:double" => st.opts.heads = 2,
         "dash" => st.opts.dashed = !st.opts.dashed,
-        "color" | "width" => {
-            let kind = if id == "color" { "color" } else { "width" };
-            if st.popup.as_ref().is_some_and(|p| p.kind == kind) {
-                st.popup = None;
-            } else if let Some((origin, items, rects, _, _)) = options_geometry(st) {
+        "color" | "width" | "corner" => {
+            if let Some((origin, items, rects, _, _)) = options_geometry(st) {
                 if let Some(k) = items.iter().position(|i| i.id == id) {
                     let anchor = Rect { x: origin.0 + rects[k].x, y: origin.1 + rects[k].y, w: rects[k].w, h: rects[k].h };
-                    let (n, cols, cell) = if kind == "color" { (toolbar::PALETTE.len(), 6, 28) } else { (toolbar::WIDTHS.len(), 6, 28) };
-                    let (frame, cells) = toolbar::popup(anchor, n, cols, cell, st.width, st.height);
-                    st.popup = Some(Popup { kind, frame, cells });
+                    let kind = match id {
+                        "color" => PopupKind::Color(picker::color_layout(anchor, toolbar::PALETTE.len(), st.width, st.height)),
+                        "width" => PopupKind::Slider { which: "width", layout: picker::slider_layout(anchor, st.width, st.height) },
+                        _ => PopupKind::Slider { which: "corner", layout: picker::slider_layout(anchor, st.width, st.height) },
+                    };
+                    st.popup = Some(Popup { kind });
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A click while a popup is open. Returns true when the popup took the click (a click anywhere
+/// else closes it and goes no further).
+fn popup_press(st: &mut State, p: (i32, i32)) -> bool {
+    let Some(pop) = &st.popup else { return false };
+    let inside_popup = inside(pop.frame(), p);
+    let mut grab = None;
+    let mut close = !inside_popup;
+    let mut set: Option<(&'static str, f32)> = None;
+    let mut preset: Option<u32> = None;
+    match &pop.kind {
+        PopupKind::Color(l) => {
+            if let Some(i) = l.presets.iter().position(|c| inside(*c, p)) {
+                preset = Some(toolbar::PALETTE[i]);
+                close = true;
+            } else if inside(l.sv, p) {
+                grab = Some(Grab::Square);
+            } else if inside(l.hue.inflate(3), p) {
+                grab = Some(Grab::Hue);
+            }
+        }
+        PopupKind::Slider { which, layout } => {
+            if inside(layout.track.inflate(6), p) {
+                grab = Some(Grab::Slider);
+                set = Some((which, 0.0));
+            }
+        }
+    }
+    if let Some(rgb) = preset {
+        st.opts.color = rgb;
+        st.opts.hsv = picker::rgb_to_hsv(rgb);
+    }
+    let _ = set;
+    if close {
+        st.popup = None;
+        st.grab = None;
+        return true;
+    }
+    st.grab = grab;
+    if grab.is_some() {
+        popup_drag(st, p);
+    }
+    true
+}
+
+/// The mouse moves while it holds a part of a popup.
+fn popup_drag(st: &mut State, p: (i32, i32)) {
+    let (Some(pop), Some(grab)) = (&st.popup, st.grab) else { return };
+    match (&pop.kind, grab) {
+        (PopupKind::Color(l), Grab::Square) => {
+            let (s, v) = picker::sv_at(l.sv, p);
+            st.opts.hsv = (st.opts.hsv.0, s, v);
+            st.opts.color = picker::hsv_to_rgb(st.opts.hsv);
+        }
+        (PopupKind::Color(l), Grab::Hue) => {
+            st.opts.hsv.0 = picker::hue_at(l.hue, p);
+            st.opts.color = picker::hsv_to_rgb(st.opts.hsv);
+        }
+        (PopupKind::Slider { which, layout }, Grab::Slider) => {
+            if *which == "width" {
+                st.opts.width = picker::slider_value(layout.track, p, 1.0, 40.0).round();
+            } else {
+                st.opts.corner = (picker::slider_value(layout.track, p, 0.0, 1.0) * 20.0).round() / 20.0;
             }
         }
         _ => {}
@@ -1227,7 +1325,7 @@ fn draft_annotation(st: &State) -> Option<Annotation> {
     let (first, last) = (*pts.first()?, *pts.last()?);
     let kind = match st.tool? {
         "shape" if st.opts.free => Kind::Freeform(pts.clone()),
-        "shape" => Kind::Shape(st.opts.shape, first, last),
+        "shape" => Kind::Shape(st.opts.shape, first, last, if st.opts.shape == ShapeKind::Rect { st.opts.corner } else { 0.0 }),
         "line" => Kind::Line { a: first, b: last, heads: st.opts.heads },
         "pen" => Kind::Pen(pts.clone()),
         _ => return None,
@@ -1541,7 +1639,6 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
         let on = match it.id {
             "shape:rect" => !st.opts.free && st.opts.shape == ShapeKind::Rect,
             "shape:ellipse" => !st.opts.free && st.opts.shape == ShapeKind::Ellipse,
-            "shape:round" => !st.opts.free && st.opts.shape == ShapeKind::RoundRect,
             "shape:triangle" => !st.opts.free && st.opts.shape == ShapeKind::Triangle,
             "shape:star" => !st.opts.free && st.opts.shape == ShapeKind::Star,
             "shape:free" => st.opts.free,
@@ -1574,6 +1671,11 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
                 let mut tr = RECT { left: rc.left + 17, top: rc.top, right: rc.right, bottom: rc.bottom };
                 DrawTextW(dc, wide(&format!("{}", st.opts.width as i32)).as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
+            "corner" => {
+                // a small corner: the more it is rounded, the rounder the glyph
+                let glyph = if st.opts.corner > 0.01 { "◜" } else { "⌜" };
+                DrawTextW(dc, wide(glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
             "dash" => {
                 let glyph = if st.opts.dashed { "┅" } else { "—" };
                 DrawTextW(dc, wide(glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1595,25 +1697,97 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
         paint_label(dc, st, &wtext, x, y, lw, lh);
     }
     if let Some(pop) = &st.popup {
-        FillRect(dc, &to_rect(pop.frame), st.label_bg);
-        FrameRect(dc, &to_rect(pop.frame), st.accent);
-        for (i, c) in pop.cells.iter().enumerate() {
-            if pop.kind == "color" {
+        draw_popup(dc, st, pop);
+    }
+}
+
+/// Pixels (BGRA, top-down) to the window at (x, y).
+unsafe fn blit(dc: HDC, x: i32, y: i32, w: i32, h: i32, bgra: &[u8]) {
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    SetDIBitsToDevice(dc, x, y, w as u32, h as u32, 0, 0, 0, h as u32, bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
+}
+
+fn colorref(c: u32) -> u32 {
+    rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// The colour square, hue bar and ready-made colours; or a slider with a live preview.
+unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
+    let frame = pop.frame();
+    FillRect(dc, &to_rect(frame), st.label_bg);
+    FrameRect(dc, &to_rect(frame), st.accent);
+    match &pop.kind {
+        PopupKind::Color(l) => {
+            let (hue, s, v) = st.opts.hsv;
+            blit(dc, l.sv.x, l.sv.y, l.sv.w, l.sv.h, &picker::sv_pixels(hue, l.sv.w, l.sv.h));
+            blit(dc, l.hue.x, l.hue.y, l.hue.w, l.hue.h, &picker::hue_pixels(l.hue.w, l.hue.h));
+            // where the colour is: a ring in the square (white with a dark edge), a stroke on the bar
+            let (mx, my) = picker::sv_marker(l.sv, s, v);
+            FrameRect(dc, &RECT { left: mx - 5, top: my - 5, right: mx + 6, bottom: my + 6 }, st.dark);
+            FrameRect(dc, &RECT { left: mx - 4, top: my - 4, right: mx + 5, bottom: my + 5 }, st.white);
+            let hx = picker::hue_marker(l.hue, hue);
+            FillRect(dc, &RECT { left: hx - 2, top: l.hue.y - 2, right: hx + 3, bottom: l.hue.bottom() + 2 }, st.dark);
+            FillRect(dc, &RECT { left: hx - 1, top: l.hue.y - 2, right: hx + 2, bottom: l.hue.bottom() + 2 }, st.white);
+            for (i, c) in l.presets.iter().enumerate() {
                 let col = toolbar::PALETTE[i];
-                let b = CreateSolidBrush(rgb((col >> 16) as u8, (col >> 8) as u8, col as u8));
-                let r = RECT { left: c.x + 3, top: c.y + 3, right: c.right() - 3, bottom: c.bottom() - 3 };
+                let b = CreateSolidBrush(colorref(col));
+                let r = RECT { left: c.x + 2, top: c.y + 2, right: c.right() - 2, bottom: c.bottom() - 2 };
                 FillRect(dc, &r, b);
                 FrameRect(dc, &r, if col == st.opts.color { st.white } else { st.dark });
                 DeleteObject(b);
-            } else {
-                let d = toolbar::WIDTHS[i] as i32;
-                let (cx, cy) = (c.x + c.w / 2, c.y + c.h / 2);
-                let r = RECT { left: cx - d / 2, top: cy - d / 2, right: cx - d / 2 + d, bottom: cy - d / 2 + d };
-                FillRect(dc, &r, st.white);
-                if (toolbar::WIDTHS[i] - st.opts.width).abs() < 0.5 {
-                    FrameRect(dc, &to_rect(c.inflate(-2)), st.accent);
-                }
             }
+        }
+        PopupKind::Slider { which, layout } => {
+            let t = layout.track;
+            let (min, max, value) = if *which == "width" { (1.0, 40.0, st.opts.width) } else { (0.0, 1.0, st.opts.corner) };
+            let knob = picker::slider_knob(t, value, min, max);
+            let groove = CreateSolidBrush(rgb(0x3A, 0x46, 0x78));
+            let mid = t.y + t.h / 2;
+            FillRect(dc, &RECT { left: t.x, top: mid - 2, right: t.right(), bottom: mid + 2 }, groove);
+            FillRect(dc, &RECT { left: t.x, top: mid - 2, right: knob, bottom: mid + 2 }, st.accent);
+            DeleteObject(groove);
+            FillRect(dc, &RECT { left: knob - 4, top: t.y, right: knob + 5, bottom: t.bottom() }, st.dark);
+            FillRect(dc, &RECT { left: knob - 3, top: t.y + 1, right: knob + 4, bottom: t.bottom() - 1 }, st.white);
+            // the preview: the stroke as it will be drawn, or a rectangle with this corner
+            let (pw, ph) = (layout.preview.w, layout.preview.h);
+            let mut buf = vec![0u8; (pw * ph * 4) as usize];
+            for px in buf.chunks_exact_mut(4) {
+                px.copy_from_slice(&[0x34, 0x1B, 0x14, 255]); // the panel colour, as BGRA
+            }
+            let mut surface = Surface { data: &mut buf, w: pw, h: ph };
+            let a = if *which == "width" {
+                Annotation { kind: Kind::Line { a: (14.0, ph as f32 / 2.0), b: (pw as f32 - 14.0, ph as f32 / 2.0), heads: 0 }, color: st.opts.color, width: st.opts.width, dashed: st.opts.dashed }
+            } else {
+                Annotation {
+                    kind: Kind::Shape(ShapeKind::Rect, (14.0, 5.0), (pw as f32 - 14.0, ph as f32 - 5.0), st.opts.corner),
+                    color: st.opts.color,
+                    width: st.opts.width.min(6.0),
+                    dashed: st.opts.dashed,
+                }
+            };
+            annot::draw(&mut surface, &a, (0, 0));
+            blit(dc, layout.preview.x, layout.preview.y, pw, ph, &buf);
+            // the value
+            let old = SelectObject(dc, st.font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, WHITE);
+            let label = if *which == "width" { format!("{}", st.opts.width as i32) } else { format!("{}%", (st.opts.corner * 100.0).round() as i32) };
+            let mut lr = RECT { left: layout.frame.x, top: layout.preview.y, right: layout.frame.right() - 12, bottom: layout.preview.bottom() };
+            DrawTextW(dc, wide(&label).as_ptr(), -1, &mut lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old);
         }
     }
 }

@@ -7,8 +7,8 @@ use crate::shapes::{self, Pt, ShapeKind};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// A shape in the box spanned by two corners.
-    Shape(ShapeKind, Pt, Pt),
+    /// A shape in the box spanned by two corners; the last number rounds the corners of a rectangle (0..1).
+    Shape(ShapeKind, Pt, Pt, f32),
     /// A line from `a` to `b` with 0, 1 (at `b`) or 2 arrow heads.
     Line { a: Pt, b: Pt, heads: u8 },
     /// A free hand stroke.
@@ -94,8 +94,8 @@ fn shift(pts: &[Pt], origin: (i32, i32)) -> Vec<Pt> {
 pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
     let dash = a.dashed.then_some((a.width * 3.0 + 3.0, a.width * 2.0 + 3.0));
     match &a.kind {
-        Kind::Shape(kind, p, q) => {
-            let outline = shapes::outline(*kind, (p.0 - origin.0 as f32, p.1 - origin.1 as f32), (q.0 - origin.0 as f32, q.1 - origin.1 as f32));
+        Kind::Shape(kind, p, q, corner) => {
+            let outline = shapes::outline_with(*kind, (p.0 - origin.0 as f32, p.1 - origin.1 as f32), (q.0 - origin.0 as f32, q.1 - origin.1 as f32), *corner);
             raster::stroke(s, &outline, true, a.width, a.color, dash);
         }
         Kind::Line { a: p, b: q, heads } => {
@@ -136,7 +136,7 @@ mod tests {
     use super::*;
 
     fn rect(color: Rgb) -> Annotation {
-        Annotation { kind: Kind::Shape(ShapeKind::Rect, (10.0, 10.0), (30.0, 30.0)), color, width: 2.0, dashed: false }
+        Annotation { kind: Kind::Shape(ShapeKind::Rect, (10.0, 10.0), (30.0, 30.0), 0.0), color, width: 2.0, dashed: false }
     }
 
     #[test]
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn annotations_are_drawn_where_they_are_in_the_frame_not_in_the_selection() {
         // the selection starts at (100, 100) of the frame; the rectangle is at (110, 110) of the frame
-        let a = Annotation { kind: Kind::Shape(ShapeKind::Rect, (110.0, 110.0), (130.0, 130.0)), color: 0xFF0000, width: 2.0, dashed: false };
+        let a = Annotation { kind: Kind::Shape(ShapeKind::Rect, (110.0, 110.0), (130.0, 130.0), 0.0), color: 0xFF0000, width: 2.0, dashed: false };
         let mut buf = vec![255u8; 40 * 40 * 4];
         draw(&mut Surface { data: &mut buf, w: 40, h: 40 }, &a, (100, 100));
         let i = (10 * 40 + 20) * 4; // (20, 10) in selection coordinates: on the top side

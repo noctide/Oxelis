@@ -49,16 +49,19 @@ pub fn items() -> Vec<Item> {
 
 /// The buttons of the second row for the tool that is active (docs/design.md 31.4). Shapes and
 /// lines first, then the three cells every drawing tool shares: solid or dashed, colour, width.
-pub fn options(tool: &str) -> Vec<Item> {
+pub fn options(tool: &str, rect_selected: bool) -> Vec<Item> {
     let mut v = Vec::new();
     match tool {
         "shape" => {
             v.push(item("shape:rect", "方形", "□", 0, true, false));
             v.push(item("shape:ellipse", "圆形（拖拽变椭圆）", "○", 0, true, false));
-            v.push(item("shape:round", "圆角方形", "▢", 0, true, false));
             v.push(item("shape:triangle", "三角形", "△", 0, true, false));
             v.push(item("shape:star", "星形", "☆", 0, true, false));
             v.push(item("shape:free", "任意图形", "〰", 0, true, false));
+            if rect_selected {
+                // the rounded square is the square with a corner: a slider, not another shape
+                v.push(item("corner", "圆角（拖动滑杆；最左是直角）", "", 1, true, false));
+            }
         }
         "line" => {
             v.push(item("line:plain", "直线", "╱", 0, true, false));
@@ -73,24 +76,10 @@ pub fn options(tool: &str) -> Vec<Item> {
     v
 }
 
-/// The twelve colours of the palette popup.
+/// The ready-made colours under the colour square.
 pub const PALETTE: [u32; 12] = [
     0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x00ACC1, 0x1E88E5, 0x8E24AA, 0xD81B60, 0x000000, 0x757575, 0xFFFFFF, 0x6D4C41,
 ];
-
-/// The widths of the width popup.
-pub const WIDTHS: [f32; 6] = [2.0, 3.0, 4.0, 6.0, 8.0, 12.0];
-
-/// Cells of a popup of `n` cells in `cols` columns, hanging below `anchor` (or above it when there
-/// is no room), clipped into the frame. Returns the frame of the popup and the cells in it.
-pub fn popup(anchor: Rect, n: usize, cols: usize, cell: i32, width: i32, height: i32) -> (Rect, Vec<Rect>) {
-    let rows = n.div_ceil(cols.max(1)) as i32;
-    let (w, h) = (cols as i32 * cell + 2 * PAD, rows * cell + 2 * PAD);
-    let y = if anchor.bottom() + 4 + h <= height { anchor.bottom() + 4 } else { (anchor.y - 4 - h).max(0) };
-    let x = anchor.x.min(width - w).max(0);
-    let cells = (0..n).map(|i| Rect { x: x + PAD + (i % cols) as i32 * cell, y: y + PAD + (i / cols) as i32 * cell, w: cell, h: cell }).collect();
-    (Rect { x, y, w, h }, cells)
-}
 
 pub const BUTTON: i32 = 32;
 pub const GAP: i32 = 2;
@@ -185,31 +174,21 @@ mod tests {
     #[test]
     fn every_drawing_tool_has_the_three_common_cells_last() {
         for tool in ["shape", "line", "pen"] {
-            let ids: Vec<&str> = options(tool).iter().map(|i| i.id).collect();
+            let ids: Vec<&str> = options(tool, true).iter().map(|i| i.id).collect();
             assert_eq!(&ids[ids.len() - 3..], ["dash", "color", "width"], "{tool}");
         }
-        assert_eq!(options("shape").len(), 9);
-        assert_eq!(options("line").len(), 6);
-        assert_eq!(options("pen").len(), 3);
-        let mut ids: Vec<&str> = options("shape").iter().map(|i| i.id).collect();
+        // one rectangle (with a corner slider when it is the one selected), no separate rounded square
+        assert_eq!(options("shape", true).len(), 5 + 1 + 3);
+        assert_eq!(options("shape", false).len(), 5 + 3);
+        assert!(!options("shape", true).iter().any(|i| i.id == "shape:round"));
+        assert!(options("shape", true).iter().any(|i| i.id == "corner"));
+        assert!(!options("shape", false).iter().any(|i| i.id == "corner"));
+        assert_eq!(options("line", true).len(), 6);
+        assert_eq!(options("pen", true).len(), 3);
+        let mut ids: Vec<&str> = options("shape", true).iter().map(|i| i.id).collect();
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 9);
-    }
-
-    #[test]
-    fn a_popup_hangs_below_its_anchor_flips_up_and_stays_in_the_frame() {
-        let anchor = Rect { x: 500, y: 300, w: 32, h: 32 };
-        let (frame, cells) = popup(anchor, 12, 6, 26, 1920, 1080);
-        assert_eq!(cells.len(), 12);
-        assert_eq!(frame.y, 336);
-        assert!(cells.iter().all(|c| c.x >= frame.x && c.right() <= frame.right() && c.bottom() <= frame.bottom()));
-        // no room below: above
-        let low = Rect { x: 500, y: 1050, w: 32, h: 32 };
-        assert!(popup(low, 12, 6, 26, 1920, 1080).0.bottom() <= low.y);
-        // near the right edge: moved left
-        let right = Rect { x: 1900, y: 300, w: 32, h: 32 };
-        assert!(popup(right, 12, 6, 26, 1920, 1080).0.right() <= 1920);
     }
 
     #[test]
