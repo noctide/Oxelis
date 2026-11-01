@@ -179,8 +179,9 @@ impl Engine {
             boxes = grown;
         }
         boxes = gaps::clip_overlaps(boxes);
-        if self.cfg.merge_gap > 0.0 {
-            boxes = gaps::merge_neighbours(boxes, self.cfg.merge_gap);
+        if self.cfg.merge_gap > 0.0 && boxes.len() > 1 {
+            let joinable = self.slash_stubs(bgra, w, h, &boxes)?;
+            boxes = gaps::merge_neighbours(boxes, &joinable, self.cfg.merge_gap);
         }
         let detect = t.elapsed().as_millis();
         let t = std::time::Instant::now();
@@ -232,6 +233,11 @@ impl Engine {
             return Ok(Vec::new());
         }
         let bg = gaps::background(bgra, w, h);
+        if std::env::var_os("PPOCR_DEBUG").is_some() {
+            for r in &regions {
+                eprintln!("gap region {},{} - {},{}", r.x0, r.y0, r.x1, r.y1);
+            }
+        }
         let crops: Vec<(Vec<u8>, usize, usize)> = regions
             .iter()
             .map(|r| (image::crop(bgra, w, r.x0, r.y0, r.x1, r.y1), r.x1 - r.x0, r.y1 - r.y0))
@@ -350,6 +356,40 @@ impl Engine {
         }
         self.rejected = rejected;
         Ok(out)
+    }
+
+    /// Which boxes are short stubs that read as nothing but slash-like characters (`///` read as
+    /// `III`, `1|1`): the start of a comment that the detector cut off from the rest of its line.
+    fn slash_stubs(&mut self, bgra: &[u8], w: usize, h: usize, boxes: &[det::DetBox]) -> Result<Vec<bool>, Error> {
+        let mut hs: Vec<f32> = boxes.iter().map(|b| b.y1 - b.y0).collect();
+        hs.sort_by(|a, b| a.total_cmp(b));
+        let typ = hs[hs.len() / 2];
+        let mut flags = vec![false; boxes.len()];
+        let mut crops = Vec::new();
+        let mut which = Vec::new();
+        for (i, b) in boxes.iter().enumerate() {
+            let touching = boxes.iter().enumerate().any(|(j, o)| {
+                j != i && o.x0 >= b.x0 && o.x0 - b.x1 <= self.cfg.merge_gap * (b.y1 - b.y0) && o.y1.min(b.y1) - o.y0.max(b.y0) > 0.6 * (b.y1 - b.y0).min(o.y1 - o.y0)
+            });
+            if !touching || (b.x1 - b.x0) > 4.0 * (b.y1 - b.y0) {
+                continue;
+            }
+            let (px, py) = (0.3 * typ, 0.15 * typ);
+            let (x0, y0) = ((b.x0 - px).floor().max(0.0) as usize, (b.y0 - py).floor().max(0.0) as usize);
+            let (x1, y1) = (((b.x1 + px).ceil() as usize).min(w), ((b.y1 + py).ceil() as usize).min(h));
+            if x1 > x0 && y1 > y0 {
+                crops.push((image::crop(bgra, w, x0, y0, x1, y1), x1 - x0, y1 - y0));
+                which.push(i);
+            }
+        }
+        if crops.is_empty() {
+            return Ok(flags);
+        }
+        for (&i, (text, _)) in which.iter().zip(self.recognize_crops(&crops)?) {
+            let t = text.trim();
+            flags[i] = !t.is_empty() && t.chars().all(|c| matches!(c, '1' | '|' | 'l' | 'I' | '!' | '/' | '\'' | '`' | '\\'));
+        }
+        Ok(flags)
     }
 
     /// Reads the lines with a weak score once more, with a margin of background around the box.

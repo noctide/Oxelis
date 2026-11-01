@@ -459,8 +459,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         out.push(select::arms_rect(p));
                     }
                     None => {
-                        out.extend(select::crosshair_dirty(old, w, h));
-                        out.extend(select::crosshair_dirty(p, w, h));
+                        // Before the drag the guide lines span the screen: repaint the whole window
+                        // (the paint is coalesced to the display rate). Repainting only the strips
+                        // of the old and new position left ghost lines behind on a fast mouse.
+                        out.push(select::Rect { x: 0, y: 0, w, h });
                     }
                 }
                 out

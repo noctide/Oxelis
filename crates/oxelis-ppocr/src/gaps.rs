@@ -58,6 +58,9 @@ pub fn encloses(r: &Region, b: &DetBox) -> bool {
 /// rows (a line of text in one column, something else far to its right).
 const CLUSTER_GAP: f32 = 2.5;
 
+/// How far, in text heights, a detected box also counts as covering the ink around it.
+const COVER_SLOP: f32 = 0.12;
+
 /// Regions with ink that no detected box covers, near the detected text.
 ///
 /// Coverage is two-dimensional: a pixel is covered only if it lies inside some box. (An earlier
@@ -77,8 +80,11 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
 
     let mut covered = vec![false; w * h];
     for b in boxes {
-        let (x0, x1) = ((b.x0.floor() as i64 - 1).max(0) as usize, ((b.x1.ceil() as usize) + 1).min(w));
-        let (y0, y1) = ((b.y0.floor() as i64 - 1).max(0) as usize, ((b.y1.ceil() as usize) + 1).min(h));
+        // a little more than the box: anti-aliased edges and descenders poke out of a tight box and
+        // would otherwise tie the lines of a paragraph to an icon column beside it
+        let slop = (COVER_SLOP * typ).max(1.0) as i64;
+        let (x0, x1) = ((b.x0.floor() as i64 - slop).max(0) as usize, ((b.x1.ceil() as usize) + slop as usize).min(w));
+        let (y0, y1) = ((b.y0.floor() as i64 - slop).max(0) as usize, ((b.y1.ceil() as usize) + slop as usize).min(h));
         for y in y0..y1 {
             covered[y * w + x0..y * w + x1].fill(true);
         }
@@ -144,7 +150,7 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
 
 /// Longest blank stretch, in text heights, that is still "the same word or symbol run" when growing
 /// a box sideways. Glyphs of a run are 1-2 px apart; menu icons are 10+ px from their label.
-const EXTEND_GAP: f32 = 0.3;
+const EXTEND_GAP: f32 = 0.15;
 
 /// The same toward the right, where a line that the detector cut short continues after a word
 /// space (a monospace space is about half a text height wide). To the left a gap that wide would
@@ -238,17 +244,23 @@ pub fn clip_overlaps(mut boxes: Vec<DetBox>) -> Vec<DetBox> {
 
 /// Joins boxes of one line that the detector cut apart although nothing but a hair of space
 /// separates them (`///` and `<summary>` came out as two boxes). The recognizer reads a whole
-/// line far better than the stub of a few glyphs, which has no context. The joining distance is
-/// well below a word space, so separate UI items and table cells stay apart.
-pub fn merge_neighbours(mut boxes: Vec<DetBox>, max_gap_ratio: f32) -> Vec<DetBox> {
+/// line far better than the stub of a few glyphs, which has no context. `joinable[i]` says whether
+/// box `i` may be joined to the box on its right (only a stub that read as slashes may: a menu icon
+/// next to its label is a box in touching distance too, and must stay apart). The joining distance
+/// is well below a word space, so separate UI items and table cells stay apart.
+pub fn merge_neighbours(boxes: Vec<DetBox>, joinable: &[bool], max_gap_ratio: f32) -> Vec<DetBox> {
+    let mut items: Vec<(DetBox, bool)> = boxes.into_iter().zip(joinable.iter().copied().chain(std::iter::repeat(false))).collect();
     loop {
         let mut merged = false;
-        'search: for i in 0..boxes.len() {
-            for j in 0..boxes.len() {
+        'search: for i in 0..items.len() {
+            if !items[i].1 {
+                continue;
+            }
+            for j in 0..items.len() {
                 if i == j {
                     continue;
                 }
-                let (a, b) = (boxes[i], boxes[j]);
+                let (a, b) = (items[i].0, items[j].0);
                 let (ha, hb) = (a.y1 - a.y0, b.y1 - b.y0);
                 let overlap = a.y1.min(b.y1) - a.y0.max(b.y0);
                 if overlap < 0.6 * ha.min(hb) {
@@ -258,14 +270,14 @@ pub fn merge_neighbours(mut boxes: Vec<DetBox>, max_gap_ratio: f32) -> Vec<DetBo
                 if gap > max_gap_ratio * ha.min(hb) || gap < -0.5 * ha.min(hb) || b.x0 < a.x0 {
                     continue;
                 }
-                boxes[i] = DetBox { x0: a.x0, y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1), score: a.score.min(b.score) };
-                boxes.remove(j);
+                items[i] = (DetBox { x0: a.x0, y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1), score: a.score.min(b.score) }, false);
+                items.remove(j);
                 merged = true;
                 break 'search;
             }
         }
         if !merged {
-            return boxes;
+            return items.into_iter().map(|(b, _)| b).collect();
         }
     }
 }
@@ -319,7 +331,7 @@ mod tests {
     #[test]
     fn merge_joins_touching_boxes_of_one_line() {
         // `///` and `<summary>` cut apart with a 1 px hair between them
-        let m = merge_neighbours(vec![bx(17.0, 48.0), bx(49.0, 125.0)], 0.3);
+        let m = merge_neighbours(vec![bx(17.0, 48.0), bx(49.0, 125.0)], &[true, false], 0.3);
         assert_eq!(m.len(), 1);
         assert_eq!((m[0].x0, m[0].x1), (17.0, 125.0));
     }
@@ -327,13 +339,19 @@ mod tests {
     #[test]
     fn merge_keeps_items_a_word_space_apart() {
         // 20 px text: a gap of 12 px (0.6 heights) is a real separation, e.g. two menu items
-        assert_eq!(merge_neighbours(vec![bx(0.0, 40.0), bx(52.0, 90.0)], 0.3).len(), 2);
+        assert_eq!(merge_neighbours(vec![bx(0.0, 40.0), bx(52.0, 90.0)], &[true, false], 0.3).len(), 2);
+    }
+
+    #[test]
+    fn merge_leaves_a_stub_that_is_not_marked_joinable() {
+        // a menu icon touching its label
+        assert_eq!(merge_neighbours(vec![bx(17.0, 48.0), bx(49.0, 125.0)], &[false, false], 0.3).len(), 2);
     }
 
     #[test]
     fn merge_ignores_other_lines() {
         let below = DetBox { x0: 41.0, y0: 40.0, x1: 90.0, y1: 60.0, score: 0.9 };
-        assert_eq!(merge_neighbours(vec![bx(0.0, 40.0), below], 0.3).len(), 2);
+        assert_eq!(merge_neighbours(vec![bx(0.0, 40.0), below], &[true, false], 0.3).len(), 2);
     }
 
     use super::*;
