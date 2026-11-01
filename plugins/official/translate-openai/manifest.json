@@ -1,0 +1,38 @@
+{
+  "id": "translate-openai",
+  "name": "OpenAI-compatible chat API",
+  "version": "0.1.0",
+  "minAppVersion": "0.0.1",
+  "author": "Oxelis",
+  "description": "Translation with a large language model behind an OpenAI-compatible chat completions API, such as OpenAI, DeepSeek, or a model served locally (for example Ollama at http://localhost:11434/v1, which needs no key and works offline). The plugin can reach only the address entered in its settings.",
+  "permissions": {
+    "netFromSettings": [
+      "base_url"
+    ]
+  },
+  "settings": [
+    {
+      "key": "base_url",
+      "label": "API address (https://... or http://localhost:11434/v1)",
+      "default": "https://api.deepseek.com"
+    },
+    {
+      "key": "api_key",
+      "label": "API key",
+      "secret": true
+    },
+    {
+      "key": "model",
+      "label": "Model",
+      "default": "deepseek-chat"
+    }
+  ],
+  "credits": [
+    {
+      "name": "OpenAI API (chat completions)",
+      "by": "OpenAI",
+      "license": "Interface specification; the server in use is subject to its own terms",
+      "url": "https://platform.openai.com/docs/api-reference/chat"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "text-tools",
+  "name": "Text tools",
+  "version": "0.1.0",
+  "author": "Oxelis",
+  "description": "Adds two buttons for recognized text, one that copies it as a single paragraph and one that copies it without blank lines, and removes trailing whitespace from each recognized line.",
+  "main": "main.js",
+  "provides": [
+    "buttons",
+    "events"
+  ],
+  "permissions": {
+    "clipboard": true
+  }
+}

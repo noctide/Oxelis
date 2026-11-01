@@ -1,6 +1,6 @@
 //! Resident Oxelis daemon.
 //!
-//! Its whole job is to stay tiny and react instantly: own the tray icon and global hotkeys,
+//! Its purpose is to keep a minimal resident footprint and to react immediately: own the tray icon and global hotkeys,
 //! grab the screen the moment a hotkey fires (before any window of ours exists, so transient UI
 //! such as browser menus is still open), then hand the frozen frame to an on-demand worker.
 

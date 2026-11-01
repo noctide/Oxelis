@@ -1,0 +1,34 @@
+{
+  "id": "translate-deepl",
+  "name": "DeepL",
+  "version": "0.1.0",
+  "minAppVersion": "0.0.1",
+  "author": "Oxelis",
+  "description": "Translation through the DeepL API (free or pro key). The key is entered in the plugin settings.",
+  "permissions": {
+    "net": [
+      "api-free.deepl.com",
+      "api.deepl.com"
+    ]
+  },
+  "settings": [
+    {
+      "key": "api_key",
+      "label": "DeepL API key",
+      "secret": true
+    },
+    {
+      "key": "plan",
+      "label": "free or pro",
+      "default": "free"
+    }
+  ],
+  "credits": [
+    {
+      "name": "DeepL API",
+      "by": "DeepL SE",
+      "license": "Web service, subject to the provider's terms of use",
+      "url": "https://www.deepl.com/pro-api"
+    }
+  ]
+}

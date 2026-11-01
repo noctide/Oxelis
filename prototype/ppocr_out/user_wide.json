@@ -1,0 +1,100 @@
+[
+ {
+  "text": "Capture a scrolling region of a window, now with previews, and manage multiple exports tog/支持滚动区域截图，现已提供预览，并可批量管理导出，包括此前",
+  "x": 74,
+  "y": 1,
+  "w": 1284,
+  "h": 37
+ },
+ {
+  "text": "Print...",
+  "x": 1441,
+  "y": 20,
+  "w": 71,
+  "h": 24
+ },
+ {
+  "text": "Ctrl+P",
+  "x": 1694,
+  "y": 19,
+  "w": 47,
+  "h": 27
+ },
+ {
+  "text": "Crop pinned images, pin images after editing, and hide other pins with a single / 贴图支持裁剪，编辑后的图片可直接贴图，用一个快捷键即可隐藏其",
+  "x": 116,
+  "y": 31,
+  "w": 1184,
+  "h": 32
+ },
+ {
+  "text": "Search this tab with Search Mode",
+  "x": 1442,
+  "y": 46,
+  "w": 213,
+  "h": 31
+ },
+ {
+  "text": "• Add curved arrows with snapping and measure with more length units, includi/新增支持吸附的曲线箭头及更多长度单位，",
+  "x": 95,
+  "y": 56,
+  "w": 1026,
+  "h": 37
+ },
+ {
+  "text": "Translate..",
+  "x": 1441,
+  "y": 76,
+  "w": 92,
+  "h": 25
+ },
+ {
+  "text": "Open images for annotation from the file manager menu, with several entri/ 可从文件管理器菜单直接打开图片进行标注，菜单条目可在设置中配置，",
+  "x": 78,
+  "y": 85,
+  "w": 1188,
+  "h": 37
+ },
+ {
+  "text": "Find and edit",
+  "x": 1441,
+  "y": 102,
+  "w": 111,
+  "h": 27
+ },
+ {
+  "text": "• Export recognized text as Markdown, plain text and CSV; enjoy faster startup, steadier hotkeys, clearer menus and more depe/新增 Markdown、纯文本和",
+  "x": 95,
+  "y": 113,
+  "w": 1310,
+  "h": 37
+ },
+ {
+  "text": "Cast, save, and share",
+  "x": 1439,
+  "y": 130,
+  "w": 153,
+  "h": 29
+ },
+ {
+  "text": "菜单更清晰，各发布通道的更新更可靠。",
+  "x": 250,
+  "y": 141,
+  "w": 302,
+  "h": 26
+ },
+ {
+  "text": "·米",
+  "x": 1750,
+  "y": 151,
+  "w": 43,
+  "h": 18
+ },
+ {
+  "text": "More tools",
+  "x": 1442,
+  "y": 160,
+  "w": 97,
+  "h": 25
+ }
+]

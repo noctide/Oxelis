@@ -1,0 +1,44 @@
+{
+  "id": "translate-mtran",
+  "name": "MTranServer (local server)",
+  "version": "0.1.0",
+  "minAppVersion": "0.0.1",
+  "author": "Oxelis",
+  "description": "Offline translation through MTranServer (https://github.com/xxnuo/MTranServer), which uses Bergamot models from Firefox Translations and is operated by the user, by default at http://localhost:8989. All processing stays on the local machine. The plugin can reach only the address entered in its settings.",
+  "permissions": {
+    "netFromSettings": [
+      "base_url"
+    ]
+  },
+  "settings": [
+    {
+      "key": "base_url",
+      "label": "Server address",
+      "default": "http://localhost:8989"
+    },
+    {
+      "key": "source_lang",
+      "label": "Source language (auto, or e.g. en)",
+      "default": "auto"
+    },
+    {
+      "key": "api_token",
+      "label": "API token (only if you set MT_API_TOKEN)",
+      "secret": true
+    }
+  ],
+  "credits": [
+    {
+      "name": "MTranServer",
+      "by": "xxnuo",
+      "license": "Apache-2.0",
+      "url": "https://github.com/xxnuo/MTranServer"
+    },
+    {
+      "name": "Firefox Translations models",
+      "by": "Mozilla",
+      "license": "Refer to the model repository",
+      "url": "https://github.com/mozilla/firefox-translations-models"
+    }
+  ]
+}

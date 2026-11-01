@@ -1,0 +1,11 @@
+{
+  "id": "selection-stats",
+  "name": "Selection statistics",
+  "version": "0.1.0",
+  "author": "Oxelis",
+  "description": "Panel beside the selection showing its dimensions and, after recognition, the number of lines, words and characters.",
+  "main": "main.js",
+  "provides": [
+    "panels"
+  ]
+}

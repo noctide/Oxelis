@@ -1,0 +1,51 @@
+[
+ {
+  "text": "// Hollow reach band: stroked ellipse centred on r=21,6px wide -> outer 24 / inner 18.",
+  "x": 17,
+  "y": 16,
+  "w": 673,
+  "h": 17
+ },
+ {
+  "text": "var ring = new D2D1_ELLIPSE",
+  "x": 15,
+  "y": 33,
+  "w": 218,
+  "h": 22
+ },
+ {
+  "text": "point = center,",
+  "x": 45,
+  "y": 71,
+  "w": 121,
+  "h": 22
+ },
+ {
+  "text": "radiusX = StrokeRadius,",
+  "x": 44,
+  "y": 90,
+  "w": 186,
+  "h": 22
+ },
+ {
+  "text": "radiusY = StrokeRadius,",
+  "x": 45,
+  "y": 109,
+  "w": 185,
+  "h": 19
+ },
+ {
+  "text": "}",
+  "x": 17,
+  "y": 132,
+  "w": 21,
+  "h": 16
+ },
+ {
+  "text": "_renderTarget->DrawEllipse(&ring,(ID2D1Brush*)_reachBrush, StrokeWidth, null);",
+  "x": 18,
+  "y": 146,
+  "w": 612,
+  "h": 23
+ }
+]

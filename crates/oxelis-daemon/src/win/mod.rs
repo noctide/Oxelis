@@ -25,7 +25,8 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    FindWindowExW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
     TranslateMessage, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
@@ -40,12 +41,15 @@ const TRAY_ID: u32 = 1;
 const CMD_DELAYED: usize = 1001;
 const CMD_AUTOSTART: usize = 1002;
 const CMD_QUIT: usize = 1003;
+const CMD_PLUGINS: usize = 1004;
 
 const DELAY_MS: u64 = 3000;
 
 static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_SPEC: OnceLock<String> = OnceLock::new();
+/// Options the daemon forwards to every worker it starts (OCR language, OCR off).
+static WORKER_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// The hotkey that actually registered ("" = none). Used for the tray tooltip and autostart.
 fn registered_hotkey() -> Option<&'static str> {
@@ -57,14 +61,24 @@ fn registered_hotkey() -> Option<&'static str> {
 unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
     let mut explicit = None;
     let mut allow_alt = false;
+    let mut worker_args: Vec<String> = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hotkey" => explicit = it.next(),
             "--allow-alt" => allow_alt = true,
+            "--no-ocr" => worker_args.push(a),
+            // options with a value that the worker understands
+            "--ocr-lang" | "--engine" | "--models" => {
+                if let Some(value) = it.next() {
+                    worker_args.push(a);
+                    worker_args.push(value);
+                }
+            }
             other => eprintln!("ignoring unknown argument: {other}"),
         }
     }
+    WORKER_ARGS.set(worker_args).ok();
     let plan = hotkey::plan(explicit.as_deref(), allow_alt);
     for note in &plan.notes {
         eprintln!("note: {note}");
@@ -161,6 +175,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         capture_and_dispatch();
                     });
                 }
+                CMD_PLUGINS => {
+                    // the plugin manager is a window of the worker program: the resident process
+                    // stays as small as it is
+                    match std::env::current_exe().map(|p| p.with_file_name("oxelis-worker.exe")) {
+                        Ok(worker) => {
+                            if let Err(e) = std::process::Command::new(&worker).arg("--plugins").spawn() {
+                                eprintln!("cannot start {}: {e}", worker.display());
+                            }
+                        }
+                        Err(e) => eprintln!("cannot locate the worker: {e}"),
+                    }
+                }
                 CMD_AUTOSTART => {
                     let want = !autostart::is_enabled();
                     if let Err(e) = autostart::set_enabled(want, registered_hotkey()) {
@@ -188,8 +214,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+/// A worker has been started and its overlay is not on screen yet. A hotkey press in that window
+/// is ignored (a first-run antivirus scan can take seconds, and every extra press would capture
+/// the previous, half-started overlay too). Once an overlay is up, pressing the hotkey again
+/// deliberately captures the screen *with* it: a capture inside a capture.
+static WORKER_STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears the flag on every early return of `capture_and_dispatch`.
+struct StartingGuard;
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        WORKER_STARTING.store(false, Ordering::Release);
+    }
+}
+
+/// How many selection overlays (of any worker) exist right now.
+fn overlay_count() -> usize {
+    let class: Vec<u16> = "OxelisSelectionOverlay\0".encode_utf16().collect();
+    let (mut n, mut prev) = (0, null_mut());
+    loop {
+        // SAFETY: plain window enumeration by class name
+        let next = unsafe { FindWindowExW(null_mut(), prev, class.as_ptr(), null()) };
+        if next.is_null() {
+            return n;
+        }
+        n += 1;
+        prev = next;
+    }
+}
+
 /// The critical path. Nothing visible may be created before the screen has been copied.
 fn capture_and_dispatch() {
+    // One worker at a time. A freshly started worker can take seconds to appear (first-run
+    // antivirus scan); without this every extra hotkey press captured the previous overlay too.
+    if WORKER_STARTING.swap(true, Ordering::AcqRel) {
+        println!("hotkey ignored: the previous capture is still starting");
+        return;
+    }
+    let starting = StartingGuard;
+    let overlays_before = overlay_count();
     let started = Instant::now();
     let frame = match capture::capture_virtual_screen() {
         Ok(f) => f,
@@ -232,11 +295,28 @@ fn capture_and_dispatch() {
             return;
         }
     };
-    match std::process::Command::new(&worker).arg("--frame").arg(&name).spawn() {
+    let extra = WORKER_ARGS.get().map(Vec::as_slice).unwrap_or(&[]);
+    match std::process::Command::new(&worker).arg("--frame").arg(&name).args(extra).spawn() {
         Ok(mut child) => {
             println!("captured {w}x{h} in {capture_ms} ms -> worker pid {}", child.id());
+            // We just handled the hotkey, so we hold the foreground right; pass it on, otherwise
+            // the overlay could not take keyboard focus and Esc would do nothing.
+            unsafe { AllowSetForegroundWindow(child.id()) };
             // Hold the section until the worker is done with it, then release it.
+            std::mem::forget(starting); // released below, once the overlay is up or the worker is gone
             std::thread::spawn(move || {
+                let begun = Instant::now();
+                loop {
+                    if matches!(child.try_wait(), Ok(Some(_))) || begun.elapsed().as_secs() >= 30 {
+                        break;
+                    }
+                    if overlay_count() > overlays_before {
+                        WORKER_STARTING.store(false, Ordering::Release);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                WORKER_STARTING.store(false, Ordering::Release);
                 let _ = child.wait();
                 drop(shared);
             });
@@ -281,11 +361,12 @@ unsafe fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    AppendMenuW(menu, MF_STRING, CMD_DELAYED, wide("延时 3 秒截屏").as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_DELAYED, wide(&oxelis_i18n::t("tray.delayed")).as_ptr());
     let auto_flag = if autostart::is_enabled() { MF_CHECKED } else { MF_UNCHECKED };
-    AppendMenuW(menu, MF_STRING | auto_flag, CMD_AUTOSTART, wide("开机自启").as_ptr());
+    AppendMenuW(menu, MF_STRING | auto_flag, CMD_AUTOSTART, wide(&oxelis_i18n::t("tray.autostart")).as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_PLUGINS, wide(&oxelis_i18n::t("tray.plugins")).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, CMD_QUIT, wide("退出").as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_QUIT, wide(&oxelis_i18n::t("tray.quit")).as_ptr());
 
     let mut pt = zeroed();
     GetCursorPos(&mut pt);

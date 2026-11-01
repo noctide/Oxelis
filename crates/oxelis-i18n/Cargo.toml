@@ -1,0 +1,9 @@
+[package]
+name = "oxelis-i18n"
+description = "Interface language support for Oxelis: string catalogs, language selection and language packs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Globalization"] }

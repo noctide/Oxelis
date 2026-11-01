@@ -1,0 +1,28 @@
+[package]
+name = "oxelis-plugins"
+description = "Plugin host for Oxelis: manifests, permissions and a sandboxed QuickJS runtime per plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxelis-translate.workspace = true
+serde_json = "1"
+# QuickJS, compiled from C source with the crate (works for the MinGW cross build too)
+rquickjs = { version = "0.9", default-features = false, features = [] }
+# signed plugin catalog: Ed25519 signatures, SHA-256 of archives, zip reading/writing (all pure Rust)
+ed25519-compact = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[features]
+# the publisher tool (`oxelis-sign`): key generation needs a random source, the app does not
+tool = ["ed25519-compact/random"]
+
+[[bin]]
+name = "oxelis-sign"
+path = "src/bin/oxelis-sign.rs"
+required-features = ["tool"]
+
+[dev-dependencies]
+oxelis-i18n.workspace = true

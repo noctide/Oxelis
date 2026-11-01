@@ -1,0 +1,263 @@
+//! The toolbar under the selection (docs/design.md 31.3): five groups of icon buttons. The items
+//! are data, so that core and plugins register theirs the same way; only the placement and the hit
+//! test are code, and they are tested without a screen.
+
+use crate::select::Rect;
+
+/// One button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub id: &'static str,
+    /// What the tooltip says.
+    pub tip: &'static str,
+    /// What is drawn on the button (replaced by real icons later).
+    pub glyph: &'static str,
+    pub group: usize,
+    /// False: drawn grey and does nothing yet.
+    pub enabled: bool,
+    /// The one highlighted button (the translate button is purple).
+    pub primary: bool,
+}
+
+const fn item(id: &'static str, tip: &'static str, glyph: &'static str, group: usize, enabled: bool, primary: bool) -> Item {
+    Item { id, tip, glyph, group, enabled, primary }
+}
+
+/// The built-in buttons, in the order of the five groups: draw, history, local and colour, recognize, output.
+pub fn items() -> Vec<Item> {
+    vec![
+        item("shape", "tb.shape", "□", 0, true, false),
+        item("text", "tb.text", "T", 0, true, false),
+        item("number", "tb.number", "①", 0, true, false),
+        item("line", "tb.line", "╱", 0, true, false),
+        item("pen", "tb.pen", "✎", 0, true, false),
+        item("eraser", "tb.eraser", "⌫", 0, true, false),
+        // enabled only while there is something to take back (the overlay decides that)
+        item("undo", "tb.undo", "↶", 1, true, false),
+        item("redo", "tb.redo", "↷", 1, true, false),
+        item("clear", "tb.clear", "⌧", 1, true, false),
+        item("local", "tb.local", "▦", 2, true, false),
+        item("pick", "tb.pick", "⌖", 2, true, false),
+        item("translate", "tb.translate", "tb.glyph.translate", 3, true, true),
+        item("ocr", "tb.ocr", "tb.glyph.ocr", 3, true, false),
+        item("pin", "tb.pin", "tb.glyph.pin", 4, true, false),
+        item("copy", "tb.copy", "⧉", 4, true, false),
+        item("save", "tb.save", "tb.glyph.save", 4, true, false),
+        item("cancel", "tb.cancel", "✕", 4, true, false),
+    ]
+}
+
+/// The buttons of the second row for the tool that is active (docs/design.md 31.4). Shapes and
+/// lines first, then the three cells every drawing tool shares: solid or dashed, colour, width.
+pub fn options(tool: &str, sub: &str) -> Vec<Item> {
+    let rect_selected = sub == "rect";
+    let mut v = Vec::new();
+    match tool {
+        "shape" => {
+            v.push(item("shape:rect", "opt.rect", "□", 0, true, false));
+            v.push(item("shape:ellipse", "opt.ellipse", "○", 0, true, false));
+            v.push(item("shape:triangle", "opt.triangle", "△", 0, true, false));
+            v.push(item("shape:star", "opt.star", "☆", 0, true, false));
+            v.push(item("shape:free", "opt.free", "〰", 0, true, false));
+            if rect_selected {
+                // the rounded square is the square with a corner: a slider, not another shape
+                v.push(item("corner", "opt.corner", "", 1, true, false));
+            }
+        }
+        "line" => {
+            v.push(item("line:plain", "opt.line_plain", "╱", 0, true, false));
+            v.push(item("line:arrow", "opt.arrow", "↗", 0, true, false));
+            v.push(item("line:double", "opt.double", "⤢", 0, true, false));
+        }
+        "text" => {
+            v.push(item("color", "opt.color", "", 1, true, false));
+            v.push(item("size", "opt.font_size", "", 1, true, false));
+            return v;
+        }
+        "number" => {
+            v.push(item("color", "opt.color", "", 1, true, false));
+            v.push(item("size", "opt.size", "", 1, true, false));
+            return v;
+        }
+        "eraser" => {
+            v.push(item("size", "opt.erase_range", "", 1, true, false));
+            return v;
+        }
+        "local" => {
+            v.push(item("local:mosaic", "opt.mosaic", "▦", 0, true, false));
+            v.push(item("local:lens", "opt.lens", "◎", 0, true, false));
+            v.push(item("local:focus", "opt.focus", "◩", 0, true, false));
+            v.push(item("local:marker", "opt.marker", "▬", 0, true, false));
+            if sub != "focus" {
+                v.push(item("size", "opt.size_wheel", "", 1, true, false));
+            }
+            if sub == "marker" {
+                v.push(item("color", "opt.color", "", 1, true, false));
+            }
+            return v;
+        }
+        "pick" => {
+            v.push(item("pick:format", "opt.pick_format", "", 0, true, false));
+            v.push(item("pick:sample", "opt.pick_sample", "", 0, true, false));
+            return v;
+        }
+        _ => {}
+    }
+    v.push(item("dash", "opt.dash", "—", 1, true, false));
+    v.push(item("color", "opt.color", "", 1, true, false));
+    v.push(item("width", "opt.width", "", 1, true, false));
+    v
+}
+
+/// The ready-made colours under the colour square.
+pub const PALETTE: [u32; 12] = [
+    0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x00ACC1, 0x1E88E5, 0x8E24AA, 0xD81B60, 0x000000, 0x757575, 0xFFFFFF, 0x6D4C41,
+];
+
+pub const BUTTON: i32 = 32;
+pub const GAP: i32 = 2;
+pub const GROUP_GAP: i32 = 12;
+pub const PAD: i32 = 6;
+
+/// Where each item is, relative to the top-left corner of the bar, and the size of the bar.
+pub fn layout(items: &[Item]) -> (Vec<Rect>, i32, i32) {
+    let mut x = PAD;
+    let mut rects = Vec::with_capacity(items.len());
+    let mut last_group = None;
+    for it in items {
+        if let Some(g) = last_group {
+            x += if g == it.group { GAP } else { GROUP_GAP };
+        }
+        rects.push(Rect { x, y: PAD, w: BUTTON, h: BUTTON });
+        x += BUTTON;
+        last_group = Some(it.group);
+    }
+    (rects, x + PAD, BUTTON + 2 * PAD)
+}
+
+/// Where the bar goes: under the selection, left edges aligned; above it when there is no room
+/// below; inside the selection's bottom when there is none above either. Always inside the frame.
+pub fn place(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32) -> (i32, i32) {
+    place_with(sel, bar_w, bar_h, width, height, false)
+}
+
+/// `place`, with the choice of trying above the selection first (a plugin's layout preference).
+pub fn place_with(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32, above_first: bool) -> (i32, i32) {
+    let margin = 10;
+    let fits_below = sel.bottom() + margin + bar_h <= height;
+    let fits_above = sel.y - margin - bar_h >= 0;
+    let y = if fits_below && !(above_first && fits_above) {
+        sel.bottom() + margin
+    } else if fits_above {
+        sel.y - margin - bar_h
+    } else {
+        (sel.bottom() - bar_h - margin).max(0)
+    };
+    // right edge of the bar with the right edge of the selection when the bar is wider than the room
+    let x = sel.x.min(width - bar_w).max(0);
+    (x, y)
+}
+
+/// The item under `p` (frame coordinates), given the bar's top-left corner.
+pub fn hit(rects: &[Rect], origin: (i32, i32), p: (i32, i32)) -> Option<usize> {
+    rects.iter().position(|r| {
+        let (x, y) = (origin.0 + r.x, origin.1 + r.y);
+        p.0 >= x && p.0 < x + r.w && p.1 >= y && p.1 < y + r.h
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_are_five_groups_in_the_order_of_the_design() {
+        let it = items();
+        let groups: Vec<usize> = it.iter().map(|i| i.group).collect();
+        assert!(groups.windows(2).all(|w| w[0] <= w[1]), "{groups:?}");
+        assert_eq!(*groups.last().unwrap(), 4);
+        assert_eq!(it.iter().filter(|i| i.primary).count(), 1);
+        assert!(it.iter().find(|i| i.primary).unwrap().id == "translate");
+        let mut ids: Vec<&str> = it.iter().map(|i| i.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), it.len(), "ids are unique");
+    }
+
+    #[test]
+    fn groups_are_separated_by_a_wider_gap_than_buttons() {
+        let it = items();
+        let (rects, w, h) = layout(&it);
+        assert_eq!(rects.len(), it.len());
+        let first_gap = rects[1].x - rects[0].right();
+        assert_eq!(first_gap, GAP);
+        let k = it.iter().position(|i| i.group == 1).unwrap();
+        assert_eq!(rects[k].x - rects[k - 1].right(), GROUP_GAP);
+        assert_eq!(h, BUTTON + 2 * PAD);
+        assert_eq!(w, rects.last().unwrap().right() + PAD);
+    }
+
+    #[test]
+    fn the_bar_goes_below_the_selection_or_above_or_inside() {
+        let (bw, bh) = (500, 44);
+        let below = place(Rect { x: 100, y: 100, w: 200, h: 100 }, bw, bh, 1920, 1080);
+        assert_eq!(below, (100, 210));
+        let above = place(Rect { x: 100, y: 900, w: 200, h: 150 }, bw, bh, 1920, 1080);
+        assert_eq!(above, (100, 900 - 10 - bh));
+        let inside = place(Rect { x: 100, y: 5, w: 200, h: 1070 }, bw, bh, 1920, 1080);
+        assert!(inside.1 > 5 && inside.1 + bh <= 1080, "{inside:?}");
+        // near the right edge the bar moves left to stay in the frame
+        let right = place(Rect { x: 1800, y: 100, w: 100, h: 100 }, bw, bh, 1920, 1080);
+        assert_eq!(right.0, 1920 - bw);
+        // a plugin may prefer the bar above; it still falls back below when there is no room above
+        let sel = Rect { x: 100, y: 300, w: 200, h: 100 };
+        assert_eq!(place_with(sel, bw, bh, 1920, 1080, true), (100, 300 - 10 - bh));
+        assert_eq!(place_with(sel, bw, bh, 1920, 1080, false), (100, 410));
+        assert_eq!(place_with(Rect { x: 100, y: 5, w: 200, h: 100 }, bw, bh, 1920, 1080, true), (100, 115));
+    }
+
+    #[test]
+    fn every_drawing_tool_has_the_three_common_cells_last() {
+        for tool in ["shape", "line", "pen"] {
+            let ids: Vec<&str> = options(tool, "rect").iter().map(|i| i.id).collect();
+            assert_eq!(&ids[ids.len() - 3..], ["dash", "color", "width"], "{tool}");
+        }
+        // one rectangle (with a corner slider when it is the one selected), no separate rounded square
+        assert_eq!(options("shape", "rect").len(), 5 + 1 + 3);
+        assert_eq!(options("shape", "").len(), 5 + 3);
+        assert!(!options("shape", "rect").iter().any(|i| i.id == "shape:round"));
+        assert!(options("shape", "rect").iter().any(|i| i.id == "corner"));
+        assert!(!options("shape", "").iter().any(|i| i.id == "corner"));
+        assert_eq!(options("line", "").len(), 6);
+        assert_eq!(options("pen", "").len(), 3);
+        let mut ids: Vec<&str> = options("shape", "rect").iter().map(|i| i.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 9);
+    }
+
+    #[test]
+    fn every_tool_has_its_options_and_every_button_but_the_history_works() {
+        assert_eq!(options("text", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
+        assert_eq!(options("number", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
+        assert_eq!(options("eraser", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["size"]);
+        let local = |sub: &str| options("local", sub).iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(local("mosaic"), ["local:mosaic", "local:lens", "local:focus", "local:marker", "size"]);
+        assert_eq!(local("focus"), ["local:mosaic", "local:lens", "local:focus", "local:marker"]);
+        assert_eq!(local("marker"), ["local:mosaic", "local:lens", "local:focus", "local:marker", "size", "color"]);
+        assert_eq!(options("pick", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["pick:format", "pick:sample"]);
+        // nothing of the first row is left grey
+        assert!(items().iter().all(|i| i.enabled), "{:?}", items().iter().filter(|i| !i.enabled).map(|i| i.id).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_click_finds_its_button_and_misses_the_gaps() {
+        let it = items();
+        let (rects, _, _) = layout(&it);
+        let origin = (300, 400);
+        let r = rects[3];
+        assert_eq!(hit(&rects, origin, (origin.0 + r.x + 5, origin.1 + r.y + 5)), Some(3));
+        assert_eq!(hit(&rects, origin, (origin.0 + r.right() + 1, origin.1 + r.y + 5)), None);
+        assert_eq!(hit(&rects, origin, (origin.0 - 5, origin.1 + 10)), None);
+    }
+}
