@@ -13,6 +13,8 @@ mod annot;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod handles;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod pick;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod picker;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod raster;
@@ -20,6 +22,8 @@ mod raster;
 mod select;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod shapes;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod snap;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toolbar;
 

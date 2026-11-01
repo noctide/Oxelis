@@ -81,6 +81,11 @@ pub fn dashes(points: &[(f32, f32)], closed: bool, dash: f32, gap: f32) -> Vec<V
 /// Draws a line through `points` (closed: back to the first point), `width` pixels wide, round at
 /// the corners and ends, anti-aliased. Overlapping pieces do not darken each other.
 pub fn stroke(s: &mut Surface, points: &[(f32, f32)], closed: bool, width: f32, color: Rgb, dash: Option<(f32, f32)>) {
+    stroke_alpha(s, points, closed, width, color, dash, 1.0);
+}
+
+/// Like `stroke`, with the whole line at `alpha` (0..1) opacity: a marker pen.
+pub fn stroke_alpha(s: &mut Surface, points: &[(f32, f32)], closed: bool, width: f32, color: Rgb, dash: Option<(f32, f32)>, alpha: f32) {
     if points.is_empty() {
         return;
     }
@@ -133,7 +138,7 @@ pub fn stroke(s: &mut Surface, points: &[(f32, f32)], closed: bool, width: f32, 
     }
     for y in by0..by1 {
         for x in bx0..bx1 {
-            s.blend(x, y, color, mask[(y - by0) as usize * mw + (x - bx0) as usize]);
+            s.blend(x, y, color, mask[(y - by0) as usize * mw + (x - bx0) as usize] * alpha);
         }
     }
 }
@@ -176,6 +181,107 @@ pub fn fill(s: &mut Surface, poly: &[(f32, f32)], color: Rgb) {
             s.blend(x, y, color, n as f32 / 16.0);
         }
     }
+}
+
+/// Coverage of a glyph image: 0 = nothing, 255 = full.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mask {
+    pub w: i32,
+    pub h: i32,
+    pub cov: Vec<u8>,
+}
+
+/// Blends `color` through `mask` with its top-left corner at (x, y).
+pub fn blend_mask(s: &mut Surface, x: i32, y: i32, mask: &Mask, color: Rgb) {
+    for my in 0..mask.h {
+        for mx in 0..mask.w {
+            let c = mask.cov[(my * mask.w + mx) as usize];
+            if c > 0 {
+                s.blend(x + mx, y + my, color, c as f32 / 255.0);
+            }
+        }
+    }
+}
+
+fn clip(s: &Surface, r: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let (x0, y0, x1, y1) = (r.0.max(0), r.1.max(0), r.2.min(s.w), r.3.min(s.h));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// Replaces every `block x block` square of the rectangle `(x0, y0, x1, y1)` by its average colour.
+pub fn pixelate(s: &mut Surface, r: (i32, i32, i32, i32), block: i32) {
+    let Some((x0, y0, x1, y1)) = clip(s, r) else { return };
+    let block = block.max(2);
+    // the squares are aligned to the rectangle, not to the picture: dragging it does not shimmer
+    let (mut by, w) = (r.1, s.w as usize);
+    while by < y1 {
+        let mut bx = r.0;
+        while bx < x1 {
+            let (cx0, cy0, cx1, cy1) = (bx.max(x0), by.max(y0), (bx + block).min(x1), (by + block).min(y1));
+            if cx1 > cx0 && cy1 > cy0 {
+                let (mut sum, n) = ([0u32; 3], ((cx1 - cx0) * (cy1 - cy0)) as u32);
+                for y in cy0..cy1 {
+                    for x in cx0..cx1 {
+                        let i = (y as usize * w + x as usize) * 4;
+                        sum[0] += s.data[i] as u32;
+                        sum[1] += s.data[i + 1] as u32;
+                        sum[2] += s.data[i + 2] as u32;
+                    }
+                }
+                let avg = [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8];
+                for y in cy0..cy1 {
+                    for x in cx0..cx1 {
+                        let i = (y as usize * w + x as usize) * 4;
+                        s.data[i..i + 3].copy_from_slice(&avg);
+                    }
+                }
+            }
+            bx += block;
+        }
+        by += block;
+    }
+}
+
+/// Darkens everything outside the rectangle to `keep` (0..1) of its brightness: a spotlight.
+pub fn dim_outside(s: &mut Surface, r: (i32, i32, i32, i32), keep: f32) {
+    let k = (keep.clamp(0.0, 1.0) * 256.0) as u32;
+    for y in 0..s.h {
+        for x in 0..s.w {
+            if x >= r.0 && x < r.2 && y >= r.1 && y < r.3 {
+                continue;
+            }
+            let i = (y as usize * s.w as usize + x as usize) * 4;
+            for c in 0..3 {
+                s.data[i + c] = ((s.data[i + c] as u32 * k) >> 8) as u8;
+            }
+        }
+    }
+}
+
+/// A round lens at `center` with `radius`, showing the picture below it `zoom` times larger, with a ring.
+pub fn magnify(s: &mut Surface, center: (f32, f32), radius: f32, zoom: f32) {
+    let source = s.data.to_vec();
+    let (w, h) = (s.w, s.h);
+    let (x0, y0, x1, y1) = ((center.0 - radius - 2.0).floor() as i32, (center.1 - radius - 2.0).floor() as i32, (center.0 + radius + 2.0).ceil() as i32, (center.1 + radius + 2.0).ceil() as i32);
+    for y in y0.max(0)..y1.min(h) {
+        for x in x0.max(0)..x1.min(w) {
+            let (dx, dy) = (x as f32 + 0.5 - center.0, y as f32 + 0.5 - center.1);
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= radius - 1.0 {
+                let (sx, sy) = (((center.0 + dx / zoom) as i32).clamp(0, w - 1), ((center.1 + dy / zoom) as i32).clamp(0, h - 1));
+                let (i, j) = ((y as usize * w as usize + x as usize) * 4, (sy as usize * w as usize + sx as usize) * 4);
+                s.data[i..i + 3].copy_from_slice(&source[j..j + 3]);
+            }
+        }
+    }
+    // a white ring with a dark edge, so the lens shows on any picture
+    let ring = |s: &mut Surface, r: f32, width: f32, color: Rgb| {
+        let n = (r * 6.0).clamp(48.0, 400.0) as usize;
+        let pts: Vec<(f32, f32)> = (0..n).map(|i| (center.0 + r * (std::f32::consts::TAU * i as f32 / n as f32).cos(), center.1 + r * (std::f32::consts::TAU * i as f32 / n as f32).sin())).collect();
+        stroke(s, &pts, true, width, color, None);
+    };
+    ring(s, radius + 1.0, 4.0, 0x202020);
+    ring(s, radius, 2.5, 0xFFFFFF);
 }
 
 #[cfg(test)]
@@ -251,6 +357,82 @@ mod tests {
         stroke(&mut Surface { data: &mut buf, w: 10, h: 10 }, &[(500.0, 500.0), (600.0, 600.0)], false, 3.0, RED, None);
         fill(&mut Surface { data: &mut buf, w: 10, h: 10 }, &[(-10.0, -10.0), (30.0, -10.0), (30.0, 30.0)], RED);
         assert_eq!(buf.len(), 400);
+    }
+
+    #[test]
+    fn a_translucent_stroke_lets_the_picture_through() {
+        let mut buf = white(30, 10);
+        stroke_alpha(&mut Surface { data: &mut buf, w: 30, h: 10 }, &[(2.0, 5.0), (28.0, 5.0)], false, 6.0, 0x000000, None, 0.4);
+        let p = px(&buf, 30, 15, 5);
+        assert!((p.0 as i32 - 153).abs() <= 2, "{p:?}"); // 255 * (1 - 0.4)
+    }
+
+    #[test]
+    fn a_mask_is_blended_by_its_coverage() {
+        let mut buf = white(6, 6);
+        let mask = Mask { w: 2, h: 2, cov: vec![255, 128, 0, 255] };
+        blend_mask(&mut Surface { data: &mut buf, w: 6, h: 6 }, 1, 1, &mask, 0xFF0000);
+        assert_eq!(px(&buf, 6, 1, 1), (255, 0, 0));
+        let half = px(&buf, 6, 2, 1);
+        assert!(half.1 > 100 && half.1 < 155, "{half:?}");
+        assert_eq!(px(&buf, 6, 1, 2), (255, 255, 255));
+        // a mask partly outside the surface is clipped
+        blend_mask(&mut Surface { data: &mut buf, w: 6, h: 6 }, 5, 5, &mask, 0xFF0000);
+        blend_mask(&mut Surface { data: &mut buf, w: 6, h: 6 }, -1, -1, &mask, 0xFF0000);
+    }
+
+    fn gradient(w: i32, h: i32) -> Vec<u8> {
+        let mut b = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                b.extend_from_slice(&[(x * 255 / (w - 1)) as u8, (y * 255 / (h - 1)) as u8, 0, 255]);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn pixelate_makes_flat_blocks_of_the_average() {
+        let mut buf = gradient(20, 20);
+        pixelate(&mut Surface { data: &mut buf, w: 20, h: 20 }, (0, 0, 20, 20), 10);
+        // inside one block all pixels are equal
+        assert_eq!(px(&buf, 20, 1, 1), px(&buf, 20, 8, 8));
+        assert_ne!(px(&buf, 20, 1, 1), px(&buf, 20, 15, 15));
+        // outside the rectangle: untouched
+        let mut b2 = gradient(20, 20);
+        let before = b2.clone();
+        pixelate(&mut Surface { data: &mut b2, w: 20, h: 20 }, (5, 5, 10, 10), 5);
+        assert_eq!(&b2[..20 * 4], &before[..20 * 4]);
+        // a rectangle outside the picture: nothing happens, no crash
+        pixelate(&mut Surface { data: &mut b2, w: 20, h: 20 }, (100, 100, 200, 200), 5);
+    }
+
+    #[test]
+    fn the_spotlight_darkens_only_the_outside() {
+        let mut buf = white(20, 20);
+        dim_outside(&mut Surface { data: &mut buf, w: 20, h: 20 }, (5, 5, 15, 15), 0.5);
+        assert_eq!(px(&buf, 20, 10, 10), (255, 255, 255));
+        let out = px(&buf, 20, 1, 1);
+        assert!((out.0 as i32 - 127).abs() <= 2, "{out:?}");
+    }
+
+    #[test]
+    fn the_lens_shows_the_middle_larger_and_leaves_the_outside_alone() {
+        // left half black, right half white; the lens sits on the border
+        let mut buf = white(60, 60);
+        for y in 0..60 {
+            for x in 0..30 {
+                let i = (y * 60 + x) * 4;
+                buf[i..i + 3].fill(0);
+            }
+        }
+        let before = buf.clone();
+        magnify(&mut Surface { data: &mut buf, w: 60, h: 60 }, (30.0, 30.0), 20.0, 2.0);
+        // the border is still in the middle, but 10 px left of the centre is now what was 5 px away: black
+        assert_eq!(px(&buf, 60, 25, 30), (0, 0, 0));
+        assert_eq!(px(&buf, 60, 35, 30), (255, 255, 255));
+        // far away: unchanged
+        assert_eq!(&buf[..10 * 4], &before[..10 * 4]);
     }
 
     #[test]
