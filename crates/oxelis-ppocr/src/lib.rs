@@ -90,7 +90,11 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
+        let threads = std::env::var("OXELIS_OCR_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4));
         Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.12, retry_below: 0.97, fix_slashes: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
     }
 }

@@ -1,7 +1,7 @@
 //! PP-OCR on its own thread. The models start loading as soon as the overlay appears, so by the
 //! time the user has dragged a selection the engine is usually ready.
 use super::overlay::{post_result, Source};
-use crate::ocr::{layout, mark_icons, LayoutMode, Word};
+use crate::ocr::{layout_marked, mark_icons, LayoutMode, Word};
 use oxelis_ppocr::{Config, Engine, ModelPaths};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
@@ -63,14 +63,18 @@ pub fn start(assets: Assets) -> Sender<Job> {
                     );
                     let mut words: Vec<Word> = boxes
                         .iter()
-                        .map(|b| Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h })
+                        .map(|b| Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h, score: b.score })
                         .collect();
                     mark_icons(&mut words);
-                    layout(&words, LayoutMode::Lines)
+                    layout_marked(&words, LayoutMode::Lines)
                 }),
                 Err(e) => Err(e.clone()),
             };
-            post_result(job.hwnd, Source::Accurate, lines, started.elapsed().as_millis());
+            let (lines, marks) = match lines {
+                Ok((lines, marks)) => (Ok(lines), marks),
+                Err(e) => (Err(e), Vec::new()),
+            };
+            post_result(job.hwnd, Source::Accurate, lines, marks, started.elapsed().as_millis());
         }
     });
     tx

@@ -69,7 +69,7 @@ pub struct OcrOptions {
 /// Posted by the OCR thread; `lparam` carries a `Box<OcrPayload>`.
 const WM_OCR_DONE: u32 = WM_APP + 1;
 /// Lines of recognized text (or the error) and how long recognition took.
-type OcrPayload = (Source, Result<Vec<String>, String>, u128);
+type OcrPayload = (Source, Result<Vec<String>, String>, u128, Vec<Vec<crate::ocr::Mark>>);
 const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,7 +136,9 @@ struct State {
     text: Option<(Result<Vec<String>, String>, u128)>,
     /// The other engine's result, kept when the accurate one replaced the quick one, so Tab can
     /// switch back and forth: the accurate result is not always the better one.
-    alt: Option<(Result<Vec<String>, String>, u128, Source)>,
+    alt: Option<(Result<Vec<String>, String>, u128, Source, Vec<Vec<crate::ocr::Mark>>)>,
+    /// Uncertain stretches of `text`, per line (cell ranges and scores), tinted in the panel.
+    marks: Vec<Vec<crate::ocr::Mark>>,
     /// Which engine produced `text`.
     source: Option<Source>,
     /// The accurate engine has been asked and has not answered yet.
@@ -267,6 +269,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             accurate_pending: false,
             ppocr,
             alt: None,
+            marks: Vec::new(),
             icons: true,
             grid: true,
             notice: None,
@@ -523,7 +526,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_OCR_DONE => {
             // SAFETY: lparam is the pointer `post_result` leaked with Box::into_raw, delivered once.
-            let (source, result, ms) = *Box::from_raw(lparam as *mut OcrPayload);
+            let (source, result, ms, marks) = *Box::from_raw(lparam as *mut OcrPayload);
             STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return };
@@ -532,11 +535,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // a late quick result never replaces an accurate one
                     Source::Fast if st.source == Some(Source::Accurate) => {
                         if result.is_ok() {
-                            st.alt = Some((result, ms, Source::Fast)); // still reachable with Tab
+                            st.alt = Some((result, ms, Source::Fast, marks)); // still reachable with Tab
                         }
                     }
                     Source::Fast => {
                         st.text = Some((result, ms));
+                        st.marks = marks;
                         st.source = Some(Source::Fast);
                         st.phase = Phase::Result;
                     }
@@ -550,9 +554,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             _ => {
                                 let replaced = st.source == Some(Source::Fast);
                                 if let (true, Some((Ok(old), old_ms))) = (replaced, st.text.take()) {
-                                    st.alt = Some((Ok(old), old_ms, Source::Fast));
+                                    st.alt = Some((Ok(old), old_ms, Source::Fast, std::mem::take(&mut st.marks)));
                                 }
                                 st.text = Some((result, ms));
+                                st.marks = marks;
                                 st.source = Some(Source::Accurate);
                                 st.phase = Phase::Result;
                                 st.scroll = 0;
@@ -607,8 +612,9 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
         } else if key == VK_TAB {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
-                    if let (Some((alt, alt_ms, alt_source)), Some(cur), Some(src)) = (st.alt.take(), st.text.take(), st.source) {
-                        st.alt = Some((cur.0, cur.1, src));
+                    if let (Some((alt, alt_ms, alt_source, alt_marks)), Some(cur), Some(src)) = (st.alt.take(), st.text.take(), st.source) {
+                        st.alt = Some((cur.0, cur.1, src, std::mem::take(&mut st.marks)));
+                        st.marks = alt_marks;
                         st.text = Some((alt, alt_ms));
                         st.source = Some(alt_source);
                         st.scroll = 0;
@@ -697,8 +703,8 @@ unsafe fn copy_text(hwnd: HWND, text: &str) -> bool {
 }
 
 /// Delivers a recognition result to the overlay's message loop (callable from any thread).
-pub(super) fn post_result(hwnd: isize, source: Source, lines: Result<Vec<String>, String>, ms: u128) {
-    let raw = Box::into_raw(Box::new((source, lines, ms)));
+pub(super) fn post_result(hwnd: isize, source: Source, lines: Result<Vec<String>, String>, marks: Vec<Vec<crate::ocr::Mark>>, ms: u128) {
+    let raw = Box::into_raw(Box::new((source, lines, ms, marks)));
     // SAFETY: plain message post; if the window is already gone, take the allocation back.
     unsafe {
         if PostMessageW(hwnd as HWND, WM_OCR_DONE, 0, raw as LPARAM) == 0 {
@@ -713,7 +719,7 @@ fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<St
         let started = std::time::Instant::now();
         let lines = super::ocr_win::recognize_for(&bgra, w as usize, h as usize, lang.as_deref())
             .map(|words| crate::ocr::layout(&words, crate::ocr::LayoutMode::Words));
-        post_result(hwnd, source, lines, started.elapsed().as_millis());
+        post_result(hwnd, source, lines, Vec::new(), started.elapsed().as_millis());
     });
 }
 
@@ -883,6 +889,26 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
             FillRect(dc, &r, gb);
         }
         DeleteObject(gb);
+    }
+
+    // stretches the engine was unsure about get a tinted cell background: amber for "check this",
+    // red for "probably wrong"
+    if st.source == Some(Source::Accurate) || !st.marks.is_empty() {
+        let (amber, red) = (CreateSolidBrush(rgb(0x5C, 0x46, 0x10)), CreateSolidBrush(rgb(0x6E, 0x22, 0x2A)));
+        for (i, _) in body.iter().enumerate() {
+            let Some(marks) = st.marks.get(start + i) else { continue };
+            for &(c0, c1, score) in marks {
+                let r = RECT {
+                    left: x + 14 + c0 as i32 * cell_w,
+                    top: top + i as i32 * line_h,
+                    right: x + 14 + c1 as i32 * cell_w,
+                    bottom: top + (i as i32 + 1) * line_h,
+                };
+                FillRect(dc, &r, if score < 0.75 { red } else { amber });
+            }
+        }
+        DeleteObject(amber);
+        DeleteObject(red);
     }
 
     SetBkMode(dc, TRANSPARENT as i32);

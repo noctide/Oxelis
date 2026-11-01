@@ -66,6 +66,7 @@ pub fn recognize(bgra: &[u8], w: usize, h: usize, lang: Option<&str>) -> Result<
                 y: r.Y * scale,
                 w: r.Width * scale,
                 h: r.Height * scale,
+                score: 1.0,
             });
         }
     }

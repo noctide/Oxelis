@@ -110,7 +110,7 @@ fn main() {
             })
             .collect();
         if std::env::var("PPOCR_LAYOUT").is_ok() {
-            let words: Vec<ocr::Word> = boxes.iter().map(|b| ocr::Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h }).collect();
+            let words: Vec<ocr::Word> = boxes.iter().map(|b| ocr::Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h, score: b.score }).collect();
             eprintln!("--- layout of {path}");
             for l in ocr::layout(&words, ocr::LayoutMode::Lines) {
                 eprintln!("|{l}");

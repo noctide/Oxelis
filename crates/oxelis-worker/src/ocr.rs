@@ -22,6 +22,8 @@ pub struct Word {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// How sure the engine is about the text (0..1); engines that do not say report 1.
+    pub score: f32,
 }
 
 /// Display width in character cells: CJK / fullwidth characters take two.
@@ -240,6 +242,8 @@ fn merge_interleaved(rows: Vec<Vec<Word>>, typ: f32) -> Vec<Vec<Word>> {
             let gap = if ra >= pb { ra - pb } else if pa >= rb { pa - rb } else { f32::NEG_INFINITY };
             if gap >= 2.5 * typ && (center_of(&row) - anchor_center).abs() <= 0.85 * typ {
                 prev.extend(row);
+                // the row's words must stay in reading order, whichever of the two came first
+                prev.sort_by(|a, b| a.x.total_cmp(&b.x));
                 continue;
             }
         }
@@ -322,11 +326,23 @@ fn anchors(rows: &[Vec<Word>], cw: f32, mode: LayoutMode) -> Vec<Vec<Anchor>> {
         .collect()
 }
 
+/// A stretch of a line the engine was not sure about: first cell, end cell (exclusive), score.
+pub type Mark = (usize, usize, f32);
+
+/// Scores below this are shown as uncertain.
+pub const DOUBTFUL: f32 = 0.93;
+
 /// Rebuilds the text with the original indentation, column gaps and block separation.
 pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
+    layout_marked(words, mode).0
+}
+
+/// Like `layout`, and says per line which stretches (in character cells) were read with a score
+/// below `DOUBTFUL`, so the display can colour them.
+pub fn layout_marked(words: &[Word], mode: LayoutMode) -> (Vec<String>, Vec<Vec<Mark>>) {
     let rows = rows(words, mode);
     if rows.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     // average character width, from words long enough to be representative
     let mut per_char: Vec<f32> =
@@ -366,13 +382,16 @@ pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
     let pitch = Some(pitch);
 
     let mut out: Vec<String> = Vec::new();
+    let mut marks: Vec<Vec<Mark>> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         if let (Some(pitch), true) = (pitch, i > 0) {
             // a gap of about two pitches or more means a separate block: keep one blank line
             if centers[i] - centers[i - 1] >= 1.8 * pitch {
                 out.push(String::new());
+                marks.push(Vec::new());
             }
         }
+        let mut line_marks: Vec<Mark> = Vec::new();
         let mut line = String::new();
         let mut prev_end: Option<f32> = None;
         for (w, anchor) in row.iter().zip(&grid[i]) {
@@ -398,12 +417,17 @@ pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
                     line.extend(std::iter::repeat_n(' ', col - used));
                 }
             }
+            let start = cells(&line);
             line.push_str(text);
+            if w.score < DOUBTFUL && text != ICON.to_string() {
+                line_marks.push((start, cells(&line), w.score));
+            }
             prev_end = Some(w.x + w.w);
         }
         out.push(line);
+        marks.push(line_marks);
     }
-    out
+    (out, marks)
 }
 
 fn overlaps(a: &Word, b: &Word) -> bool {
@@ -470,7 +494,7 @@ mod tests {
 
     fn word(text: &str, x: f32, y: f32) -> Word {
         // 10 px per character, 20 px tall
-        Word { text: text.to_string(), x, y, w: 10.0 * text.chars().count() as f32, h: 20.0 }
+        Word { text: text.to_string(), x, y, w: 10.0 * text.chars().count() as f32, h: 20.0, score: 1.0 }
     }
 
     #[test]
@@ -572,7 +596,7 @@ mod tests {
 
     /// Engines emit punctuation as very small boxes whose centers sit low in the line.
     fn tiny(text: &str, x: f32, y: f32) -> Word {
-        Word { text: text.to_string(), x, y, w: 5.0, h: 6.0 }
+        Word { text: text.to_string(), x, y, w: 5.0, h: 6.0, score: 1.0 }
     }
 
     #[test]
@@ -605,7 +629,7 @@ mod tests {
     }
 
     fn cjk(text: &str, x: f32, y: f32) -> Word {
-        Word { text: text.to_string(), x, y, w: 16.0 * text.chars().count() as f32, h: 20.0 }
+        Word { text: text.to_string(), x, y, w: 16.0 * text.chars().count() as f32, h: 20.0, score: 1.0 }
     }
 
     #[test]
@@ -633,7 +657,7 @@ mod tests {
     fn english_text_ignores_the_chinese_engines_garbage() {
         let en = [word("achieves", 0.0, 0.0), word("4.6%", 100.0, 0.0)];
         // the Chinese engine misreads "4.6%" as a stray CJK character on the same spot
-        let zh = [Word { text: "毛".into(), x: 100.0, y: 0.0, w: 16.0, h: 20.0 }];
+        let zh = [Word { text: "毛".into(), x: 100.0, y: 0.0, w: 16.0, h: 20.0, score: 1.0 }];
         assert_eq!(merge_languages(en.to_vec(), zh.to_vec()), en.to_vec());
     }
 
@@ -673,6 +697,7 @@ mod tests {
                     y: w["y"].as_f64().unwrap() as f32,
                     w: w["w"].as_f64().unwrap() as f32,
                     h: w["h"].as_f64().unwrap() as f32,
+                    score: 1.0,
                 });
             }
         }
@@ -692,6 +717,7 @@ mod tests {
                 y: b["y"].as_f64().unwrap() as f32,
                 w: b["w"].as_f64().unwrap() as f32,
                 h: b["h"].as_f64().unwrap() as f32,
+                score: 1.0,
             })
             .collect()
     }
@@ -747,6 +773,30 @@ mod tests {
         assert_eq!(line_of("Print"), line_of("together"));
         assert_eq!(line_of("Search this tab"), line_of("Crop pinned"));
         assert!(out.len() <= 8, "{} lines:\n{}", out.len(), out.join("\n"));
+    }
+
+    #[test]
+    fn a_merged_row_keeps_left_to_right_order_whichever_row_came_first() {
+        // the menu item (right) is a little higher than the paragraph line (left): it is the first row
+        let w = vec![line("Cast, save, and share", 500.0, 0.0, 150.0, 18.0), line("second line of the bullet", 0.0, 10.0, 300.0, 18.0)];
+        let out = layout(&w, LayoutMode::Lines);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].find("second").unwrap() < out[0].find("Cast").unwrap(), "{out:?}");
+    }
+
+    #[test]
+    fn doubtful_words_are_marked_by_cell_range() {
+        let mut sure = line("var x = 1;", 0.0, 0.0, 100.0, 20.0);
+        let mut unsure = line("renderTarget", 200.0, 0.0, 120.0, 20.0);
+        sure.score = 0.99;
+        unsure.score = 0.7;
+        let (lines, marks) = layout_marked(&[sure, unsure], LayoutMode::Lines);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].len(), 1);
+        let (c0, c1, score) = marks[0][0];
+        assert_eq!(&lines[0][c0..c1], "renderTarget");
+        assert_eq!(score, 0.7);
     }
 
     #[test]
@@ -817,7 +867,7 @@ mod tests {
     // --- whole-line engines (PP-OCR) ---------------------------------------------------------
 
     fn line(text: &str, x: f32, y: f32, w: f32, h: f32) -> Word {
-        Word { text: text.to_string(), x, y, w, h }
+        Word { text: text.to_string(), x, y, w, h, score: 1.0 }
     }
 
     #[test]
