@@ -169,6 +169,8 @@ struct State {
     scroll: usize,
     /// How many lines the panel could show when it was last drawn.
     visible: Cell<usize>,
+    /// Width of one character cell of the panel font, as measured when it was last drawn.
+    cell_w: Cell<i32>,
 }
 
 thread_local! {
@@ -297,6 +299,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             notice: None,
             scroll: 0,
             visible: Cell::new(1),
+            cell_w: Cell::new(9),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
@@ -738,10 +741,12 @@ unsafe fn start_translation(hwnd: HWND) {
         st.translating = true;
         st.translation = None;
         st.notice = Some("翻译中…");
-        Some(Some(lines))
+        // the room the screen leaves for the translation panel, in character cells
+        let max_cells = ((st.width - 60) / st.cell_w.get().max(6)).max(40) as usize;
+        Some(Some((lines, max_cells)))
     });
-    if let Some(Some(lines)) = job {
-        super::translate::spawn(hwnd as isize, lines);
+    if let Some(Some((lines, max_cells))) = job {
+        super::translate::spawn(hwnd as isize, lines, max_cells);
     }
     InvalidateRect(hwnd, null(), 0);
 }
@@ -974,6 +979,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     };
     // the panel is a grid: every character sits in a cell of this width, a CJK character in two
     let cell_w = text_size(dc, "M").0.max(6);
+    st.cell_w.set(cell_w);
     let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
     SelectObject(dc, st.font);
     let hint = format!("{tag}{hint}");

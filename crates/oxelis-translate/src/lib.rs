@@ -17,7 +17,7 @@ pub mod render;
 pub mod text;
 
 pub use blocks::{split, Block};
-pub use engines::{EchoEngine, EdgeEngine, FallbackEngine, GoogleEngine, Http};
+pub use engines::{EchoEngine, EdgeEngine, FallbackEngine, GoogleEngine, Http, MyMemoryEngine};
 pub use render::side_by_side;
 
 /// Anything that went wrong while translating, as text for the user.
@@ -43,8 +43,9 @@ pub trait Engine {
 }
 
 /// Translates the translatable blocks of `lines` with `engine` and renders the result as a grid
-/// of its own (one string per row) that lines up with the original.
-pub fn translate_lines(lines: &[String], target: &str, engine: &mut dyn Engine) -> Result<Vec<String>, Error> {
+/// of its own (one string per row) that lines up with the original. No line is wider than
+/// `max_width` cells (the room the display has).
+pub fn translate_lines(lines: &[String], target: &str, engine: &mut dyn Engine, max_width: usize) -> Result<Vec<String>, Error> {
     let blocks = split(lines, target);
     let wanted: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].translate).collect();
     let texts: Vec<String> = wanted.iter().map(|&i| blocks[i].text.clone()).collect();
@@ -56,5 +57,5 @@ pub fn translate_lines(lines: &[String], target: &str, engine: &mut dyn Engine) 
     for (i, t) in wanted.into_iter().zip(done) {
         translations[i] = Some(t);
     }
-    Ok(side_by_side(lines, &blocks, &translations))
+    Ok(side_by_side(lines, &blocks, &translations, max_width))
 }

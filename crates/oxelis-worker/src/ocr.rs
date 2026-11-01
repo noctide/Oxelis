@@ -861,7 +861,7 @@ mod tests {
             let mut words = ppocr_words(name);
             mark_icons(&mut words);
             let lines = layout(&words, LayoutMode::Lines);
-            let out = translate_lines(&lines, "zh-CN", &mut EchoEngine).unwrap();
+            let out = translate_lines(&lines, "zh-CN", &mut EchoEngine, 200).unwrap();
             if std::env::var_os("OXELIS_DEBUG_BLOCKS").is_some() {
                 for b in oxelis_translate::split(&lines, "zh-CN") {
                     println!("  block line {} x{} col {} translate={} {:?}", b.first_line, b.lines, b.col, b.translate, b.text.chars().take(60).collect::<String>());
@@ -874,7 +874,7 @@ mod tests {
         let mut words = ppocr_words("user_wide3");
         mark_icons(&mut words);
         let lines = layout(&words, LayoutMode::Lines);
-        let out = translate_lines(&lines, "zh-CN", &mut EchoEngine).unwrap();
+        let out = translate_lines(&lines, "zh-CN", &mut EchoEngine, 200).unwrap();
         let row = |s: &str| out.iter().position(|r| r.contains(s)).unwrap_or_else(|| panic!("{s} missing:\n{}", out.join("\n")));
         assert_eq!(row("Search this tab"), lines.iter().position(|l| l.contains("Search this tab")).unwrap());
         // the Chinese half of the bilingual bullets is not translated again

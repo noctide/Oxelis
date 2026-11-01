@@ -181,7 +181,17 @@ impl<H: Http + Sync> GoogleEngine<H> {
 /// Cuts `text` into pieces whose percent-encoded form is at most `max` long, preferably after a
 /// sentence end, else at a space.
 pub fn chunk_text(text: &str, max: usize) -> Vec<String> {
-    if url_encode(text).len() <= max {
+    chunk_with(text, max, &|c| url_encode(c.encode_utf8(&mut [0u8; 4])).len())
+}
+
+/// The same, with the limit counted in bytes of the text itself.
+pub fn chunk_text_bytes(text: &str, max: usize) -> Vec<String> {
+    chunk_with(text, max, &|c| c.len_utf8())
+}
+
+fn chunk_with(text: &str, max: usize, size_of_char: &dyn Fn(char) -> usize) -> Vec<String> {
+    let total: usize = text.chars().map(size_of_char).sum();
+    if total <= max {
         return vec![text.to_string()];
     }
     let mut pieces = Vec::new();
@@ -189,17 +199,17 @@ pub fn chunk_text(text: &str, max: usize) -> Vec<String> {
     let mut cur_len = 0usize;
     let mut last_break: Option<usize> = None; // byte index in `cur` after which a cut is nice
     for c in text.chars() {
-        let enc = url_encode(c.encode_utf8(&mut [0u8; 4])).len();
-        if cur_len + enc > max {
+        let size = size_of_char(c);
+        if cur_len + size > max {
             let cut = last_break.unwrap_or(cur.len());
             let rest = cur.split_off(cut);
             pieces.push(cur.trim().to_string());
             cur = rest.trim_start().to_string();
-            cur_len = url_encode(&cur).len();
+            cur_len = cur.chars().map(size_of_char).sum();
             last_break = None;
         }
         cur.push(c);
-        cur_len += enc;
+        cur_len += size;
         if matches!(c, '.' | '。' | '!' | '?' | '！' | '？' | ';' | '；') || c == ' ' && last_break.is_none() {
             last_break = Some(cur.len());
         }
@@ -239,6 +249,57 @@ impl<H: Http + Sync> Engine for GoogleEngine<H> {
             }
         }
         Ok(out)
+    }
+}
+
+/// MyMemory, a free translation memory with a documented public API (no key; about 5000 characters
+/// a day per address). Quality is below the big engines; it is the fallback for when those are not
+/// reachable.
+pub struct MyMemoryEngine<H: Http + Sync> {
+    http: H,
+}
+
+/// The service takes at most 500 bytes of text per request.
+const MYMEMORY_MAX_BYTES: usize = 450;
+
+impl<H: Http + Sync> MyMemoryEngine<H> {
+    pub fn new(http: H) -> Self {
+        Self { http }
+    }
+
+    fn one(&self, text: &str, from: Option<&str>, to: &str) -> Result<String, Error> {
+        let mut out = String::new();
+        for piece in chunk_text_bytes(text, MYMEMORY_MAX_BYTES) {
+            let url = format!(
+                "https://api.mymemory.translated.net/get?q={}&langpair={}%7C{}",
+                url_encode(&piece),
+                from.unwrap_or("Autodetect"),
+                to
+            );
+            let answer = self.http.request("GET", &url, &[], None).map_err(|e| Error(format!("translation request: {e}")))?;
+            let v: Value = serde_json::from_slice(&answer).map_err(|e| Error(format!("translation answer: {e}")))?;
+            let status = v["responseStatus"].as_i64().or_else(|| v["responseStatus"].as_str().and_then(|s| s.parse().ok())).unwrap_or(200);
+            let text = v["responseData"]["translatedText"].as_str().unwrap_or("");
+            if status != 200 || text.is_empty() {
+                let why = v["responseDetails"].as_str().filter(|s| !s.is_empty()).unwrap_or(text);
+                return Err(Error(format!("mymemory: {status} {why}")));
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(text);
+        }
+        Ok(out)
+    }
+}
+
+impl<H: Http + Sync> Engine for MyMemoryEngine<H> {
+    fn name(&self) -> &str {
+        "mymemory"
+    }
+
+    fn translate(&mut self, texts: &[String], from: Option<&str>, to: &str) -> Result<Vec<String>, Error> {
+        texts.iter().map(|t| self.one(t, from, to)).collect()
     }
 }
 
@@ -390,6 +451,29 @@ mod tests {
         assert_eq!(chunk_text("short", 1800), vec!["short"]);
         // a long run without any break is still cut
         assert!(chunk_text(&"x".repeat(4000), 1800).len() >= 3);
+    }
+
+    #[test]
+    fn mymemory_reads_the_text_and_reports_quota_errors() {
+        let fake = Fake::new(vec![("https://api.mymemory.translated.net/", Ok(r#"{"responseData":{"translatedText":"你好"},"responseStatus":200}"#.as_bytes().to_vec()))]);
+        let mut m = MyMemoryEngine::new(&fake);
+        assert_eq!(m.translate(&["Hello".to_string()], None, "zh-CN").unwrap(), vec!["你好"]);
+        assert!(fake.seen.lock().unwrap()[0].1.contains("langpair=Autodetect%7Czh-CN"));
+        let quota = Fake::new(vec![(
+            "https://api.mymemory.translated.net/",
+            Ok(r#"{"responseData":{"translatedText":"MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY."},"responseStatus":429,"responseDetails":"MYMEMORY WARNING"}"#.as_bytes().to_vec()),
+        )]);
+        let err = MyMemoryEngine::new(&quota).translate(&["Hello".to_string()], None, "zh-CN").unwrap_err();
+        assert!(err.0.contains("429"), "{err}");
+    }
+
+    #[test]
+    fn byte_limited_chunks_never_exceed_the_limit() {
+        let text = "A sentence that is a little long. ".repeat(40);
+        let pieces = chunk_text_bytes(&text, 450);
+        assert!(pieces.len() >= 3 && pieces.iter().all(|p| p.len() <= 450));
+        let zh = "这是一个很长的句子。".repeat(60);
+        assert!(chunk_text_bytes(&zh, 450).iter().all(|p| p.len() <= 450));
     }
 
     struct Failing(&'static str);

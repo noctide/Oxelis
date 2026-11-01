@@ -85,7 +85,7 @@ fn put(row: &mut String, col: usize, text: &str) {
 /// Lays the translations out. `translations[i]` belongs to `blocks[i]`; `None` leaves the block
 /// untranslated (nothing is drawn for it). Rows are pushed down when a block would land on
 /// another one.
-pub fn side_by_side(lines: &[String], blocks: &[Block], translations: &[Option<String>]) -> Vec<String> {
+pub fn side_by_side(lines: &[String], blocks: &[Block], translations: &[Option<String>], max_width: usize) -> Vec<String> {
     // code stays, everything else starts blank
     let mut rows: Vec<String> = lines.iter().map(|l| if is_code_line(l) { l.clone() } else { String::new() }).collect();
     let mut taken: Vec<Vec<(usize, usize)>> = vec![Vec::new(); rows.len()];
@@ -93,7 +93,8 @@ pub fn side_by_side(lines: &[String], blocks: &[Block], translations: &[Option<S
         let Some(t) = t else { continue };
         // a one-line item (a menu entry) may become longer than it was; a paragraph keeps its shape
         let width = if b.lines == 1 { (b.width * 2).max(16) } else { b.width.max(12) };
-        let body = wrap(t, width);
+        // and never wider than the display has room for
+        let body = wrap(t, width.min(max_width.saturating_sub(cells(&b.prefix)).max(16)));
         if body.is_empty() {
             continue;
         }
@@ -105,8 +106,9 @@ pub fn side_by_side(lines: &[String], blocks: &[Block], translations: &[Option<S
             p
         };
         // the cells it needs, per line
-        let from = b.col.saturating_sub(cells(&b.prefix));
         let span: Vec<usize> = first.iter().map(|t| cells(t)).collect();
+        // a block near the right edge moves left far enough to stay on the display
+        let from = b.col.saturating_sub(cells(&b.prefix)).min(max_width.saturating_sub(span.iter().copied().max().unwrap_or(0)));
         // find the first start row where every row of the block is free
         let mut start = b.first_line;
         'search: loop {
@@ -157,6 +159,26 @@ mod tests {
     }
 
     #[test]
+    fn translations_are_never_wider_than_the_room_the_display_has() {
+        // a three-line block 120 cells wide whose translation is long
+        let lines: Vec<String> = (0..3).map(|i| format!("{}{}", "word ".repeat(23), i)).collect();
+        let blocks = split(&lines, "zh-CN");
+        let long = "alpha beta gamma delta ".repeat(40);
+        let out = side_by_side(&lines, &blocks, &[Some(long)], 60);
+        assert!(out.iter().all(|r| cells(r) <= 60), "{:?}", out.iter().map(|r| cells(r)).collect::<Vec<_>>());
+        assert!(out.len() > 3);
+    }
+
+    #[test]
+    fn a_block_near_the_right_edge_moves_left_to_stay_on_the_display() {
+        let lines: Vec<String> = vec![format!("{}Search this tab with Search Mode", " ".repeat(50))];
+        let blocks = split(&lines, "zh-CN");
+        let out = side_by_side(&lines, &blocks, &[Some("Search this tab with Search Mode, translated".to_string())], 60);
+        assert!(out.iter().all(|r| cells(r) <= 60), "{out:?}");
+        assert!(out.iter().any(|r| r.contains("Google")));
+    }
+
+    #[test]
     fn a_word_wider_than_the_line_is_cut() {
         let w = wrap("abcdefghijklmnopqrstuvwxyz", 10);
         assert_eq!(w.concat(), "abcdefghijklmnopqrstuvwxyz");
@@ -168,7 +190,7 @@ mod tests {
         let lines: Vec<String> = vec!["New tab".into(), "New window".into(), "Downloads".into()];
         let blocks = split(&lines, "zh-CN");
         let t: Vec<Option<String>> = vec![Some("新建标签页".into()), Some("新建窗口".into()), Some("下载内容".into())];
-        let out = side_by_side(&lines, &blocks, &t);
+        let out = side_by_side(&lines, &blocks, &t, 200);
         assert_eq!(out, vec!["新建标签页", "新建窗口", "下载内容"]);
     }
 
@@ -178,7 +200,7 @@ mod tests {
         let blocks = split(&lines, "zh-CN");
         assert_eq!(blocks.len(), 2);
         let t = vec![Some("固定窗口".to_string()), Some("打印...".to_string())];
-        let out = side_by_side(&lines, &blocks, &t);
+        let out = side_by_side(&lines, &blocks, &t, 200);
         assert_eq!(out.len(), 1);
         assert!(out[0].starts_with("    固定窗口"), "{:?}", out[0]);
         assert_eq!(out[0].find("打印").map(|i| cells(&out[0][..i])), Some(32));
@@ -189,7 +211,7 @@ mod tests {
         let lines: Vec<String> = vec!["var ring = new D2D1_ELLIPSE; // Hollow reach band".into(), "{".into()];
         let blocks = split(&lines, "zh-CN");
         assert_eq!(blocks.len(), 1);
-        let out = side_by_side(&lines, &blocks, &[Some("空心触及带".to_string())]);
+        let out = side_by_side(&lines, &blocks, &[Some("空心触及带".to_string())], 200);
         assert_eq!(out, vec!["var ring = new D2D1_ELLIPSE; // 空心触及带", "{"]);
     }
 
@@ -198,7 +220,7 @@ mod tests {
         let lines: Vec<String> = vec!["Short".into(), "Next one".into()];
         let blocks = split(&lines, "zh-CN");
         let long = "这是一段很长很长的译文，它需要好几行才能显示完整，而原文只有一行".to_string();
-        let out = side_by_side(&lines, &blocks, &[Some(long), Some("下一个".to_string())]);
+        let out = side_by_side(&lines, &blocks, &[Some(long), Some("下一个".to_string())], 200);
         // the first block took more than one row; the second one is below it, not over it
         assert!(out.len() >= 3, "{out:?}");
         assert!(out.iter().any(|r| r.contains("下一个")));
