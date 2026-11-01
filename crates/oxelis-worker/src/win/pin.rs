@@ -1,12 +1,17 @@
 //! A pinned picture (docs/design.md 31.1, "钉图"): a borderless window that stays on top of
-//! everything, showing the selection where it was. One small process per pin. Drag to move, wheel
-//! to zoom, Ctrl+C to copy, Esc / right click / double click to close.
+//! everything, showing the selection where it was. Drag to move, wheel to zoom, Ctrl+C to copy,
+//! Esc / right click / double click to close.
+//!
+//! All pins live in one process: the first `--pin` becomes the host (a hidden window that receives
+//! the file names of further pins with `WM_COPYDATA`) and ends when its last pin is closed. Later
+//! `--pin` runs only hand their file over and exit, so ten pins cost one process, not ten.
 //!
 //! The picture arrives in a temporary file: `OXPIN1`, width and height as little-endian u32, then
 //! the BGRA pixels. The pin reads it and deletes it.
 
 use super::clip::copy_image;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -14,10 +19,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, FrameRect, CreateSolidBrush, DeleteObject, SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, VK_CONTROL, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, LoadCursorW, PostQuitMessage,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, HWND_MESSAGE, WM_COPYDATA, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, LoadCursorW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetWindowPos, ShowWindow, TranslateMessage, HTCAPTION, IDC_SIZEALL, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
     WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, CS_DBLCLKS,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -36,8 +42,15 @@ struct Pin {
 }
 
 thread_local! {
-    static PIN: RefCell<Option<Pin>> = const { RefCell::new(None) };
+    /// The pins of this process, by window.
+    static PINS: RefCell<HashMap<isize, Pin>> = RefCell::new(HashMap::new());
 }
+
+const PIN_CLASS: &str = "OxelisPin";
+const HOST_CLASS: &str = "OxelisPinHost";
+/// `dwData` of the `WM_COPYDATA` that carries a pin: "file\nx\ny".
+const COPY_PIN: usize = 0x5049_4E31;
+
 
 /// Reads the hand-over file written by the overlay.
 pub fn read(path: &Path) -> Result<(i32, i32, Vec<u8>), String> {
@@ -68,8 +81,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
-            PIN.with(|p| {
-                if let Some(pin) = p.borrow().as_ref() {
+            PINS.with(|p| {
+                if let Some(pin) = p.borrow().get(&(hwnd as isize)) {
                     let mut rc: RECT = std::mem::zeroed();
                     windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
                     let mut bmi: BITMAPINFO = std::mem::zeroed();
@@ -104,8 +117,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             let notches = (((wparam >> 16) & 0xFFFF) as u16 as i16 as i32) as f32 / 120.0;
-            PIN.with(|p| {
-                if let Some(pin) = p.borrow_mut().as_mut() {
+            PINS.with(|p| {
+                if let Some(pin) = p.borrow_mut().get_mut(&(hwnd as isize)) {
                     let old = pin.scale;
                     pin.scale = (pin.scale * 1.1f32.powf(notches)).clamp(0.1, 6.0);
                     // zoom about the point under the mouse
@@ -126,8 +139,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if wparam as u16 == VK_ESCAPE {
                 DestroyWindow(hwnd);
             } else if wparam as u8 == b'C' && GetKeyState(VK_CONTROL as i32) < 0 {
-                PIN.with(|p| {
-                    if let Some(pin) = p.borrow().as_ref() {
+                PINS.with(|p| {
+                    if let Some(pin) = p.borrow().get(&(hwnd as isize)) {
                         copy_image(hwnd, &pin.bgra, pin.w, pin.h);
                     }
                 });
@@ -139,34 +152,86 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            // the host ends with its last pin
+            let left = PINS.with(|p| {
+                let mut p = p.borrow_mut();
+                p.remove(&(hwnd as isize));
+                p.len()
+            });
+            if left == 0 {
+                PostQuitMessage(0);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-/// Shows the picture of `file` at screen position (x, y) until the pin is closed.
-pub fn run(file: &Path, x: i32, y: i32) -> Result<(), String> {
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_COPYDATA && lparam != 0 {
+        let cd = &*(lparam as *const COPYDATASTRUCT);
+        if cd.dwData == COPY_PIN && !cd.lpData.is_null() && cd.cbData < 4096 {
+            let text = String::from_utf8_lossy(std::slice::from_raw_parts(cd.lpData as *const u8, cd.cbData as usize)).to_string();
+            match crate::pinreq::parse_request(&text, &std::env::temp_dir()) {
+                Some((file, x, y)) => {
+                    if let Err(e) = open_pin(&file, x, y) {
+                        eprintln!("pin: {e}");
+                    }
+                }
+                None => eprintln!("pin: refused a request that is not a pin file of ours"),
+            }
+        }
+        return 1;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Creates one pin window from a hand-over file (and deletes the file).
+unsafe fn open_pin(file: &Path, x: i32, y: i32) -> Result<(), String> {
     let (w, h, bgra) = read(file)?;
     let _ = std::fs::remove_file(file);
-    PIN.with(|p| *p.borrow_mut() = Some(Pin { w, h, bgra, scale: 1.0 }));
-    // SAFETY: plain Win32 window creation and message loop on this thread
+    let hinst = GetModuleHandleW(null());
+    let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wide(PIN_CLASS).as_ptr(), wide("Oxelis pin").as_ptr(), WS_POPUP, x, y, w, h, null_mut(), null_mut(), hinst, null());
+    if hwnd.is_null() {
+        return Err("cannot create the pin window".into());
+    }
+    PINS.with(|p| p.borrow_mut().insert(hwnd as isize, Pin { w, h, bgra, scale: 1.0 }));
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Ok(())
+}
+
+/// Shows the picture of `file` at screen position (x, y): in the running pin host if there is one,
+/// otherwise this process becomes the host and stays until the last pin is closed.
+pub fn run(file: &Path, x: i32, y: i32) -> Result<(), String> {
+    // SAFETY: plain Win32 calls on this thread; the COPYDATA buffer outlives the (synchronous) send
     unsafe {
+        let host = FindWindowExW(HWND_MESSAGE, null_mut(), wide(HOST_CLASS).as_ptr(), null());
+        if !host.is_null() {
+            let text = format!("{}\n{x}\n{y}", file.display());
+            let cd = COPYDATASTRUCT { dwData: COPY_PIN, cbData: text.len() as u32, lpData: text.as_ptr() as *mut _ };
+            if SendMessageW(host, WM_COPYDATA, 0, &cd as *const _ as LPARAM) != 0 {
+                return Ok(());
+            }
+            // the host did not take it (it was closing): fall through and become the host
+        }
         let hinst = GetModuleHandleW(null());
-        let class = wide("OxelisPin");
+        let pin_class = wide(PIN_CLASS);
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinst;
-        wc.lpszClassName = class.as_ptr();
+        wc.lpszClassName = pin_class.as_ptr();
         wc.hCursor = LoadCursorW(null_mut(), IDC_SIZEALL);
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class.as_ptr(), wide("Oxelis pin").as_ptr(), WS_POPUP, x, y, w, h, null_mut(), null_mut(), hinst, null());
-        if hwnd.is_null() {
-            return Err("cannot create the pin window".into());
-        }
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let host_class = wide(HOST_CLASS);
+        let mut hc: WNDCLASSW = std::mem::zeroed();
+        hc.lpfnWndProc = Some(host_proc);
+        hc.hInstance = hinst;
+        hc.lpszClassName = host_class.as_ptr();
+        RegisterClassW(&hc);
+        // a message-only window: invisible, found by class name
+        CreateWindowExW(0, host_class.as_ptr(), wide("Oxelis pin host").as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), hinst, null());
+        open_pin(file, x, y)?;
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

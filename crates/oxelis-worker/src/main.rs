@@ -30,6 +30,8 @@ mod toolbar;
 mod uiext;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mcp;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pinreq;
 
 #[cfg(windows)]
 mod win;

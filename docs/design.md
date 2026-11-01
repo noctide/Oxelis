@@ -1273,6 +1273,10 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 - **接入**：Claude Desktop 的 `claude_desktop_config.json`：`{"mcpServers":{"oxelis":{"command":"C:\\路径\\oxelis-host.exe"}}}`。
 - **限制**：每次调用单独启动 worker，加载 PP-OCR 约 1 秒；用 Windows OCR 时更快。AI 看到的是屏幕上此刻的内容，用户应只在需要时启用插件。Windows 上未实机验证，也没有拿真实的 AI 客户端试过。
 
+### 30.15 钉图合并为一个进程
+
+之前每个钉图是一个独立进程。现在第一个 `--pin` 成为"钉图宿主"（隐藏的消息窗口，类名 `OxelisPinHost`），之后的 `--pin` 用 `WM_COPYDATA` 把临时文件名和位置交给它就退出；宿主在最后一个钉图关闭时结束。宿主只接受临时目录里 `oxelis-pin-*.raw` 的文件（`pinreq.rs`，有测试），并且文件头必须是 `OXPIN1` 才会读取和删除。两个进程恰好同时启动时可能各成一个宿主，无害。Windows 上未实机验证。
+
 ## 31. 截屏编辑器的布局与功能（用户给定）
 
 ### 31.1 流程
