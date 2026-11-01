@@ -83,6 +83,8 @@ pub struct Config {
     pub rec_min_width: usize,
     pub rec_batch: usize,
     pub threads: usize,
+    /// Recognizer sessions run side by side (the threads are shared between them).
+    pub rec_workers: usize,
     /// ONNX Runtime's CPU memory pool. It makes repeated runs faster but keeps freed memory around;
     /// here the process is short-lived, so turning it off lowers the peak.
     pub arena: bool,
@@ -95,7 +97,7 @@ impl Default for Config {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4));
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.12, retry_below: 0.97, fix_slashes: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.12, retry_below: 0.97, fix_slashes: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, rec_workers: std::env::var("OXELIS_REC_WORKERS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(1), arena: false }
     }
 }
 
@@ -114,6 +116,8 @@ pub struct Engine {
     _env: ort::environment::Environment,
     det: Session,
     rec: Session,
+    /// More recognizer sessions on the same model, for running batches at the same time.
+    rec_extra: Vec<Session>,
     chars: Vec<String>,
     cfg: Config,
     rejected: Vec<(f32, f32, f32, f32, String, f32)>,
@@ -127,10 +131,10 @@ impl Engine {
             .with_name("oxelis")
             .build()
             .map_err(err("cannot start ONNX Runtime"))?;
-        let load = |path: &Path| -> Result<Session, Error> {
+        let load = |path: &Path, threads: usize| -> Result<Session, Error> {
             let ctx = |e: String| Error(format!("cannot load model {}: {e}", path.display()));
             let mut builder = Session::builder(&env).map_err(|e| ctx(e.to_string()))?;
-            builder = builder.with_intra_threads(cfg.threads).map_err(|e| ctx(e.to_string()))?;
+            builder = builder.with_intra_threads(threads).map_err(|e| ctx(e.to_string()))?;
             // the input size changes with every image: planning memory for one fixed shape only costs time
             builder = builder.with_memory_pattern(false).map_err(|e| ctx(e.to_string()))?;
             builder = builder
@@ -138,11 +142,14 @@ impl Engine {
                 .map_err(|e| ctx(e.to_string()))?;
             builder.commit_from_file(path).map_err(|e| ctx(e.to_string()))
         };
-        let det = load(&models.det)?;
-        let rec = load(&models.rec)?;
+        let det = load(&models.det, cfg.threads)?;
+        let workers = cfg.rec_workers.max(1);
+        let per_session = (cfg.threads / workers).max(1);
+        let rec = load(&models.rec, per_session)?;
+        let rec_extra = (1..workers).map(|_| load(&models.rec, per_session)).collect::<Result<Vec<_>, _>>()?;
         let dict = std::fs::read_to_string(&models.dict)
             .map_err(|e| Error(format!("cannot read {}: {e}", models.dict.display())))?;
-        Ok(Self { last: Timings::default(), _env: env, det, rec, chars: rec::load_chars(&dict), cfg, rejected: Vec::new() })
+        Ok(Self { last: Timings::default(), _env: env, det, rec, rec_extra, chars: rec::load_chars(&dict), cfg, rejected: Vec::new() })
     }
 
     /// Runs both models once on dummy data so the first real image does not pay for ONNX Runtime's
@@ -457,38 +464,91 @@ impl Engine {
     }
 
     /// Recognizes already cut-out BGRA crops; results are in the order of `crops`.
+    ///
+    /// With several recognizer sessions (`Config::rec_workers`) the batches are spread over them
+    /// and run at the same time: a single session does not use many cores well, because every
+    /// run is a few small matrices.
     fn recognize_crops(&mut self, crops: &[(Vec<u8>, usize, usize)]) -> Result<Vec<(String, f32)>, Error> {
         let ratios: Vec<f32> = crops.iter().map(|(_, cw, ch)| *cw as f32 / *ch as f32).collect();
         let mut results: Vec<(String, f32)> = vec![(String::new(), 0.0); crops.len()];
-        let classes = self.chars.len();
+        let mut batches = rec::plan_batches(&ratios, self.cfg.rec_height, self.cfg.rec_min_width, self.cfg.rec_batch);
+        let height = self.cfg.rec_height;
+        let chars = &self.chars;
 
-        for batch in rec::plan_batches(&ratios, self.cfg.rec_height, self.cfg.rec_min_width, self.cfg.rec_batch) {
-            let refs: Vec<rec::Crop> = batch
-                .indices
-                .iter()
-                .map(|&i| rec::Crop { bgra: &crops[i].0, w: crops[i].1, h: crops[i].2 })
-                .collect();
-            let data = rec::fill_batch(&refs, self.cfg.rec_height, batch.width);
-            let arr = Array4::from_shape_vec((batch.indices.len(), 3, self.cfg.rec_height, batch.width), data)
-                .map_err(err("recognizer input"))?;
-            let outputs = self
-                .rec
-                .run(ort::inputs![TensorRef::from_array_view(&arr).map_err(err("recognizer input"))?])
-                .map_err(err("recognizer"))?;
-            let out = outputs[0].try_extract_array::<f32>().map_err(err("recognizer output"))?;
-            let shape = out.shape().to_vec();
-            if shape.len() != 3 || shape[2] != classes {
-                return Err(Error(format!(
-                    "recognizer has {} output classes but the dictionary gives {classes}: wrong dictionary for this model? (shape {shape:?})",
-                    shape.get(2).copied().unwrap_or(0)
-                )));
+        let mut sessions: Vec<&mut Session> = std::iter::once(&mut self.rec).chain(self.rec_extra.iter_mut()).collect();
+        if sessions.len() == 1 || batches.len() < 2 {
+            for batch in &batches {
+                for (i, r) in run_batch(sessions[0], height, chars, crops, batch)? {
+                    results[i] = r;
+                }
             }
-            let flat: Vec<f32> = out.iter().copied().collect();
-            let steps = shape[1];
-            for (k, &i) in batch.indices.iter().enumerate() {
-                results[i] = rec::ctc_decode(&flat[k * steps * classes..(k + 1) * steps * classes], steps, classes, &self.chars);
+            return Ok(results);
+        }
+        // widest first, each to the session with the least work so far
+        batches.sort_by_key(|b| std::cmp::Reverse(b.width * b.indices.len()));
+        let mut load = vec![0usize; sessions.len()];
+        let mut plan: Vec<Vec<&rec::Batch>> = vec![Vec::new(); sessions.len()];
+        for b in &batches {
+            let k = (0..load.len()).min_by_key(|&k| load[k]).unwrap_or(0);
+            load[k] += b.width * b.indices.len();
+            plan[k].push(b);
+        }
+        let outcomes: Vec<Result<Vec<(usize, (String, f32))>, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = sessions
+                .iter_mut()
+                .zip(&plan)
+                .filter(|(_, work)| !work.is_empty())
+                .map(|(session, work)| {
+                    scope.spawn(move || {
+                        let mut done = Vec::new();
+                        for batch in work {
+                            done.extend(run_batch(session, height, chars, crops, batch)?);
+                        }
+                        Ok(done)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("recognizer thread panicked".into())))).collect()
+        });
+        for outcome in outcomes {
+            for (i, r) in outcome? {
+                results[i] = r;
             }
         }
         Ok(results)
     }
+}
+
+/// Runs one batch of crops through a recognizer session and decodes it.
+fn run_batch(
+    session: &mut Session,
+    height: usize,
+    chars: &[String],
+    crops: &[(Vec<u8>, usize, usize)],
+    batch: &rec::Batch,
+) -> Result<Vec<(usize, (String, f32))>, Error> {
+    let classes = chars.len();
+    let refs: Vec<rec::Crop> =
+        batch.indices.iter().map(|&i| rec::Crop { bgra: &crops[i].0, w: crops[i].1, h: crops[i].2 }).collect();
+    let data = rec::fill_batch(&refs, height, batch.width);
+    let arr = Array4::from_shape_vec((batch.indices.len(), 3, height, batch.width), data).map_err(err("recognizer input"))?;
+    let outputs = session
+        .run(ort::inputs![TensorRef::from_array_view(&arr).map_err(err("recognizer input"))?])
+        .map_err(err("recognizer"))?;
+    let out = outputs[0].try_extract_array::<f32>().map_err(err("recognizer output"))?;
+    let shape = out.shape().to_vec();
+    if shape.len() != 3 || shape[2] != classes {
+        return Err(Error(format!(
+            "recognizer has {} output classes but the dictionary gives {classes}: wrong dictionary for this model? (shape {shape:?})",
+            shape.get(2).copied().unwrap_or(0)
+        )));
+    }
+    let flat: Vec<f32> = out.iter().copied().collect();
+    let steps = shape[1];
+    Ok(batch
+        .indices
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| (i, rec::ctc_decode(&flat[k * steps * classes..(k + 1) * steps * classes], steps, classes, chars)))
+        .collect())
 }

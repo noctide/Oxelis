@@ -80,6 +80,17 @@ pub fn mark_icons(words: &mut [Word]) {
             continue;
         }
         let t = w.text.trim();
+        let after = words.iter().enumerate().any(|(j, l)| {
+            j != i && is_label(l) && same_row(w, l) && l.x >= w.x + w.w - 0.2 * typ && l.x - (w.x + w.w) <= 3.0 * typ
+        });
+        if after {
+            // a label right beside it decides: this is the icon of that label, whatever stands to its left
+            if w.w <= 1.8 * w.h.max(typ * 0.6) {
+                let plain = t.chars().all(|c| c.is_ascii_alphanumeric()) || t.chars().any(|c| (c as u32) >= 0x2E80);
+                left.push((i, plain));
+            }
+            continue;
+        }
         let before = words
             .iter()
             .enumerate()
@@ -92,13 +103,6 @@ pub fn mark_icons(words: &mut [Word]) {
                 right.push((i, row_center));
             }
             continue;
-        }
-        let after = words.iter().enumerate().any(|(j, l)| {
-            j != i && is_label(l) && same_row(w, l) && l.x >= w.x + w.w - 0.2 * typ && l.x - (w.x + w.w) >= 0.3 * typ && l.x - (w.x + w.w) <= 3.0 * typ
-        });
-        if after && w.w <= 1.8 * w.h.max(typ * 0.6) {
-            let plain = t.chars().all(|c| c.is_ascii_alphanumeric()) || t.chars().any(|c| (c as u32) >= 0x2E80);
-            left.push((i, plain));
         }
     }
     for (i, row_center) in right {
@@ -223,27 +227,27 @@ fn rows(words: &[Word], mode: LayoutMode) -> Vec<Vec<Word>> {
 /// own line pitch) form rows that alternate: paragraph, menu item, paragraph, menu item. Copied out
 /// of the original they would stand on the same lines.
 ///
-/// The columns are found as bands: stretches of x that some word covers, separated by a gutter at
-/// least 0.8 text heights wide that no word crosses on any row. Without such a gutter (code, prose,
-/// a single list) nothing happens. A row joins the output row before it when the two have no band
+/// The columns are found as bands of left edges: lines that start at about the same x belong
+/// together, and a jump of `BAND_GAP` text heights between neighbouring left edges starts a new
+/// band. Code and prose have no such jump, or if they do, no half-line offset to repair. A row joins the output row before it when the two have no band
 /// in common and their centres lie within half of the row's own band pitch (the spacing of its
 /// column's lines), so the n-th menu item lands on the line of the n-th paragraph line and never
 /// two lines of one column share a row.
+/// Distance between the left edges of two columns, in text heights, from which they count as separate.
+const BAND_GAP: f32 = 5.0;
+
 fn merge_interleaved(rows: Vec<Vec<Word>>, typ: f32) -> Vec<Vec<Word>> {
-    // bands from the union of all word extents
-    let mut spans: Vec<(f32, f32)> = rows.iter().flatten().map(|w| (w.x, w.x + w.w)).collect();
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut bands: Vec<(f32, f32)> = Vec::new();
-    for (a, b) in spans {
-        match bands.last_mut() {
-            Some(last) if a - last.1 < 0.8 * typ => last.1 = last.1.max(b),
-            _ => bands.push((a, b)),
-        }
-    }
-    if bands.len() < 2 {
+    // Bands from the left edges of the words: the lines of a column start at about the same x, and
+    // another column starts far from them. (Looking at where words *end* does not work: a
+    // paragraph line that runs up to a menu beside it would join the two.)
+    let mut lefts: Vec<f32> = rows.iter().flatten().map(|w| w.x).collect();
+    lefts.sort_by(|a, b| a.total_cmp(b));
+    let cuts: Vec<f32> = lefts.windows(2).filter(|p| p[1] - p[0] > BAND_GAP * typ).map(|p| p[1] - 0.5 * typ).collect();
+    if cuts.is_empty() {
         return rows;
     }
-    let band_of = |w: &Word| bands.iter().position(|(a, b)| w.x + w.w / 2.0 >= *a && w.x + w.w / 2.0 <= *b).unwrap_or(0);
+    let band_of = |w: &Word| cuts.iter().filter(|c| w.x >= **c).count();
+    let bands = cuts.len() + 1;
     let center_of = |r: &[Word]| -> f32 {
         let mut cs: Vec<f32> = r.iter().map(center).collect();
         median(&mut cs).unwrap_or(0.0)
@@ -260,8 +264,12 @@ fn merge_interleaved(rows: Vec<Vec<Word>>, typ: f32) -> Vec<Vec<Word>> {
         let mut d: Vec<f32> = cs.windows(2).map(|p| p[1] - p[0]).filter(|d| *d > 0.2 * typ).collect();
         median(&mut d).unwrap_or(1.3 * typ)
     };
-    let pitches: Vec<f32> = (0..bands.len()).map(pitch_of).collect();
+    let pitches: Vec<f32> = (0..bands).map(pitch_of).collect();
 
+    // Walk down the rows; a row joins the output row before it when they share no band and their
+    // centres are within three quarters of the line pitch of the row's own column. Pairing in
+    // reading order keeps the n-th menu item with the n-th paragraph line, however the half-line
+    // offsets round (a nearest-first matching drifts by one line in the middle of the list).
     let mut out: Vec<Vec<Word>> = Vec::new();
     let mut anchor_center = 0.0;
     for row in rows {
@@ -270,7 +278,7 @@ fn merge_interleaved(rows: Vec<Vec<Word>>, typ: f32) -> Vec<Vec<Word>> {
             let theirs = row_bands(prev);
             let disjoint = mine.iter().all(|b| !theirs.contains(b));
             let pitch = mine.iter().map(|&b| pitches[b]).fold(0.0, f32::max);
-            if disjoint && (center_of(&row) - anchor_center).abs() <= 0.55 * pitch {
+            if disjoint && (center_of(&row) - anchor_center).abs() <= 0.75 * pitch {
                 prev.extend(row);
                 // the row's words must stay in reading order, whichever of the two came first
                 prev.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -747,7 +755,7 @@ mod tests {
                 y: b["y"].as_f64().unwrap() as f32,
                 w: b["w"].as_f64().unwrap() as f32,
                 h: b["h"].as_f64().unwrap() as f32,
-                score: 1.0,
+                score: b["score"].as_f64().unwrap_or(1.0) as f32,
             })
             .collect()
     }
@@ -827,6 +835,23 @@ mod tests {
         let (c0, c1, score) = marks[0][0];
         assert_eq!(&lines[0][c0..c1], "renderTarget");
         assert_eq!(score, 0.7);
+    }
+
+    #[test]
+    fn real_ppocr_paragraph_and_menu_share_every_line() {
+        for name in ["user_wide2", "user_wide3"] {
+            let mut words = ppocr_words(name);
+            mark_icons(&mut words);
+            let out = layout(&words, LayoutMode::Lines);
+            println!("{name}\n{}", out.join("\n"));
+            let line_of = |s: &str| out.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s} missing in {name}:\n{}", out.join("\n")));
+            assert_eq!(line_of("Print"), line_of("together"), "{name}:\n{}", out.join("\n"));
+            assert_eq!(line_of("Search this tab"), line_of("Crop pinned"), "{name}:\n{}", out.join("\n"));
+            assert_eq!(line_of("Find and edit"), line_of("Open images"), "{name}:\n{}", out.join("\n"));
+            // an icon stands on the line of its label, not on the line above
+            let label_line = &out[line_of("Search this tab")];
+            assert!(label_line.contains(ICON), "{name}: no icon with its label:\n{}", out.join("\n"));
+        }
     }
 
     #[test]

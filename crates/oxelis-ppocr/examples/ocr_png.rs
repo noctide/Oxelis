@@ -71,6 +71,9 @@ fn main() {
     if std::env::var("PPOCR_SLASH").as_deref() == Ok("0") {
         cfg.fix_slashes = false;
     }
+    if let Some(v) = env("PPOCR_WORKERS") {
+        cfg.rec_workers = v.max(1);
+    }
     if let Some(v) = env("PPOCR_THREADS") {
         cfg.threads = v;
     }
