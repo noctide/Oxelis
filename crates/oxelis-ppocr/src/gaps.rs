@@ -197,6 +197,40 @@ pub fn extend_over_ink(bgra: &[u8], w: usize, h: usize, b: &DetBox, others: &[De
     DetBox { x0: (x0.saturating_sub(1)) as f32, x1: ((x1 + 1).min(w)) as f32, ..*b }
 }
 
+/// Joins boxes of one line that the detector cut apart although nothing but a hair of space
+/// separates them (`///` and `<summary>` came out as two boxes). The recognizer reads a whole
+/// line far better than the stub of a few glyphs, which has no context. The joining distance is
+/// well below a word space, so separate UI items and table cells stay apart.
+pub fn merge_neighbours(mut boxes: Vec<DetBox>, max_gap_ratio: f32) -> Vec<DetBox> {
+    loop {
+        let mut merged = false;
+        'search: for i in 0..boxes.len() {
+            for j in 0..boxes.len() {
+                if i == j {
+                    continue;
+                }
+                let (a, b) = (boxes[i], boxes[j]);
+                let (ha, hb) = (a.y1 - a.y0, b.y1 - b.y0);
+                let overlap = a.y1.min(b.y1) - a.y0.max(b.y0);
+                if overlap < 0.6 * ha.min(hb) {
+                    continue;
+                }
+                let gap = b.x0 - a.x1; // a is the left one
+                if gap > max_gap_ratio * ha.min(hb) || gap < -0.5 * ha.min(hb) || b.x0 < a.x0 {
+                    continue;
+                }
+                boxes[i] = DetBox { x0: a.x0, y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1), score: a.score.min(b.score) };
+                boxes.remove(j);
+                merged = true;
+                break 'search;
+            }
+        }
+        if !merged {
+            return boxes;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     fn bx(x0: f32, x1: f32) -> DetBox {
@@ -437,39 +471,5 @@ mod tests {
         ink(&mut px, 0, 14, 60, 26);
         let g = extend_over_ink(&px, W, H, &text_box(0.0, 62.0), &[], background(&px, W, H));
         assert!(g.x0 >= 0.0 && g.x1 <= W as f32, "{g:?}");
-    }
-}
-
-/// Joins boxes of one line that the detector cut apart although nothing but a hair of space
-/// separates them (`///` and `<summary>` came out as two boxes). The recognizer reads a whole
-/// line far better than the stub of a few glyphs, which has no context. The joining distance is
-/// well below a word space, so separate UI items and table cells stay apart.
-pub fn merge_neighbours(mut boxes: Vec<DetBox>, max_gap_ratio: f32) -> Vec<DetBox> {
-    loop {
-        let mut merged = false;
-        'search: for i in 0..boxes.len() {
-            for j in 0..boxes.len() {
-                if i == j {
-                    continue;
-                }
-                let (a, b) = (boxes[i], boxes[j]);
-                let (ha, hb) = (a.y1 - a.y0, b.y1 - b.y0);
-                let overlap = a.y1.min(b.y1) - a.y0.max(b.y0);
-                if overlap < 0.6 * ha.min(hb) {
-                    continue;
-                }
-                let gap = b.x0 - a.x1; // a is the left one
-                if gap > max_gap_ratio * ha.min(hb) || gap < -0.5 * ha.min(hb) || b.x0 < a.x0 {
-                    continue;
-                }
-                boxes[i] = DetBox { x0: a.x0, y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1), score: a.score.min(b.score) };
-                boxes.remove(j);
-                merged = true;
-                break 'search;
-            }
-        }
-        if !merged {
-            return boxes;
-        }
     }
 }
