@@ -1213,3 +1213,24 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 - JS（QuickJS）而不是 WASM 作为主要插件语言：本节已推荐，等确认。
 - 官方插件和目录放在哪个仓库（建议 `noctide/oxelis-plugins`）。
 - "禁止所有插件联网"默认是否打开（建议默认关闭联网权限需用户逐个确认，不做全局开关默认值）。
+
+### 30.9 已定事项（用户确认后）
+
+- 名字：叫**插件（plugin）**，不叫扩展。界面和文档统一"插件"；清单、文件夹、GitHub 话题 `oxelis-plugin`。
+- 仓库：`noctide/oxelis-meadow`（已建，已放入 4 个官方翻译插件、社区索引 `community/index.json`、SDK 类型、API 说明、`llms.txt`、模板）。仓库里 `official/` 是官方插件的正本；本仓库的 `plugins/official/` 只是测试用的副本，改动以 meadow 为准。
+- 官方和社区：信任等级由文件夹决定（`official/`、`community/`、`dev/`）。官方默认启用；社区和开发中的要在 `enabled.txt` 写 id（设置页和权限确认界面做出来前的临时办法）。
+- **默认不带任何插件**：安装包只有 daemon、worker、OCR 文件，`plugins/` 是空的；官方插件从 meadow 单独下载放进 `plugins/official/`。翻译功能因此默认没有；没装时按 `T` 提示去哪里放。
+- **热切换**：插件在每次按 `T` 时重新读取（worker 本来就是每次截屏才启动的短命进程），所以放入、删除、改写插件不需要重启，下一次翻译就生效。常驻型插件（见下）才需要真正的热重载，做的时候再设计。
+- **MCP 服务器也是插件**：核心里不放 MCP。需要常驻的插件（MCP 服务器）不跑在 daemon 里（daemon 只有 1.4 MB，不加 JS 引擎），而是由一个单独的"插件宿主"进程 `oxelis-host.exe` 承载：AI 客户端用标准输入输出启动它，它加载 MCP 插件；插件通过核心提供的本地通道（命名管道）调用截屏、识别、取色。核心只需要提供这个通道和权限（`api.core`），不知道 MCP 是什么。
+- OCR 引擎也是插件（见 30.6 之后的讨论）：核心只带截图、版式、面板、插件宿主和 ONNX 运行时的加载器；Windows 自带 OCR 一键启用，PP-OCR 等作为官方插件下载，OCR 前后处理用 WASM。这一步还没做。
+
+### 30.10 当前实现状态
+
+| 部分 | 状态 |
+|---|---|
+| `oxelis-plugins`：清单、权限（https、域名白名单、`netFromSettings`）、QuickJS 沙箱（48 MB、60 秒）、`translate` 注册、`http.fetch/fetchAll`、`settings`、`log`、`commands`/`events` 可注册可调用 | 已完成，13 个集成测试 |
+| 翻译核心里没有任何联网引擎 | 已完成 |
+| 官方翻译插件：Google、MyMemory、DeepL、OpenAI 兼容（DeepSeek 等） | 已完成，用模拟网络测过；DeepL 用户在真机上跑通 |
+| 界面扩展（按钮、面板、布局、主题） | 未做 |
+| 设置页、权限确认界面、应用内浏览安装、签名 | 未做 |
+| OCR 插件、`api.ml`、WASM 层、MCP 插件和 `oxelis-host.exe` | 未做 |
