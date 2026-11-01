@@ -4,9 +4,8 @@
 
 use super::http::WinHttp;
 use super::overlay::post_translation;
-use oxelis_plugins::{scan, Limits, Plugin, PluginEngine, Trust};
+use oxelis_plugins::{read_settings, scan, Activation, Limits, Plugin, PluginEngine, State, Trust};
 use oxelis_translate::{translate_lines, EchoEngine, Engine};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,25 +28,6 @@ pub fn plugins_root() -> PathBuf {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Oxelis").join("plugins")).unwrap_or_else(|| PathBuf::from("plugins"))
 }
 
-/// Ids of the community and dev plugins the user has switched on: `<root>/enabled.txt`, one id per
-/// line. (A settings page with a permission prompt replaces this file; until then, adding an id
-/// here is the confirmation. Official plugins need no entry.)
-fn enabled_ids(root: &Path) -> Vec<String> {
-    std::fs::read_to_string(root.join("enabled.txt"))
-        .map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect())
-        .unwrap_or_default()
-}
-
-/// The user's settings of a plugin: `<root>/data/<id>.json`, an object of strings.
-fn plugin_settings(root: &Path, id: &str) -> HashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(root.join("data").join(format!("{id}.json"))) else { return HashMap::new() };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text) else {
-        eprintln!("plugin settings of {id}: data/{id}.json is not a JSON object; ignored");
-        return HashMap::new();
-    };
-    map.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect()
-}
-
 /// A translator some plugin registered.
 struct Offer {
     plugin: usize,
@@ -59,7 +39,7 @@ struct Offer {
 }
 
 fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
-    let enabled = enabled_ids(root);
+    let state = State::load(root);
     let mut plugins = Vec::new();
     let mut offers = Vec::new();
     for found in scan(root) {
@@ -70,9 +50,18 @@ fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
                 continue;
             }
         };
-        if found.trust != Trust::Official && !enabled.contains(&manifest.id) {
-            eprintln!("plugin {} ({:?}) is installed but not enabled: add its id to {}", manifest.id, found.trust, root.join("enabled.txt").display());
-            continue;
+        match state.activation(&manifest, found.trust) {
+            Activation::Active => {}
+            Activation::Off => {
+                if found.trust != Trust::Official {
+                    eprintln!("plugin {} ({:?}) is installed but not enabled: switch it on in the plugin manager (tray menu)", manifest.id, found.trust);
+                }
+                continue;
+            }
+            Activation::PermissionsChanged => {
+                eprintln!("plugin {} asks for other permissions than you confirmed: confirm it again in the plugin manager", manifest.id);
+                continue;
+            }
         }
         let source = match found.read_source() {
             Ok(s) => s,
@@ -81,10 +70,7 @@ fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
                 continue;
             }
         };
-        let settings = plugin_settings(root, &manifest.id);
-        if found.trust != Trust::Official {
-            eprintln!("starting {:?} plugin {} with permissions {:?}", found.trust, manifest.id, manifest.permissions);
-        }
+        let settings = read_settings(root, &manifest.id);
         let needs_key = manifest.settings.iter().any(|s| s.secret && s.default.is_empty() && !settings.contains_key(&s.key));
         match Plugin::load(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default()) {
             Ok(plugin) => {
@@ -119,7 +105,7 @@ pub fn spawn(hwnd: isize, lines: Vec<String>, max_cells: usize) {
             };
             match pick {
                 None if offers.is_empty() => Err(format!(
-                    "没有翻译插件。Oxelis 本身不带翻译引擎：把翻译插件的文件夹放进 {} 即可（官方插件放 official，其他放 community 并在 enabled.txt 里写上它的 id）",
+                    "没有翻译插件。Oxelis 本身不带翻译引擎：把翻译插件的文件夹放进 {} ，其他来源的插件放 community，并在托盘菜单的「插件」里启用",
                     root.join("official").display()
                 )),
                 None => Err(format!(

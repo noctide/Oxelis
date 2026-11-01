@@ -1,4 +1,5 @@
 mod http;
+mod manager;
 mod mem;
 mod ocr_win;
 mod overlay;
@@ -81,6 +82,19 @@ fn now_ms() -> u64 {
 }
 
 pub fn run() -> i32 {
+    // `oxelis-worker --plugins`: the plugin manager instead of the capture overlay
+    if std::env::args().nth(1).as_deref() == Some("--plugins") {
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        return match manager::run() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("oxelis-worker: {e}");
+                1
+            }
+        };
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

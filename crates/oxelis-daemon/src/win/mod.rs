@@ -41,6 +41,7 @@ const TRAY_ID: u32 = 1;
 const CMD_DELAYED: usize = 1001;
 const CMD_AUTOSTART: usize = 1002;
 const CMD_QUIT: usize = 1003;
+const CMD_PLUGINS: usize = 1004;
 
 const DELAY_MS: u64 = 3000;
 
@@ -173,6 +174,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         std::thread::sleep(std::time::Duration::from_millis(DELAY_MS));
                         capture_and_dispatch();
                     });
+                }
+                CMD_PLUGINS => {
+                    // the plugin manager is a window of the worker program: the resident process
+                    // stays as small as it is
+                    match std::env::current_exe().map(|p| p.with_file_name("oxelis-worker.exe")) {
+                        Ok(worker) => {
+                            if let Err(e) = std::process::Command::new(&worker).arg("--plugins").spawn() {
+                                eprintln!("cannot start {}: {e}", worker.display());
+                            }
+                        }
+                        Err(e) => eprintln!("cannot locate the worker: {e}"),
+                    }
                 }
                 CMD_AUTOSTART => {
                     let want = !autostart::is_enabled();
@@ -351,6 +364,7 @@ unsafe fn show_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_STRING, CMD_DELAYED, wide("延时 3 秒截屏").as_ptr());
     let auto_flag = if autostart::is_enabled() { MF_CHECKED } else { MF_UNCHECKED };
     AppendMenuW(menu, MF_STRING | auto_flag, CMD_AUTOSTART, wide("开机自启").as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_PLUGINS, wide("插件…").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_QUIT, wide("退出").as_ptr());
 
