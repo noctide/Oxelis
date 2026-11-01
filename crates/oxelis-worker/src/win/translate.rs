@@ -54,6 +54,8 @@ struct Offer {
     translator: String,
     /// "Plugin name / translator", for the panel.
     label: String,
+    /// The plugin has a secret setting (an API key) that nobody filled in yet: it is offered last.
+    needs_key: bool,
 }
 
 fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
@@ -83,16 +85,19 @@ fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
         if found.trust != Trust::Official {
             eprintln!("starting {:?} plugin {} with permissions {:?}", found.trust, manifest.id, manifest.permissions);
         }
+        let needs_key = manifest.settings.iter().any(|s| s.secret && s.default.is_empty() && !settings.contains_key(&s.key));
         match Plugin::load(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default()) {
             Ok(plugin) => {
                 for r in plugin.registrations().into_iter().filter(|r| r.kind == "translate") {
-                    offers.push(Offer { plugin: plugins.len(), translator: r.id.clone(), label: format!("{} / {}", manifest.name, r.name) });
+                    offers.push(Offer { plugin: plugins.len(), translator: r.id.clone(), label: format!("{} / {}", manifest.name, r.name), needs_key });
                 }
                 plugins.push(plugin);
             }
             Err(e) => eprintln!("{e}"),
         }
     }
+    // translators that work out of the box come first (the order stays by plugin name otherwise)
+    offers.sort_by_key(|o| o.needs_key);
     (plugins, offers)
 }
 
