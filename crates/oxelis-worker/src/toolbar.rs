@@ -138,10 +138,17 @@ pub fn layout(items: &[Item]) -> (Vec<Rect>, i32, i32) {
 /// Where the bar goes: under the selection, left edges aligned; above it when there is no room
 /// below; inside the selection's bottom when there is none above either. Always inside the frame.
 pub fn place(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32) -> (i32, i32) {
+    place_with(sel, bar_w, bar_h, width, height, false)
+}
+
+/// `place`, with the choice of trying above the selection first (a plugin's layout preference).
+pub fn place_with(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32, above_first: bool) -> (i32, i32) {
     let margin = 10;
-    let y = if sel.bottom() + margin + bar_h <= height {
+    let fits_below = sel.bottom() + margin + bar_h <= height;
+    let fits_above = sel.y - margin - bar_h >= 0;
+    let y = if fits_below && !(above_first && fits_above) {
         sel.bottom() + margin
-    } else if sel.y - margin - bar_h >= 0 {
+    } else if fits_above {
         sel.y - margin - bar_h
     } else {
         (sel.bottom() - bar_h - margin).max(0)
@@ -202,6 +209,11 @@ mod tests {
         // near the right edge the bar moves left to stay in the frame
         let right = place(Rect { x: 1800, y: 100, w: 100, h: 100 }, bw, bh, 1920, 1080);
         assert_eq!(right.0, 1920 - bw);
+        // a plugin may prefer the bar above; it still falls back below when there is no room above
+        let sel = Rect { x: 100, y: 300, w: 200, h: 100 };
+        assert_eq!(place_with(sel, bw, bh, 1920, 1080, true), (100, 300 - 10 - bh));
+        assert_eq!(place_with(sel, bw, bh, 1920, 1080, false), (100, 410));
+        assert_eq!(place_with(Rect { x: 100, y: 5, w: 200, h: 100 }, bw, bh, 1920, 1080, true), (100, 115));
     }
 
     #[test]

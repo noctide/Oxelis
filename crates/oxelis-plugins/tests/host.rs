@@ -267,15 +267,53 @@ fn event_handlers_can_transform_the_payload_and_cannot_flood_requests() {
     let src = r#"
         module.exports = { onload(o) {
           o.on('ocr', e => e.lines.map(l => l.replace(/0/g, 'O')));
-          o.on('ocr', e => e.concat(['!']));
+          o.on('ocr', e => e.lines.concat(['!']));
           o.on('noop', () => {});
           o.commands.add({ id: 'spam', name: 'Spam', run() { for (let i = 0; i < 500; i++) o.app.notify('x' + i); } });
         } };"#;
     let p = load(r#"{"id":"fix","version":"1.0.0"}"#, src, Net::new(vec![]), Limits::default()).unwrap();
-    // payload goes in as {lines} for the first handler; the first one reads e.lines, so wrap accordingly
+    // a handler gets { lines } and may return the new list of lines; the payload keeps its shape
     let out = p.call("event", "ocr", &serde_json::json!({ "lines": ["a0b", "c"] })).unwrap();
-    assert_eq!(out, serde_json::json!(["aOb", "c", "!"]));
+    assert_eq!(out, serde_json::json!({ "lines": ["aOb", "c", "!"] }));
     assert_eq!(p.call("event", "noop", &serde_json::json!(1)).unwrap(), serde_json::Value::Null);
     p.call("command", "spam", &serde_json::json!({})).unwrap();
     assert_eq!(p.take_requests().len(), 64);
+}
+
+#[test]
+fn the_official_editor_plugins_work() {
+    let load_sample = |name: &str| {
+        let (m, s) = sample(name);
+        load(&m, &s, Net::new(vec![]), Limits::default()).unwrap()
+    };
+    let ctx = |text: &str| serde_json::json!({ "text": text, "lines": text.split('\n').collect::<Vec<_>>(), "selection": { "x": 0, "y": 0, "w": 300, "h": 80 } });
+
+    let tools = load_sample("text-tools");
+    assert!(tools.manifest.permissions.clipboard);
+    let trimmed = tools.call("event", "ocr", &serde_json::json!({ "lines": ["a  ", "b\t"] })).unwrap();
+    assert_eq!(trimmed, serde_json::json!({ "lines": ["a", "b"] }));
+    tools.set_context(&ctx("one \n two\n\nthree")).unwrap();
+    tools.call("button", "join", &serde_json::json!({})).unwrap();
+    tools.call("button", "compact", &serde_json::json!({})).unwrap();
+    let asked = tools.take_requests();
+    assert_eq!(asked[0], serde_json::json!({ "type": "copy", "text": "one two three" }));
+    assert_eq!(asked[2], serde_json::json!({ "type": "copy", "text": "one \n two\nthree" }));
+    // without text the buttons only say so
+    tools.set_context(&serde_json::json!({})).unwrap();
+    tools.call("button", "join", &serde_json::json!({})).unwrap();
+    assert_eq!(tools.take_requests(), vec![serde_json::json!({ "type": "notify", "text": "还没有识别结果" })]);
+
+    let stats = load_sample("selection-stats");
+    stats.set_context(&ctx("hello world\n你好")).unwrap();
+    let lines = stats.call("panel", "stats", &serde_json::json!({ "w": 300, "h": 80 })).unwrap();
+    assert_eq!(lines, serde_json::json!(["区域  300 × 80", "行  2", "词/字  4", "字符  12"]));
+    stats.set_context(&serde_json::json!({})).unwrap();
+    let before = stats.call("panel", "stats", &serde_json::json!({ "w": 5, "h": 6 })).unwrap();
+    assert_eq!(before[0], "区域  5 × 6");
+    assert_eq!(before.as_array().unwrap().len(), 2);
+
+    let theme = load_sample("theme-amber");
+    let regs = theme.registrations();
+    assert!(regs.iter().any(|r| r.kind == "theme" && r.data["accent"] == "#ffb300"));
+    assert!(regs.iter().any(|r| r.kind == "layout" && r.data["barPosition"] == "top"));
 }

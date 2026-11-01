@@ -8,6 +8,7 @@ mod pin;
 mod ppocr;
 mod textmask;
 mod translate;
+mod uihost;
 
 use crate::bmp::write_bmp;
 use oxelis_ipc::{FrameHeader, PixelFormat, HEADER_LEN};

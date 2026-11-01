@@ -295,6 +295,13 @@ struct State {
     visible: Cell<usize>,
     /// Width of one character cell of the panel font, as measured when it was last drawn.
     cell_w: Cell<i32>,
+    /// Plugins that add to the editor (loaded when the selection becomes editable).
+    ui: Option<super::uihost::UiHost>,
+    /// Plugin panels that are switched on, and the lines they showed when last rendered.
+    open_panels: Vec<String>,
+    panel_lines: std::collections::HashMap<String, Vec<String>>,
+    /// Feedback text from a plugin (`oxelis.app.notify`).
+    plugin_notice: Option<String>,
 }
 
 thread_local! {
@@ -437,6 +444,10 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             scroll: 0,
             visible: Cell::new(1),
             cell_w: Cell::new(9),
+            ui: None,
+            open_panels: Vec::new(),
+            panel_lines: std::collections::HashMap::new(),
+            plugin_notice: None,
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
@@ -715,14 +726,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if st.ocr.enabled {
                             // the selection stays editable: handles and a toolbar; recognition starts
                             // with its button
+                            let host = super::uihost::UiHost::load();
+                            let items = host.toolbar(toolbar::items());
+                            apply_theme(st, &host);
+                            st.ui = (!host.is_empty()).then_some(host);
                             st.editing = Some(Editing {
                                 rect: r,
                                 drag: None,
                                 hover_handle: None,
                                 hover_item: None,
                                 pressed: None,
-                                items: toolbar::items(),
+                                items,
                             });
+                            ui_notify(st, "selection", None);
                             st.phase = Phase::Editing;
                             st.shown = None;
                             Action::Repaint
@@ -746,6 +762,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     DestroyWindow(hwnd);
                 }
                 Action::Repaint => {
+                    run_pending(hwnd);
                     InvalidateRect(hwnd, null(), 0);
                 }
                 Action::None => {}
@@ -888,7 +905,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let before = edit_area(ed, w, h).union(&second.as_ref().map_or(ed.rect, |(o, _, _, bw, bh)| Rect { x: o.0 - 4, y: o.1 - 60, w: bw + 8, h: bh + 120 }));
                 let mut tail: Vec<Rect> = if let Some((handle, from, start)) = ed.drag {
                     ed.rect = handles::drag(start, handle, p.0 - from.0, p.1 - from.1, shift, w, h);
-                    vec![before.union(&edit_area(ed, w, h))]
+                    if st.open_panels.is_empty() {
+                        vec![before.union(&edit_area(ed, w, h))]
+                    } else {
+                        // a plugin panel moves with the selection: repaint everything
+                        vec![Rect { x: 0, y: 0, w, h }]
+                    }
                 } else if ed.pressed.is_some() {
                     Vec::new()
                 } else {
@@ -936,8 +958,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     commit_draft(st);
                     return None;
                 }
+                let dragged = st.editing.as_ref()?.drag.is_some();
+                st.editing.as_mut()?.drag = None;
+                if dragged {
+                    refresh_panels(st);
+                }
                 let ed = st.editing.as_mut()?;
-                ed.drag = None;
                 let pressed = ed.pressed.take()?;
                 let (origin, rects, _, _) = bar_geometry(ed, w, h);
                 let id = ed.items[pressed].id;
@@ -949,6 +975,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(id) = action {
                 run_action(hwnd, id);
             }
+            run_pending(hwnd);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1034,6 +1061,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return false; // the region was dropped while this was running
                 }
                 println!("ocr ({source:?}) finished in {ms} ms");
+                let (result, marks) = ui_transform_ocr(st, source, result, marks);
                 match source {
                     // a late quick result never replaces an accurate one
                     Source::Fast if st.source == Some(Source::Accurate) => {
@@ -1082,6 +1110,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if translate_now {
                 start_translation(hwnd);
             }
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    refresh_panels(st);
+                }
+            });
+            run_pending(hwnd);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1097,8 +1131,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     st.show_translation = true;
                     st.notice = Some(if result.is_ok() { "译文已生成" } else { "翻译失败" });
                     st.translation = Some(result);
+                    ui_notify(st, "translated", None);
+                    refresh_panels(st);
                 }
             });
+            run_pending(hwnd);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1417,7 +1454,8 @@ fn item_enabled(st: &State, id: &str) -> bool {
         "undo" => st.doc.can_undo(),
         "redo" => st.doc.can_redo(),
         "clear" => !st.doc.items().is_empty(),
-        other => toolbar::items().iter().any(|i| i.id == other && i.enabled),
+        // a plugin's button is always usable; a built-in one is as the table says
+        other => toolbar::items().iter().find(|i| i.id == other).is_none_or(|i| i.enabled),
     }
 }
 
@@ -1819,7 +1857,166 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
                 };
             }
         }),
-        other => eprintln!("button {other} does nothing yet"),
+        other => plugin_click(hwnd, other),
+    }
+}
+
+thread_local! {
+    /// What plugins asked for, executed once the state is no longer borrowed.
+    static PENDING: RefCell<Vec<super::super::uiext::Request>> = const { RefCell::new(Vec::new()) };
+}
+
+fn ui_context(st: &State) -> super::uihost::Context {
+    let r = st.editing.as_ref().map(|e| e.rect).or(st.chosen.as_ref().map(|c| c.rect)).unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 });
+    super::uihost::Context {
+        selection: (r.x, r.y, r.w, r.h),
+        lines: match &st.text {
+            Some((Ok(l), _)) => Some(l.clone()),
+            _ => None,
+        },
+        translation: match &st.translation {
+            Some(Ok((_, l))) => Some(l.clone()),
+            _ => None,
+        },
+    }
+}
+
+fn queue(requests: Vec<(String, super::super::uiext::Request)>) {
+    PENDING.with(|p| p.borrow_mut().extend(requests.into_iter().map(|(_, r)| r)));
+}
+
+/// Tells the plugins that something happened.
+fn ui_notify(st: &State, event: &str, payload: Option<serde_json::Value>) {
+    let Some(ui) = &st.ui else { return };
+    let ctx = ui_context(st);
+    let payload = payload.unwrap_or_else(|| serde_json::json!({ "x": ctx.selection.0, "y": ctx.selection.1, "w": ctx.selection.2, "h": ctx.selection.3, "lines": ctx.lines, "translation": ctx.translation }));
+    queue(ui.notify(event, &payload, &ctx));
+}
+
+/// Lets plugins correct freshly recognised text; the marks are dropped when the lines changed in number.
+fn ui_transform_ocr(st: &State, source: Source, result: Result<Vec<String>, String>, marks: Vec<Vec<crate::ocr::Mark>>) -> (Result<Vec<String>, String>, Vec<Vec<crate::ocr::Mark>>) {
+    let (Some(ui), Ok(lines)) = (&st.ui, &result) else { return (result, marks) };
+    let name = if source == Source::Fast { "fast" } else { "accurate" };
+    let (new, requests) = ui.transform_ocr(lines, name, &ui_context(st));
+    queue(requests);
+    match new {
+        Some(new) if new.len() == lines.len() => (Ok(new), marks),
+        Some(new) => (Ok(new), Vec::new()),
+        None => (result, marks),
+    }
+}
+
+/// Renders the panels that are switched on again (their content depends on selection and text).
+fn refresh_panels(st: &mut State) {
+    let Some(ui) = &st.ui else { return };
+    let ctx = ui_context(st);
+    let mut lines = std::collections::HashMap::new();
+    for key in &st.open_panels {
+        if let Some(i) = ui.panels.iter().position(|p| &p.key == key) {
+            lines.insert(key.clone(), ui.render_panel(i, &ctx));
+        }
+    }
+    st.panel_lines = lines;
+}
+
+/// A button of a plugin was pressed: a panel toggles, anything else runs the plugin's handler.
+unsafe fn plugin_click(hwnd: HWND, id: &str) {
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else { return };
+        st.plugin_notice = None;
+        let Some(ui) = &st.ui else {
+            eprintln!("button {id} does nothing");
+            return;
+        };
+        if ui.is_panel(id) {
+            if let Some(at) = st.open_panels.iter().position(|k| k == id) {
+                st.open_panels.remove(at);
+            } else {
+                st.open_panels.push(id.to_string());
+            }
+        } else if ui.owns(id) {
+            let requests = ui.click(id, &ui_context(st));
+            queue(requests);
+        }
+        refresh_panels(st);
+    });
+    run_pending(hwnd);
+}
+
+/// Carries out what plugins asked for: notices, text on the clipboard, built-in actions.
+unsafe fn run_pending(hwnd: HWND) {
+    use super::super::uiext::Request;
+    for _ in 0..8 {
+        let batch: Vec<Request> = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        if batch.is_empty() {
+            return;
+        }
+        for r in batch {
+            match r {
+                Request::Notify(text) => STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        st.plugin_notice = Some(text);
+                    }
+                }),
+                Request::Copy(text) => {
+                    if !copy_text(hwnd, &text) {
+                        eprintln!("a plugin asked to copy text; the clipboard refused");
+                    }
+                }
+                Request::Run(action) => {
+                    let id: &'static str = match action.as_str() {
+                        "copy" => "copy",
+                        "save" => "save",
+                        "pin" => "pin",
+                        "ocr" => "ocr",
+                        "translate" => "translate",
+                        _ => "cancel",
+                    };
+                    run_action(hwnd, id);
+                }
+            }
+        }
+    }
+    PENDING.with(|p| p.borrow_mut().clear()); // a plugin that keeps asking for more is cut off
+}
+
+/// Colours the plugins chose.
+fn apply_theme(st: &mut State, host: &super::uihost::UiHost) {
+    // SAFETY: plain GDI brush creation and deletion on brushes this state owns.
+    unsafe {
+        if let Some((r, g, b)) = host.theme.accent {
+            DeleteObject(st.accent);
+            st.accent = CreateSolidBrush(rgb(r, g, b));
+        }
+        if let Some((r, g, b)) = host.theme.bar {
+            DeleteObject(st.label_bg);
+            st.label_bg = CreateSolidBrush(rgb(r, g, b));
+        }
+    }
+}
+
+/// Plugin panels: text boxes beside the selection (right, or below the toolbar), side by side.
+unsafe fn draw_plugin_panels(dc: HDC, st: &State, sel: Rect, below: i32) {
+    let Some(ui) = &st.ui else { return };
+    let (mut right_y, mut bottom_x) = (sel.y, sel.x);
+    for key in &st.open_panels {
+        let Some(def) = ui.panels.iter().find(|p| &p.key == key) else { continue };
+        let lines = st.panel_lines.get(key).cloned().unwrap_or_default();
+        let text = std::iter::once(def.title.clone()).chain(lines).collect::<Vec<_>>().join("\n");
+        let (wtext, lw, lh) = measure_label(dc, st, &text, (420, 480));
+        let (x, y) = if def.bottom {
+            let p = (bottom_x, (below + 6).min(st.height - lh).max(0));
+            bottom_x += lw + 6;
+            p
+        } else {
+            let x = if sel.right() + 8 + lw <= st.width { sel.right() + 8 } else { (sel.x - 8 - lw).max(0) };
+            let p = (x, right_y.min(st.height - lh).max(0));
+            right_y += lh + 6;
+            p
+        };
+        paint_label(dc, st, &wtext, x.min(st.width - lw).max(0), y, lw, lh);
+        st.panel_rects.borrow_mut().push(Rect { x, y, w: lw, h: lh });
     }
 }
 
@@ -1877,7 +2074,7 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
         let enabled = item_enabled(st, it.id);
         if it.primary {
             FillRect(dc, &rc, purple);
-        } else if st.tool == Some(it.id) {
+        } else if st.tool == Some(it.id) || st.open_panels.iter().any(|k| k == it.id) {
             FillRect(dc, &rc, active);
         } else if ed.hover_item == Some(i) && enabled {
             FillRect(dc, &rc, hover);
@@ -2229,6 +2426,10 @@ unsafe fn paint(hwnd: HWND) {
                         draw_extras(mem, st, ed);
                         draw_handles(mem, st, ed);
                         draw_toolbar(mem, st, ed);
+                        let (origin, _, _, bar_h) = bar_geometry(ed, st.width, st.height);
+                        let below = origin.1 + bar_h + options_geometry(st).map_or(0, |o| o.4 + 2);
+                        st.panel_rects.borrow_mut().clear();
+                        draw_plugin_panels(mem, st, ed.rect, below);
                     }
                 }
                 Phase::Recognizing | Phase::Result => {
@@ -2238,10 +2439,14 @@ unsafe fn paint(hwnd: HWND) {
                         let panel = draw_panel(mem, st, c.rect);
                         let second = draw_translation(mem, st, panel);
                         *st.panel_rects.borrow_mut() = std::iter::once(panel).chain(second).collect();
+                        draw_plugin_panels(mem, st, c.rect, panel.bottom() + 6);
                     }
                 }
             }
 
+            if let (Some(text), true) = (&st.plugin_notice, st.phase != Phase::Selecting) {
+                draw_label(mem, st, text, None);
+            }
             BitBlt(hdc, pr.left, pr.top, pw, ph, mem, pr.left, pr.top, SRCCOPY);
             SelectObject(mem, old);
             DeleteObject(bmp);

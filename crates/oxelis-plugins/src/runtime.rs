@@ -155,7 +155,7 @@ const SHIM: &str = r#"
     if (kind === 'event') {
       // a handler may return a replacement payload (OCR post-processing); the last one wins
       let cur = a, changed = false;
-      for (const fn of handlers[id] || []) { const r = await fn(cur); if (r !== undefined) { cur = r; changed = true; } }
+      for (const fn of handlers[id] || []) { const r = await fn(cur); if (r !== undefined) { cur = (Array.isArray(r) && cur && Array.isArray(cur.lines)) ? Object.assign({}, cur, { lines: r }) : r; changed = true; } }
       return changed ? JSON.stringify(cur) : 'null';
     }
     throw new Error('unknown call ' + kind);

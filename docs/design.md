@@ -1231,9 +1231,20 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 | `oxelis-plugins`：清单、权限（https、域名白名单、`netFromSettings`）、QuickJS 沙箱（48 MB、60 秒）、`translate` 注册、`http.fetch/fetchAll`、`settings`、`log`、`commands`/`events` 可注册可调用 | 已完成，13 个集成测试 |
 | 翻译核心里没有任何联网引擎 | 已完成 |
 | 官方翻译插件：Google、MyMemory、DeepL、OpenAI 兼容（DeepSeek 等） | 已完成，用模拟网络测过；DeepL 用户在真机上跑通 |
-| 界面扩展（按钮、面板、布局、主题） | 未做 |
+| 界面扩展（按钮、面板、布局、主题、`ocr` 事件后处理）：见 30.11 | 已完成（编辑器内；Windows 上未实机验证） |
 | 设置页、权限确认界面、应用内浏览安装、签名 | 未做 |
 | OCR 插件、`api.ml`、WASM 层、MCP 插件和 `oxelis-host.exe` | 未做 |
+
+### 30.11 编辑器插件接口
+
+- 清单新增 `provides`（`buttons`、`panels`、`theme`、`layout`、`events`）。只有声明了的插件才会在编辑器里启动；插件管理器显示它，用户启用前就知道它要改什么。
+- 宿主（`oxelis-worker/src/win/uihost.rs`）在选区变为可编辑时加载这些插件，QuickJS 不是 `Send`，所以全部在覆盖层线程里调用；每次调用仍受 60 秒/48 MB 限制。
+- 能力：`oxelis.ui.addButton`（加到所属组末尾）、`addPanel`（文字面板，自带开关按钮）、`hide`（隐藏内置按钮，`cancel`/`translate` 不可隐藏）、`theme.set`（强调色、条背景）、`layout.set`（工具条优先在上方）、`on('selection'|'ocr'|'translated')`。
+- `ocr` 事件可返回新的行数组：识别结果显示前由插件后处理，多个插件依次接力。
+- 插件不能直接动界面：`oxelis.app.notify/copy/run` 只入队（每次调用最多 64 条），调用返回后由界面执行；`copy` 需要清单里 `permissions.clipboard`，`run` 只允许 `copy/save/pin/ocr/translate/cancel`。
+- 纯数据部分（`uiext.rs`：按钮合并、隐藏、颜色解析、请求校验）在任何系统上都有测试；Windows 上的绘制与点击没有实机验证。
+- 官方示例：`text-tools`（合并为一段、去空行、去行尾空格）、`selection-stats`（统计面板）、`theme-amber`（主题 + 布局）。
+- 限制：结果界面（识别后）没有工具条，所以插件按钮只在编辑阶段可点；面板在两个阶段都显示。
 
 ## 31. 截屏编辑器的布局与功能（用户给定）
 

@@ -26,6 +26,8 @@ mod shapes;
 mod snap;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toolbar;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod uiext;
 
 #[cfg(windows)]
 mod win;
