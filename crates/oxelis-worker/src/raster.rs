@@ -1,0 +1,265 @@
+//! Drawing annotations into a pixel buffer by hand: anti-aliased strokes (with round joins and
+//! caps, dashes) and filled polygons. No graphics library: the same code draws on the screen copy of
+//! the selection and into the image that is copied or saved, and it is tested on plain arrays.
+
+/// A BGRA buffer, top-down, `w * h * 4` bytes. Alpha is ignored (a screen capture is opaque).
+pub struct Surface<'a> {
+    pub data: &'a mut [u8],
+    pub w: i32,
+    pub h: i32,
+}
+
+/// A colour as 0x00RRGGBB.
+pub type Rgb = u32;
+
+impl Surface<'_> {
+    fn blend(&mut self, x: i32, y: i32, color: Rgb, coverage: f32) {
+        if coverage <= 0.0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let i = (y as usize * self.w as usize + x as usize) * 4;
+        let (r, g, b) = (((color >> 16) & 0xFF) as f32, ((color >> 8) & 0xFF) as f32, (color & 0xFF) as f32);
+        let a = coverage.min(1.0);
+        let px = &mut self.data[i..i + 4];
+        px[0] = (px[0] as f32 + (b - px[0] as f32) * a).round() as u8;
+        px[1] = (px[1] as f32 + (g - px[1] as f32) * a).round() as u8;
+        px[2] = (px[2] as f32 + (r - px[2] as f32) * a).round() as u8;
+        px[3] = 255;
+    }
+}
+
+fn dist_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= f32::EPSILON { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
+    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
+    ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt()
+}
+
+/// Cuts a polyline into the pieces a dashed line is made of: `dash` long, then `gap` empty.
+pub fn dashes(points: &[(f32, f32)], closed: bool, dash: f32, gap: f32) -> Vec<Vec<(f32, f32)>> {
+    let mut pts: Vec<(f32, f32)> = points.to_vec();
+    if closed && pts.len() > 2 {
+        pts.push(pts[0]);
+    }
+    let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+    let (mut drawing, mut left) = (true, dash.max(0.5));
+    let mut cur: Vec<(f32, f32)> = Vec::new();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let seg = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        if seg <= f32::EPSILON {
+            continue;
+        }
+        let mut at = 0.0;
+        if drawing && cur.is_empty() {
+            cur.push(a);
+        }
+        while seg - at > left {
+            at += left;
+            let p = (a.0 + (b.0 - a.0) * at / seg, a.1 + (b.1 - a.1) * at / seg);
+            if drawing {
+                cur.push(p);
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(p);
+            }
+            drawing = !drawing;
+            left = if drawing { dash.max(0.5) } else { gap.max(0.5) };
+        }
+        left -= seg - at;
+        if drawing {
+            cur.push(b);
+        }
+    }
+    if drawing && cur.len() > 1 {
+        out.push(cur);
+    }
+    out
+}
+
+/// Draws a line through `points` (closed: back to the first point), `width` pixels wide, round at
+/// the corners and ends, anti-aliased. Overlapping pieces do not darken each other.
+pub fn stroke(s: &mut Surface, points: &[(f32, f32)], closed: bool, width: f32, color: Rgb, dash: Option<(f32, f32)>) {
+    if points.is_empty() {
+        return;
+    }
+    let pieces: Vec<Vec<(f32, f32)>> = match dash {
+        Some((d, g)) => dashes(points, closed, d, g),
+        None => {
+            let mut p = points.to_vec();
+            if closed && p.len() > 2 {
+                p.push(p[0]);
+            }
+            vec![p]
+        }
+    };
+    let half = (width / 2.0).max(0.5);
+    // one coverage mask for the whole stroke, so that crossings and joins are not drawn twice
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in pieces.iter().flatten() {
+        x0 = x0.min(p.0);
+        y0 = y0.min(p.1);
+        x1 = x1.max(p.0);
+        y1 = y1.max(p.1);
+    }
+    if x0 > x1 {
+        return;
+    }
+    let pad = half + 1.5;
+    let (bx0, by0) = (((x0 - pad).floor() as i32).max(0), ((y0 - pad).floor() as i32).max(0));
+    let (bx1, by1) = (((x1 + pad).ceil() as i32).min(s.w), ((y1 + pad).ceil() as i32).min(s.h));
+    if bx1 <= bx0 || by1 <= by0 {
+        return;
+    }
+    let mw = (bx1 - bx0) as usize;
+    let mut mask = vec![0f32; mw * (by1 - by0) as usize];
+    for piece in &pieces {
+        let segs: Vec<((f32, f32), (f32, f32))> = if piece.len() == 1 { vec![(piece[0], piece[0])] } else { piece.windows(2).map(|w| (w[0], w[1])).collect() };
+        for (a, b) in segs {
+            let (sx0, sy0) = (((a.0.min(b.0) - pad).floor() as i32).max(bx0), ((a.1.min(b.1) - pad).floor() as i32).max(by0));
+            let (sx1, sy1) = (((a.0.max(b.0) + pad).ceil() as i32).min(bx1), ((a.1.max(b.1) + pad).ceil() as i32).min(by1));
+            for y in sy0..sy1 {
+                for x in sx0..sx1 {
+                    let d = dist_to_segment((x as f32 + 0.5, y as f32 + 0.5), a, b);
+                    let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                    let m = &mut mask[(y - by0) as usize * mw + (x - bx0) as usize];
+                    if cov > *m {
+                        *m = cov;
+                    }
+                }
+            }
+        }
+    }
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            s.blend(x, y, color, mask[(y - by0) as usize * mw + (x - bx0) as usize]);
+        }
+    }
+}
+
+fn inside(poly: &[(f32, f32)], p: (f32, f32)) -> bool {
+    let mut c = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0 {
+            c = !c;
+        }
+        j = i;
+    }
+    c
+}
+
+/// Fills a polygon (even-odd), anti-aliased by 4x4 sampling per pixel.
+pub fn fill(s: &mut Surface, poly: &[(f32, f32)], color: Rgb) {
+    if poly.len() < 3 {
+        return;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in poly {
+        x0 = x0.min(p.0);
+        y0 = y0.min(p.1);
+        x1 = x1.max(p.0);
+        y1 = y1.max(p.1);
+    }
+    for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32 + 1).min(s.h) {
+        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32 + 1).min(s.w) {
+            let mut n = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    if inside(poly, (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0)) {
+                        n += 1;
+                    }
+                }
+            }
+            s.blend(x, y, color, n as f32 / 16.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Rgb = 0xFF0000;
+
+    fn white(w: i32, h: i32) -> Vec<u8> {
+        vec![255; (w * h * 4) as usize]
+    }
+
+    fn px(buf: &[u8], w: i32, x: i32, y: i32) -> (u8, u8, u8) {
+        let i = ((y * w + x) * 4) as usize;
+        (buf[i + 2], buf[i + 1], buf[i]) // r, g, b
+    }
+
+    #[test]
+    fn a_horizontal_line_covers_its_width_and_fades_at_the_edge() {
+        let mut buf = white(40, 20);
+        stroke(&mut Surface { data: &mut buf, w: 40, h: 20 }, &[(5.0, 10.0), (35.0, 10.0)], false, 4.0, RED, None);
+        // the middle of the line is solid red on rows 8 and 9 and 10 and 11 (y = 10 is its centre line)
+        assert_eq!(px(&buf, 40, 20, 9), (255, 0, 0));
+        assert_eq!(px(&buf, 40, 20, 10), (255, 0, 0));
+        // two pixels away: untouched
+        assert_eq!(px(&buf, 40, 20, 13), (255, 255, 255));
+        assert_eq!(px(&buf, 40, 20, 6), (255, 255, 255));
+        // an odd width puts half-covered pixels at the edge
+        let mut b2 = white(40, 20);
+        stroke(&mut Surface { data: &mut b2, w: 40, h: 20 }, &[(5.0, 10.0), (35.0, 10.0)], false, 3.0, RED, None);
+        let edge = px(&b2, 40, 20, 11);
+        assert!(edge.1 > 0 && edge.1 < 255, "{edge:?}");
+    }
+
+    #[test]
+    fn line_ends_are_round_and_extend_by_half_the_width() {
+        let mut buf = white(40, 20);
+        stroke(&mut Surface { data: &mut buf, w: 40, h: 20 }, &[(10.0, 10.0), (30.0, 10.0)], false, 6.0, RED, None);
+        assert_eq!(px(&buf, 40, 8, 10), (255, 0, 0)); // 2 px before the start point, inside the cap
+        assert_eq!(px(&buf, 40, 5, 10), (255, 255, 255));
+    }
+
+    #[test]
+    fn a_corner_is_not_drawn_twice() {
+        // two segments meeting at an angle: the pixel at the corner has the colour of one layer
+        let mut buf = white(30, 30);
+        stroke(&mut Surface { data: &mut buf, w: 30, h: 30 }, &[(5.0, 5.0), (15.0, 15.0), (25.0, 5.0)], false, 8.0, 0x808080, None);
+        assert_eq!(px(&buf, 30, 15, 15), (128, 128, 128));
+    }
+
+    #[test]
+    fn dashes_leave_gaps() {
+        let mut buf = white(100, 10);
+        stroke(&mut Surface { data: &mut buf, w: 100, h: 10 }, &[(0.0, 5.0), (100.0, 5.0)], false, 2.0, RED, Some((10.0, 10.0)));
+        let on: Vec<bool> = (0..100).map(|x| px(&buf, 100, x, 5) != (255, 255, 255)).collect();
+        assert!(on[5] && !on[15] && on[25] && !on[35], "{on:?}");
+        let painted = on.iter().filter(|&&b| b).count();
+        assert!((40..70).contains(&painted), "{painted}");
+    }
+
+    #[test]
+    fn a_closed_stroke_draws_the_last_side() {
+        let mut buf = white(30, 30);
+        stroke(&mut Surface { data: &mut buf, w: 30, h: 30 }, &[(5.0, 5.0), (25.0, 5.0), (25.0, 25.0), (5.0, 25.0)], true, 2.0, RED, None);
+        assert_eq!(px(&buf, 30, 5, 15), (255, 0, 0)); // the left side
+        assert_eq!(px(&buf, 30, 15, 15), (255, 255, 255)); // the inside stays empty
+    }
+
+    #[test]
+    fn drawing_outside_the_surface_is_clipped_not_a_crash() {
+        let mut buf = white(10, 10);
+        stroke(&mut Surface { data: &mut buf, w: 10, h: 10 }, &[(-50.0, -50.0), (60.0, 60.0)], false, 3.0, RED, None);
+        stroke(&mut Surface { data: &mut buf, w: 10, h: 10 }, &[(500.0, 500.0), (600.0, 600.0)], false, 3.0, RED, None);
+        fill(&mut Surface { data: &mut buf, w: 10, h: 10 }, &[(-10.0, -10.0), (30.0, -10.0), (30.0, 30.0)], RED);
+        assert_eq!(buf.len(), 400);
+    }
+
+    #[test]
+    fn a_filled_triangle_has_its_area() {
+        let mut buf = white(40, 40);
+        fill(&mut Surface { data: &mut buf, w: 40, h: 40 }, &[(5.0, 5.0), (35.0, 5.0), (5.0, 35.0)], 0x000000);
+        let dark: f32 = (0..40 * 40).map(|i| 1.0 - buf[i * 4] as f32 / 255.0).sum();
+        assert!((dark - 450.0).abs() < 12.0, "{dark}"); // 30 * 30 / 2
+        assert_eq!(px(&buf, 40, 10, 10), (0, 0, 0));
+        assert_eq!(px(&buf, 40, 30, 30), (255, 255, 255));
+    }
+}

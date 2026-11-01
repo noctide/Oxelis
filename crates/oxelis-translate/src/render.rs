@@ -8,6 +8,10 @@ use crate::text::{cells, is_wide, take_cells};
 /// Breaks `text` into lines of at most `width` cells: at spaces in Latin text, anywhere between
 /// two CJK characters (but not before a closing punctuation mark).
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    // a line break in the text is a line break in the result
+    if text.contains('\n') {
+        return text.split('\n').flat_map(|part| if part.is_empty() { vec![String::new()] } else { wrap(part, width) }).collect();
+    }
     let width = width.max(8);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -176,6 +180,12 @@ mod tests {
         let out = side_by_side(&lines, &blocks, &[Some("Search this tab with Search Mode, translated".to_string())], 60);
         assert!(out.iter().all(|r| cells(r) <= 60), "{out:?}");
         assert!(out.iter().any(|r| r.contains("Google")));
+    }
+
+    #[test]
+    fn line_breaks_in_the_text_are_kept() {
+        assert_eq!(wrap("first line\nsecond line is longer than eight", 12), vec!["first line", "second line", "is longer", "than eight"]);
+        assert_eq!(wrap("a\n\nb", 12), vec!["a", "", "b"]);
     }
 
     #[test]

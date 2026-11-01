@@ -9,9 +9,15 @@ mod png;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ocr;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod annot;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod handles;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod raster;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod select;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod shapes;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toolbar;
 

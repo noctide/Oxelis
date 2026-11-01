@@ -1478,7 +1478,8 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) -> Option<Rect> 
         Some(Ok((engine, lines))) => (format!("译文   {engine}"), lines.clone()),
         Some(Err(e)) => {
             // a message is text like any other: break it to the room the screen has
-            let room = ((st.width - 80) / st.cell_w.get().max(6)).max(30) as usize;
+            // no wider than the original panel: a message is no reason for a panel across the screen
+            let room = (((original.w - 28).min(st.width - 80)) / st.cell_w.get().max(6)).max(30) as usize;
             ("翻译失败".to_string(), oxelis_translate::render::wrap(e, room))
         }
     };

@@ -105,7 +105,7 @@ pub fn spawn(hwnd: isize, lines: Vec<String>, max_cells: usize) {
             };
             match pick {
                 None if offers.is_empty() => Err(format!(
-                    "没有翻译插件。Oxelis 本身不带翻译引擎：把翻译插件的文件夹放进 {} ，其他来源的插件放 community，并在托盘菜单的「插件」里启用",
+                    "没有翻译插件。\nOxelis 本身不带翻译引擎，要翻译请安装翻译插件：\n1. 从 https://github.com/noctide/oxelis-meadow 下载官方插件\n2. 放进 {}\n（托盘菜单「插件…」可以启用和设置）",
                     root.join("official").display()
                 )),
                 None => Err(format!(
