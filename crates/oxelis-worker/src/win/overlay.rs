@@ -722,6 +722,40 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
+/// Draws `text` at (x, y), left aligned, in one call.
+unsafe fn draw_run(dc: HDC, text: &str, x: i32, y: i32, line_h: i32) {
+    let w = wide(text);
+    let mut r = RECT { left: x, top: y, right: x + 100_000, bottom: y + line_h };
+    DrawTextW(dc, w.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_EXPANDTABS);
+}
+
+/// One line of the result panel on a fixed grid of `cell_w`-wide cells. Runs of narrow characters
+/// are drawn together (the font is monospaced, so they fall on the grid by themselves); every CJK
+/// character is placed on its own, two cells wide, because the fallback font a CJK glyph comes from
+/// has no relation to the width of a Latin character and would shift everything after it.
+unsafe fn draw_grid_line(dc: HDC, line: &str, x: i32, y: i32, cell_w: i32, line_h: i32) {
+    let (mut col, mut run, mut run_col) = (0i32, String::new(), 0i32);
+    for ch in line.chars() {
+        if crate::ocr::is_cjk(ch) {
+            if !run.is_empty() {
+                draw_run(dc, &run, x + run_col * cell_w, y, line_h);
+                run.clear();
+            }
+            draw_run(dc, &ch.to_string(), x + col * cell_w, y, line_h);
+            col += 2;
+        } else {
+            if run.is_empty() {
+                run_col = col;
+            }
+            run.push(ch);
+            col += 1;
+        }
+    }
+    if !run.is_empty() {
+        draw_run(dc, &run, x + run_col * cell_w, y, line_h);
+    }
+}
+
 unsafe fn text_size(dc: HDC, text: &str) -> (i32, i32) {
     let w = wide(text);
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -760,7 +794,9 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
         (None, true, false) => "Ctrl+C 复制   Enter 复制并关闭   Esc 关闭".to_string(),
         (None, false, _) => "Esc 关闭".to_string(),
     };
-    let body_w = body.iter().map(|l| text_size(dc, l).0).max().unwrap_or(0);
+    // the panel is a grid: every character sits in a cell of this width, a CJK character in two
+    let cell_w = text_size(dc, "M").0.max(6);
+    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
     SelectObject(dc, st.font);
     let hint = format!("{tag}{hint}");
     let (hint_w, hint_h) = text_size(dc, &hint);
@@ -789,10 +825,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
     SetTextColor(dc, WHITE);
     let top = y + 8 + hint_h + 8;
     for (i, line) in body.iter().enumerate() {
-        let wl = wide(line);
-        let ly = top + i as i32 * line_h;
-        let mut lr = RECT { left: x + 14, top: ly, right: x + pw - 14, bottom: ly + line_h };
-        DrawTextW(dc, wl.as_ptr(), -1, &mut lr, DT_SINGLELINE | DT_NOPREFIX | DT_EXPANDTABS);
+        draw_grid_line(dc, line, x + 14, top + i as i32 * line_h, cell_w, line_h);
     }
     SelectObject(dc, old);
 }

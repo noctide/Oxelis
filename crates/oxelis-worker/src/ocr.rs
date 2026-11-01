@@ -137,6 +137,70 @@ fn row_center(row: &[Word], typical_h: f32) -> f32 {
     median(&mut cs).unwrap_or(0.0)
 }
 
+/// Where a box is anchored on the column grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Anchor {
+    /// Its left edge sits at this x.
+    Left(f32),
+    /// Its right edge sits at this x (a right-aligned column such as menu shortcuts).
+    Right(f32),
+}
+
+/// Chains values that are no further apart than `tol` into groups; returns, for every input index, the
+/// size of its group and the group's median.
+fn cluster(values: &[f32], tol: f32) -> Vec<(usize, f32)> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let mut out = vec![(1usize, 0.0f32); values.len()];
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && values[order[end]] - values[order[end - 1]] <= tol {
+            end += 1;
+        }
+        let mut group: Vec<f32> = order[start..end].iter().map(|&i| values[i]).collect();
+        let med = median(&mut group).unwrap_or(0.0);
+        for &i in &order[start..end] {
+            out[i] = (end - start, med);
+        }
+        start = end;
+    }
+    out
+}
+
+/// Snaps boxes onto a grid of columns. The detector's boxes jitter by a few pixels (measured: the
+/// labels of one menu column start anywhere between x = 1243 and 1247) while a character is about
+/// 9 px wide, so rounding every box on its own puts neighbours in a column on different cells.
+/// Boxes whose left edges are close share one column; a column of at least three boxes with the
+/// same right edge (shortcuts, prices) is aligned by that edge instead.
+fn anchors(rows: &[Vec<Word>], cw: f32, mode: LayoutMode) -> Vec<Vec<Anchor>> {
+    if mode == LayoutMode::Words {
+        return rows.iter().map(|r| r.iter().map(|w| Anchor::Left(w.x)).collect()).collect();
+    }
+    let tol = (0.6 * cw).max(3.0);
+    let flat: Vec<&Word> = rows.iter().flatten().collect();
+    let left = cluster(&flat.iter().map(|w| w.x).collect::<Vec<_>>(), tol);
+    let right = cluster(&flat.iter().map(|w| w.x + w.w).collect::<Vec<_>>(), tol);
+    let mut k = 0;
+    rows.iter()
+        .map(|r| {
+            r.iter()
+                .map(|w| {
+                    let (l, rt) = (left[k], right[k]);
+                    k += 1;
+                    if l.0 >= 2 && l.0 >= rt.0 {
+                        Anchor::Left(l.1)
+                    } else if rt.0 >= 3 {
+                        Anchor::Right(rt.1)
+                    } else {
+                        Anchor::Left(w.x)
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Rebuilds the text with the original indentation, column gaps and block separation.
 pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
     let rows = rows(words, mode);
@@ -151,7 +215,16 @@ pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
         median(&mut hs).unwrap_or(8.0)
     });
     let cw = cw.max(1.0);
-    let x_min = rows.iter().flatten().map(|w| w.x).fold(f32::INFINITY, f32::min);
+    let grid = anchors(&rows, cw, mode);
+    let x_min = rows
+        .iter()
+        .zip(&grid)
+        .flat_map(|(r, a)| r.iter().zip(a))
+        .map(|(w, a)| match a {
+            Anchor::Left(x) => *x,
+            Anchor::Right(xe) => xe - w.w,
+        })
+        .fold(f32::INFINITY, f32::min);
 
     // line pitch: the spacing of ordinary consecutive lines
     let typ = typical_height(&rows.iter().flatten().cloned().collect::<Vec<_>>());
@@ -178,10 +251,14 @@ pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
         }
         let mut line = String::new();
         let mut prev_end: Option<f32> = None;
-        for w in row {
+        for (w, anchor) in row.iter().zip(&grid[i]) {
             let text = w.text.trim();
             let used = cells(&line);
-            let want = ((w.x - x_min) / cw).round().max(0.0) as usize;
+            let want = match anchor {
+                Anchor::Left(x) => ((x - x_min) / cw).round().max(0.0) as usize,
+                // right-aligned: the end column is shared, the start follows from the text's own width
+                Anchor::Right(xe) => (((xe - x_min) / cw).round().max(0.0) as usize).saturating_sub(cells(text)),
+            };
             match prev_end {
                 // close to the previous word: an ordinary space, however the columns round.
                 // Chinese characters touch each other: no space between two of them.
@@ -555,5 +632,79 @@ mod tests {
         let boxes = [line("Name", 0.0, 0.0, 20.0, 20.0), line("Version", 28.0, 0.0, 35.0, 20.0)];
         assert_eq!(layout(&boxes, LayoutMode::Lines), vec!["Name  Version"]);
         assert_eq!(layout(&boxes, LayoutMode::Words), vec!["Name Version"]);
+    }
+
+    // --- the grid: boxes that are in one column share one ---------------------------------------
+
+    /// The right-hand menu of the user's bilingual screenshot, as the detector returned it
+    /// (x, y, w, h): the left edges of the labels jitter between 1243 and 1247.
+    fn menu_boxes() -> Vec<Word> {
+        vec![
+            line("Print..", 1244.0, 12.0, 46.0, 22.0),
+            line("Ctrl+P", 1472.0, 12.0, 43.0, 22.0),
+            line("Search this tab with Search Mode", 1244.0, 39.0, 188.0, 24.0),
+            line("Translate.", 1247.0, 67.0, 65.0, 24.0),
+            line("回", 1217.0, 93.0, 30.0, 27.0), // the icon of the row below, overlapping its label
+            line("Find and edit", 1243.0, 95.0, 87.0, 24.0),
+            line("Cast, save, and share", 1245.0, 123.0, 124.0, 24.0),
+        ]
+    }
+
+    #[test]
+    fn labels_of_one_menu_column_start_in_the_same_cell() {
+        let out = layout(&menu_boxes(), LayoutMode::Lines);
+        let starts: Vec<usize> = ["Print..", "Search", "Translate.", "Find", "Cast"]
+            .iter()
+            .map(|label| {
+                let row = out.iter().find(|l| l.contains(label)).unwrap_or_else(|| panic!("{label} in {out:?}"));
+                // in cells, not characters: the icon "回" is one character but two cells wide
+                cells(&row[..row.find(label).unwrap()])
+            })
+            .collect();
+        assert!(starts.iter().all(|s| *s == starts[0]), "{starts:?}\n{}", out.join("\n"));
+    }
+
+    #[test]
+    fn right_aligned_shortcuts_end_in_the_same_cell() {
+        let boxes = [
+            line("New tab", 60.0, 0.0, 60.0, 20.0),
+            line("Ctrl+T", 300.0, 0.0, 54.0, 20.0),
+            line("New incognito window", 60.0, 30.0, 180.0, 20.0),
+            line("Ctrl+Shift+N", 282.0, 30.0, 72.0, 20.0),
+            line("Downloads", 60.0, 60.0, 81.0, 20.0),
+            line("Ctrl+J", 311.0, 60.0, 43.0, 20.0),
+        ];
+        let out = layout(&boxes, LayoutMode::Lines);
+        let ends: Vec<usize> = out.iter().map(|l| l.chars().count()).collect();
+        assert!(ends.iter().all(|e| *e == ends[0]), "{ends:?}\n{}", out.join("\n"));
+    }
+
+    #[test]
+    fn different_indents_are_not_merged_into_one_column() {
+        // code with a 4-character indent (36 px at 9 px per character) must keep its levels
+        let boxes = [
+            line("fn main() {", 0.0, 0.0, 99.0, 20.0),
+            line("let x = 1;", 36.0, 30.0, 90.0, 20.0),
+            line("if x {", 36.0, 60.0, 54.0, 20.0),
+            line("y();", 72.0, 90.0, 36.0, 20.0),
+        ];
+        let out = layout(&boxes, LayoutMode::Lines);
+        assert_eq!(out, vec!["fn main() {", "    let x = 1;", "    if x {", "        y();"]);
+    }
+
+    #[test]
+    fn a_box_with_no_partner_keeps_its_own_position() {
+        let boxes = [line("alone", 100.0, 0.0, 45.0, 20.0), line("other row", 0.0, 30.0, 81.0, 20.0)];
+        let out = layout(&boxes, LayoutMode::Lines);
+        assert_eq!(out[0].find("alone"), Some(11)); // 100 px / 9 px per character
+    }
+
+    #[test]
+    fn clustering_chains_close_values_and_reports_the_median() {
+        let c = cluster(&[10.0, 12.0, 14.0, 40.0, 100.0, 101.0], 3.0);
+        assert_eq!(c[0], (3, 12.0));
+        assert_eq!(c[2], (3, 12.0));
+        assert_eq!(c[3], (1, 40.0));
+        assert_eq!(c[4], (2, 101.0)); // the upper of the two middle values
     }
 }
