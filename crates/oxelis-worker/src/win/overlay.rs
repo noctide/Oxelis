@@ -700,7 +700,9 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                 }
             });
             InvalidateRect(hwnd, null(), 0);
-        } else if key == b'C' as u16 && ctrl && GetKeyState(VK_SHIFT as i32) < 0 {
+        } else if (key == b'Y' as u16 && !ctrl) || (key == b'C' as u16 && ctrl && GetKeyState(VK_SHIFT as i32) < 0) {
+            // Y: another program may own the global hotkey Ctrl+Shift+C, and then the overlay never
+            // sees it
             copy_translation(hwnd);
         } else if key == b'C' as u16 && ctrl {
             copy_result(hwnd);
@@ -972,7 +974,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
             format!("第 {}–{} 行 / 共 {total} 行   滚轮翻页   Ctrl+C 复制全部   Esc 关闭", start + 1, start + max_lines)
         }
         (None, true, false) => format!(
-            "Ctrl+C 复制   Enter 复制并关闭   T 翻译   I 图标   G 网格   {}Esc 关闭",
+            "Ctrl+C 复制   Enter 复制并关闭   T 翻译   Y 复制译文   I 图标   G 网格   {}Esc 关闭",
             if st.alt.is_some() { "Tab 切换快速/精准   " } else { "" }
         ),
         (None, false, _) => "Esc 关闭".to_string(),
@@ -1060,7 +1062,16 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) {
         None => ("译文".to_string(), vec!["翻译中…".to_string()]),
         Some(Ok((_, lines))) if lines.is_empty() => ("译文".to_string(), vec!["（没有需要翻译的文字）".to_string()]),
         Some(Ok((engine, lines))) => (format!("译文   {engine}"), lines.clone()),
-        Some(Err(e)) => ("翻译失败".to_string(), vec![e.clone()]),
+        Some(Err(e)) => {
+            // a message is text like any other: break it to the room the screen has
+            let room = ((st.width - 80) / st.cell_w.get().max(6)).max(30) as usize;
+            ("翻译失败".to_string(), oxelis_translate::render::wrap(e, room))
+        }
+    };
+    // the news of the copy command belongs to this panel
+    let title = match st.notice {
+        Some(n) if n.starts_with("译文") => format!("{title}   {n}"),
+        _ => title,
     };
     let old = SelectObject(dc, st.mono);
     let line_h = text_size(dc, "Ag").1.max(14) + 2;
