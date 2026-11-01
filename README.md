@@ -1,52 +1,54 @@
 # Oxelis
 
-Resident screen capture, text recognition and translation tool for Windows, built as a small container with a plugin host.
+**English** | [简体中文](README.zh-CN.md)
 
-**设计原则**：极致性能、常驻低占用、由插件承担其余功能。程序本体仅包含截屏、选区与编辑器、版面重建和插件宿主，不内置任何翻译或 OCR 模型；这些能力以插件形式提供，由用户自行安装。他人的成果一律标明原名与来源，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+A resident screen capture, text recognition and translation tool for Windows, built as a small container with a plugin host.
 
-## 组成
+**Principles**: top performance, a minimal resident footprint, and plugins for everything else. The program itself contains only screen capture, the selection and editor, text layout reconstruction and the plugin host. It contains no translation or OCR model; those capabilities are provided by plugins that the user installs. Every work of others is named as its owner names it, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-| 组件 | 作用 |
+## Components
+
+| Component | Purpose |
 |---|---|
-| `oxelis-daemon` | 常驻进程：托盘、全局热键（默认 Ctrl+Shift+Y）、即时截屏，按需启动 worker |
-| `oxelis-worker` | 按需进程：选区覆盖层与编辑器、文字识别、翻译、插件管理页、钉图宿主，以及供 MCP 桥使用的命令行模式 |
-| `oxelis-host` | MCP 桥：使 AI 助手可以读取屏幕文字并翻译（须先启用插件 `mcp-server`） |
-| `oxelis-plugins` | 插件宿主：清单、权限、QuickJS 沙箱、签名目录与安装 |
-| `oxelis-ml` | 供 `oxelis.ml` 使用的 ONNX Runtime 后端 |
-| `oxelis-ppocr` | PaddleOCR 系列 PP-OCR 模型的推理运行器（模型由插件 `paddleocr` 提供） |
-| `oxelis-i18n` | 界面语言：内置英文与简体中文，其他语言由语言包插件提供 |
-| `oxelis-translate` | 翻译流水线：文本分块、引擎接口、并排版面 |
-| `oxelis-ipc` | daemon 与 worker 共用的帧格式 |
+| `oxelis-daemon` | Resident process: tray icon, global hotkey (default Ctrl+Shift+Y), instant capture; starts the worker on demand |
+| `oxelis-worker` | On-demand process: selection overlay and editor, text recognition, translation, plugin manager, pinned-picture host, and the command-line modes used by the MCP bridge |
+| `oxelis-host` | MCP bridge: lets AI assistants read and translate on-screen text (requires the `mcp-server` plugin) |
+| `oxelis-plugins` | Plugin host: manifests, permissions, QuickJS sandbox, signed catalog and installation |
+| `oxelis-ml` | ONNX Runtime backend for `oxelis.ml` |
+| `oxelis-ppocr` | Inference runner for the PP-OCR models published with PaddleOCR (the models come from the `paddleocr` plugin) |
+| `oxelis-i18n` | Interface language: built-in English and Simplified Chinese; other languages come from language-pack plugins |
+| `oxelis-translate` | Translation pipeline: text blocks, engine interface, side-by-side layout |
+| `oxelis-ipc` | Frame format shared by the daemon and the worker |
 
-插件库与官方插件：[oxelis-meadow](https://github.com/noctide/oxelis-meadow)。
+The plugin hub with the official plugins: [oxelis-meadow](https://github.com/noctide/Oxelis-meadow).
 
-## 目录
+## Repository layout
 
-| 路径 | 内容 |
+| Path | Contents |
 |---|---|
-| `docs/design.md` | 设计文档：架构、进程分层、OCR 与翻译方案、插件体系、编辑器规格、实测结果 |
-| `plugins/official/` | 官方插件源码 |
-| `tools/` | 获取 OCR 模型包、生成第三方清单、测试系统 OCR 的脚本 |
-| `prototype/` | 版式重建与 OCR 引擎对比的 Python 原型（仅供开发） |
-| `assets/icons/` | 图标草图（SVG） |
-| `THIRD_PARTY_NOTICES.md` | 所有引用的作品、方法与规范，及其作者与许可 |
+| `docs/design.md` | Design document (Chinese): architecture, process layers, OCR and translation, the plugin system, editor specification, measurements |
+| `docs/verification-checklist.md` | Checklist for verification on a real Windows machine (Chinese) |
+| `plugins/official/` | Source of the official plugins |
+| `tools/` | Fetching the OCR model pack, generating the third-party notices, the repository guard, test scripts |
+| `prototype/` | Python prototypes for layout reconstruction and OCR engine comparison (development only) |
+| `assets/icons/` | Icon sketches (SVG) |
+| `THIRD_PARTY_NOTICES.md` | Every work, method and specification used, with authors and licenses |
+| `CONTRIBUTING.md` | Contribution rules and the guard against leaking personal data (run `sh tools/install-hooks.sh` before the first commit) |
 
-## 构建与测试
+## Build and test
 
 ```bash
-cargo test --workspace --release                          # 单元与集成测试（任意平台）
-cargo build --release --target x86_64-pc-windows-gnu      # 在 Linux 上交叉编译 Windows 可执行文件
-cargo build --release                                     # 在 Windows 上直接编译
+cargo test --workspace --release                          # unit and integration tests (any platform)
+cargo build --release --target x86_64-pc-windows-gnu      # cross-compile the Windows executables on Linux
+cargo build --release                                     # build directly on Windows
 ```
 
-界面语言默认跟随 Windows，可用环境变量 `OXELIS_LANG`（如 `en`、`zh-CN`、`zh-TW`）指定。
+Cross-compiling needs `rustup target add x86_64-pc-windows-gnu` and `gcc-mingw-w64-x86-64`. The real-inference test of `oxelis-ml` needs the environment variable `OXELIS_ORT_LIB` to point at an ONNX Runtime library; it is skipped when unset. The interface language follows Windows and can be forced with `OXELIS_LANG` (for example `en`, `zh-CN`, `zh-TW`).
 
-交叉编译需要 `rustup target add x86_64-pc-windows-gnu` 与 `gcc-mingw-w64-x86-64`。`oxelis-ml` 的真实推理测试需要设置环境变量 `OXELIS_ORT_LIB` 指向 ONNX Runtime 库文件，未设置时跳过。
+## Status
 
-## 状态
+The core features are implemented and tested on Linux. The Windows user-interface parts (overlay, editor, plugin manager, pinned pictures, DPAPI, MCP) are cross-compiled but not yet verified on a real machine; the verification status of each part is in section 30 of `docs/design.md`, and `docs/verification-checklist.md` lists what remains to be checked.
 
-核心功能已实现并在 Linux 上测试；Windows 界面部分（覆盖层、编辑器、插件管理页、钉图、DPAPI、MCP）仅完成交叉编译，各项的验证状态见 `docs/design.md` 第 30 节。
+## License
 
-## 许可
-
-Apache-2.0，见 [LICENSE](LICENSE)。引用的第三方作品遵循各自的许可。
+Apache-2.0, see [LICENSE](LICENSE). Third-party works keep their own licenses.
