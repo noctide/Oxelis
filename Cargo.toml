@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/oxelis-ipc", "crates/oxelis-daemon", "crates/oxelis-worker"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/noctide/oxelis"
+
+[workspace.dependencies]
+oxelis-ipc = { path = "crates/oxelis-ipc" }
+windows-sys = "0.59"
+
+# Resident-footprint first: small, no unwinding, link-time optimized.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

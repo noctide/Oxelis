@@ -1,0 +1,297 @@
+mod autostart;
+mod capture;
+mod mem;
+mod shm;
+mod wide;
+
+use crate::hotkey;
+use oxelis_ipc::{frame_mapping_name, FrameHeader, PixelFormat};
+use shm::SharedFrame;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use wide::{fill, wide};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
+};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW,
+};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const HOTKEY_CAPTURE: i32 = 1;
+const TRAY_ID: u32 = 1;
+
+const CMD_DELAYED: usize = 1001;
+const CMD_AUTOSTART: usize = 1002;
+const CMD_QUIT: usize = 1003;
+
+const DELAY_MS: u64 = 3000;
+
+static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static HOTKEY_SPEC: OnceLock<String> = OnceLock::new();
+
+/// The hotkey that actually registered ("" = none). Used for the tray tooltip and autostart.
+fn registered_hotkey() -> Option<&'static str> {
+    HOTKEY_SPEC.get().map(String::as_str).filter(|s| !s.is_empty())
+}
+
+/// Registers the first candidate that works. A failure is reported on the console and never
+/// blocks start-up: the tray menu stays usable.
+unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
+    let mut explicit = None;
+    let mut allow_alt = false;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--hotkey" => explicit = it.next(),
+            "--allow-alt" => allow_alt = true,
+            other => eprintln!("ignoring unknown argument: {other}"),
+        }
+    }
+    let plan = hotkey::plan(explicit.as_deref(), allow_alt);
+    for note in &plan.notes {
+        eprintln!("note: {note}");
+    }
+    for (spec, hk) in &plan.candidates {
+        if RegisterHotKey(hwnd, HOTKEY_CAPTURE, hk.modifiers | MOD_NOREPEAT, hk.vk) != 0 {
+            if hk.modifiers & hotkey::MOD_ALT != 0 {
+                println!("note: Alt in the hotkey makes browsers close their open menus BEFORE the capture runs.");
+            }
+            return Some(spec.clone());
+        }
+        eprintln!("hotkey {spec} is unavailable (error {}); another program probably owns it", GetLastError());
+    }
+    None
+}
+
+pub fn run() -> i32 {
+    unsafe {
+        // Physical pixels everywhere, so frame coordinates match what is really on screen.
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let hinst = GetModuleHandleW(null());
+        let class_name = wide("OxelisDaemonWindow");
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.as_ptr();
+        if RegisterClassW(&wc) == 0 {
+            eprintln!("RegisterClassW failed");
+            return 1;
+        }
+
+        // A normal (never shown) top-level window, not message-only: message-only windows do
+        // not get the TaskbarCreated broadcast we need to restore the tray icon after Explorer
+        // restarts.
+        let title = wide("Oxelis");
+        let hwnd = CreateWindowExW(
+            0, class_name.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            eprintln!("CreateWindowExW failed");
+            return 1;
+        }
+
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+
+        let registered = register_hotkey(hwnd);
+        HOTKEY_SPEC.set(registered.clone().unwrap_or_default()).ok();
+        add_tray_icon(hwnd);
+        match &registered {
+            Some(spec) => println!("oxelis-daemon ready. Hotkey: {spec}  (tray icon: right-click for menu)"),
+            None => eprintln!(
+                "oxelis-daemon running WITHOUT a hotkey. Use the tray menu (delayed capture), \
+                 or restart with --hotkey <spec>, e.g. --hotkey f8"
+            ),
+        }
+        mem::report("startup");
+        mem::trim();
+        mem::report("startup, after trim");
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        UnregisterHotKey(hwnd, HOTKEY_CAPTURE);
+        0
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY if wparam as i32 == HOTKEY_CAPTURE => {
+            // Logged first, so "the hotkey never reached us" is distinguishable from "capture failed".
+            let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            println!("[hotkey] fired at {ms}");
+            capture_and_dispatch();
+            0
+        }
+        WM_TRAY => {
+            if (lparam as u32) == WM_RBUTTONUP {
+                show_menu(hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            match wparam & 0xFFFF {
+                CMD_DELAYED => {
+                    // Capture from a worker thread after a delay: lets the user open a menu or
+                    // hover a tooltip first. Clicking the tray itself would close such UI.
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(DELAY_MS));
+                        capture_and_dispatch();
+                    });
+                }
+                CMD_AUTOSTART => {
+                    let want = !autostart::is_enabled();
+                    if let Err(e) = autostart::set_enabled(want, registered_hotkey()) {
+                        eprintln!("autostart: {e}");
+                    }
+                }
+                CMD_QUIT => {
+                    remove_tray_icon(hwnd);
+                    PostQuitMessage(0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            remove_tray_icon(hwnd);
+            PostQuitMessage(0);
+            0
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            add_tray_icon(hwnd); // Explorer restarted
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// The critical path. Nothing visible may be created before the screen has been copied.
+fn capture_and_dispatch() {
+    let started = Instant::now();
+    let frame = match capture::capture_virtual_screen() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("capture failed: {e}");
+            return;
+        }
+    };
+    let capture_ms = started.elapsed().as_millis();
+
+    let header = FrameHeader {
+        format: PixelFormat::Bgra8TopDown,
+        width: frame.width,
+        height: frame.height,
+        stride: frame.width * 4,
+        origin_x: frame.x,
+        origin_y: frame.y,
+        captured_at_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        pixel_len: frame.bgra.len() as u64,
+    };
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = frame_mapping_name(std::process::id(), seq);
+    let shared = match SharedFrame::create(&name, &header.encode(), &frame.bgra) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("shared memory failed: {e}");
+            return;
+        }
+    };
+    let (w, h) = (frame.width, frame.height);
+    drop(frame); // free the 8-32 MB buffer now; the section holds the only copy
+
+    let worker = match std::env::current_exe() {
+        Ok(p) => p.with_file_name("oxelis-worker.exe"),
+        Err(e) => {
+            eprintln!("cannot locate worker: {e}");
+            return;
+        }
+    };
+    match std::process::Command::new(&worker).arg("--frame").arg(&name).spawn() {
+        Ok(mut child) => {
+            println!("captured {w}x{h} in {capture_ms} ms -> worker pid {}", child.id());
+            // Hold the section until the worker is done with it, then release it.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                drop(shared);
+            });
+            mem::report("after capture");
+            mem::trim();
+            mem::report("after capture + trim");
+        }
+        Err(e) => eprintln!("cannot start {}: {e}", worker.display()),
+    }
+}
+
+unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = zeroed();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION); // placeholder until the real icon exists
+    let tip = match registered_hotkey() {
+        Some(spec) => format!("Oxelis  ({spec})"),
+        None => "Oxelis  (no hotkey)".to_string(),
+    };
+    fill(&mut nid.szTip, &tip);
+    nid
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    let nid = tray_data(hwnd);
+    if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+        eprintln!("Shell_NotifyIconW(NIM_ADD) failed");
+    }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = tray_data(hwnd);
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, CMD_DELAYED, wide("延时 3 秒截屏").as_ptr());
+    let auto_flag = if autostart::is_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+    AppendMenuW(menu, MF_STRING | auto_flag, CMD_AUTOSTART, wide("开机自启").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, CMD_QUIT, wide("退出").as_ptr());
+
+    let mut pt = zeroed();
+    GetCursorPos(&mut pt);
+    // Required so the menu dismisses when the user clicks elsewhere.
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}

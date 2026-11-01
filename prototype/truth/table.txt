@@ -1,0 +1,4 @@
+Name Version Status
+daemon 0.1.0 Running
+worker 0.1.0 Idle
+plugin-host 0.0.3 Stopped

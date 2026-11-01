@@ -1,0 +1,20 @@
+//! On-demand worker. Today it only proves the hand-off: it opens the frozen frame the daemon
+//! captured, and writes it to a BMP so a human can check that transient UI (e.g. a browser
+//! menu) survived the capture. OCR, translation and the overlay UI will live here later.
+
+#[cfg(any(windows, test))]
+mod bmp;
+
+#[cfg(windows)]
+mod win;
+
+#[cfg(windows)]
+fn main() {
+    std::process::exit(win::run());
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("oxelis-worker currently supports Windows only");
+    std::process::exit(1);
+}

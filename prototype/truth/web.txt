@@ -1,0 +1,7 @@
+Navigation Getting Started
+Home Press the global hotkey to capture a region of the screen and
+Settings recognize the text inside it.
+Plugins You can correct the recognized text before translating it into your
+About target language.
+Notes
+Translation results are shown next to the original text.
