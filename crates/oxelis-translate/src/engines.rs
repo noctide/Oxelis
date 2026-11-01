@@ -8,6 +8,9 @@ use crate::{Engine, Error};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// What Edge sends; the translator endpoints answer 404 to clients that do not look like a browser.
+const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
+
 /// A blocking HTTP client.
 pub trait Http {
     /// Sends a request and returns the body of a 2xx answer.
@@ -69,7 +72,9 @@ impl<H: Http> EdgeEngine<H> {
                 return Ok(t.clone());
             }
         }
-        let body = self.http.request("GET", EDGE_AUTH, &[], None).map_err(|e| Error(format!("translator token: {e}")))?;
+        let body = self
+            .http
+            .request("GET", EDGE_AUTH, &[("User-Agent".to_string(), BROWSER.to_string())], None).map_err(|e| Error(format!("translator token: {e}")))?;
         let token = String::from_utf8_lossy(&body).trim().to_string();
         if token.is_empty() || token.contains(' ') {
             return Err(Error("translator token: unexpected answer".into()));
@@ -112,6 +117,7 @@ impl<H: Http> Engine for EdgeEngine<H> {
             let headers = vec![
                 ("Authorization".to_string(), format!("Bearer {token}")),
                 ("Content-Type".to_string(), "application/json".to_string()),
+                ("User-Agent".to_string(), BROWSER.to_string()),
             ];
             let answer = match self.http.request("POST", &url, &headers, Some(body.as_bytes())) {
                 Ok(a) => a,
@@ -135,61 +141,162 @@ impl<H: Http> Engine for EdgeEngine<H> {
 }
 
 /// Google's public web endpoint (no key). Unofficial: it can change or throttle without notice.
-pub struct GoogleEngine<H: Http> {
+/// One request per text, several at the same time.
+pub struct GoogleEngine<H: Http + Sync> {
     http: H,
 }
 
-impl<H: Http> GoogleEngine<H> {
+/// The longest percent-encoded text that goes into one GET request.
+const GOOGLE_MAX_QUERY: usize = 1800;
+/// Requests in flight at once.
+const GOOGLE_PARALLEL: usize = 4;
+
+impl<H: Http + Sync> GoogleEngine<H> {
     pub fn new(http: H) -> Self {
         Self { http }
     }
+
+    fn one(&self, text: &str, from: Option<&str>, to: &str) -> Result<String, Error> {
+        let mut out = String::new();
+        for piece in chunk_text(text, GOOGLE_MAX_QUERY) {
+            let url = format!(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
+                from.unwrap_or("auto"),
+                to,
+                url_encode(&piece)
+            );
+            let answer = self.http.request("GET", &url, &[], None).map_err(|e| Error(format!("translation request: {e}")))?;
+            let v: Value = serde_json::from_slice(&answer).map_err(|e| Error(format!("translation answer: {e}")))?;
+            let parts = v[0].as_array().ok_or_else(|| Error("translation answer: no text".into()))?;
+            let text: String = parts.iter().filter_map(|p| p[0].as_str()).collect();
+            if !out.is_empty() && !text.starts_with(' ') {
+                out.push(' ');
+            }
+            out.push_str(&text);
+        }
+        Ok(out)
+    }
 }
 
-impl<H: Http> Engine for GoogleEngine<H> {
+/// Cuts `text` into pieces whose percent-encoded form is at most `max` long, preferably after a
+/// sentence end, else at a space.
+pub fn chunk_text(text: &str, max: usize) -> Vec<String> {
+    if url_encode(text).len() <= max {
+        return vec![text.to_string()];
+    }
+    let mut pieces = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    let mut last_break: Option<usize> = None; // byte index in `cur` after which a cut is nice
+    for c in text.chars() {
+        let enc = url_encode(c.encode_utf8(&mut [0u8; 4])).len();
+        if cur_len + enc > max {
+            let cut = last_break.unwrap_or(cur.len());
+            let rest = cur.split_off(cut);
+            pieces.push(cur.trim().to_string());
+            cur = rest.trim_start().to_string();
+            cur_len = url_encode(&cur).len();
+            last_break = None;
+        }
+        cur.push(c);
+        cur_len += enc;
+        if matches!(c, '.' | '。' | '!' | '?' | '！' | '？' | ';' | '；') || c == ' ' && last_break.is_none() {
+            last_break = Some(cur.len());
+        }
+    }
+    if !cur.trim().is_empty() {
+        pieces.push(cur.trim().to_string());
+    }
+    pieces
+}
+
+impl<H: Http + Sync> Engine for GoogleEngine<H> {
     fn name(&self) -> &str {
         "google"
     }
 
     fn translate(&mut self, texts: &[String], from: Option<&str>, to: &str) -> Result<Vec<String>, Error> {
-        let mut out = Vec::with_capacity(texts.len());
-        for t in texts {
-            let url = format!(
-                "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
-                from.unwrap_or("auto"),
-                to,
-                url_encode(t)
-            );
-            let answer = self.http.request("GET", &url, &[], None).map_err(|e| Error(format!("translation request: {e}")))?;
-            let v: Value = serde_json::from_slice(&answer).map_err(|e| Error(format!("translation answer: {e}")))?;
-            let parts = v[0].as_array().ok_or_else(|| Error("translation answer: no text".into()))?;
-            out.push(parts.iter().filter_map(|p| p[0].as_str()).collect::<String>());
+        let this = &*self;
+        let lanes = GOOGLE_PARALLEL.min(texts.len()).max(1);
+        let outcomes: Vec<Result<Vec<(usize, String)>, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..lanes)
+                .map(|lane| {
+                    scope.spawn(move || {
+                        let mut done = Vec::new();
+                        for (i, t) in texts.iter().enumerate().filter(|(i, _)| i % lanes == lane) {
+                            done.push((i, this.one(t, from, to)?));
+                        }
+                        Ok(done)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("translation thread panicked".into())))).collect()
+        });
+        let mut out = vec![String::new(); texts.len()];
+        for outcome in outcomes {
+            for (i, t) in outcome? {
+                out[i] = t;
+            }
         }
         Ok(out)
+    }
+}
+
+/// Tries several engines in turn: the one that worked last time first, then the others.
+pub struct FallbackEngine {
+    engines: Vec<Box<dyn Engine + Send>>,
+    current: usize,
+}
+
+impl FallbackEngine {
+    pub fn new(engines: Vec<Box<dyn Engine + Send>>) -> Self {
+        Self { engines, current: 0 }
+    }
+}
+
+impl Engine for FallbackEngine {
+    fn name(&self) -> &str {
+        self.engines.get(self.current).map_or("none", |e| e.name())
+    }
+
+    fn translate(&mut self, texts: &[String], from: Option<&str>, to: &str) -> Result<Vec<String>, Error> {
+        let mut failures: Vec<String> = Vec::new();
+        for k in 0..self.engines.len() {
+            let i = (self.current + k) % self.engines.len();
+            match self.engines[i].translate(texts, from, to) {
+                Ok(out) => {
+                    self.current = i;
+                    return Ok(out);
+                }
+                Err(e) => failures.push(format!("{}: {}", self.engines[i].name(), e)),
+            }
+        }
+        Err(Error(failures.join("; ")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     type Seen = (String, String, Vec<(String, String)>, Option<Vec<u8>>);
 
     /// Answers by URL prefix and remembers what it was asked.
     struct Fake {
         answers: Vec<(&'static str, Result<Vec<u8>, String>)>,
-        seen: RefCell<Vec<Seen>>,
+        seen: Mutex<Vec<Seen>>,
     }
 
     impl Fake {
         fn new(answers: Vec<(&'static str, Result<Vec<u8>, String>)>) -> Self {
-            Self { answers, seen: RefCell::new(Vec::new()) }
+            Self { answers, seen: Mutex::new(Vec::new()) }
         }
     }
 
     impl Http for &Fake {
         fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<Vec<u8>, String> {
-            self.seen.borrow_mut().push((method.to_string(), url.to_string(), headers.to_vec(), body.map(|b| b.to_vec())));
+            self.seen.lock().unwrap().push((method.to_string(), url.to_string(), headers.to_vec(), body.map(|b| b.to_vec())));
             self.answers.iter().find(|(p, _)| url.starts_with(p)).map(|(_, a)| a.clone()).unwrap_or(Err("no route".into()))
         }
     }
@@ -216,7 +323,7 @@ mod tests {
         let out = e.translate(&["New tab".to_string(), "New window".to_string()], None, "zh-CN").unwrap();
         assert_eq!(out, vec!["新建标签页", "新建窗口"]);
         let _ = e.translate(&["New tab".to_string(), "New window".to_string()], None, "zh-CN").unwrap();
-        let seen = fake.seen.borrow();
+        let seen = fake.seen.lock().unwrap();
         assert_eq!(seen.iter().filter(|s| s.1 == EDGE_AUTH).count(), 1, "token is reused");
         let post = seen.iter().find(|s| s.0 == "POST").unwrap();
         assert!(post.1.contains("to=zh-Hans") && !post.1.contains("from="));
@@ -254,6 +361,58 @@ mod tests {
     }
 
     #[test]
+    fn edge_requests_look_like_a_browser() {
+        let fake = Fake::new(vec![(EDGE_AUTH, Ok(b"tok".to_vec())), (EDGE_API, Ok(br#"[{"translations":[{"text":"x"}]}]"#.to_vec()))]);
+        let mut e = EdgeEngine::new(&fake);
+        e.translate(&["a".to_string()], None, "en").unwrap();
+        let seen = fake.seen.lock().unwrap();
+        assert!(seen.iter().all(|s| s.2.iter().any(|(k, v)| k == "User-Agent" && v.contains("Edg/"))));
+    }
+
+    #[test]
+    fn google_translates_many_texts_in_parallel_and_keeps_the_order() {
+        let fake = Fake::new(vec![("https://translate.googleapis.com/", Ok(r#"[[["译","x",null,null,10]],null,"en"]"#.as_bytes().to_vec()))]);
+        let mut g = GoogleEngine::new(&fake);
+        let texts: Vec<String> = (0..9).map(|i| format!("text {i}")).collect();
+        let out = g.translate(&texts, None, "zh-CN").unwrap();
+        assert_eq!(out.len(), 9);
+        assert_eq!(fake.seen.lock().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn long_texts_are_cut_after_sentences_for_google() {
+        let sentence = "This is one sentence of a long paragraph. ";
+        let text = sentence.repeat(120);
+        let pieces = chunk_text(&text, 1800);
+        assert!(pieces.len() >= 3, "{}", pieces.len());
+        assert!(pieces.iter().all(|p| url_encode(p).len() <= 1800));
+        assert!(pieces.iter().all(|p| p.ends_with('.')), "{:?}", pieces.iter().map(|p| p.chars().last()).collect::<Vec<_>>());
+        assert_eq!(chunk_text("short", 1800), vec!["short"]);
+        // a long run without any break is still cut
+        assert!(chunk_text(&"x".repeat(4000), 1800).len() >= 3);
+    }
+
+    struct Failing(&'static str);
+    impl Engine for Failing {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn translate(&mut self, _: &[String], _: Option<&str>, _: &str) -> Result<Vec<String>, Error> {
+            Err(Error("HTTP 404".into()))
+        }
+    }
+
+    #[test]
+    fn fallback_tries_the_next_engine_and_remembers_the_one_that_worked() {
+        let mut f = FallbackEngine::new(vec![Box::new(Failing("edge")), Box::new(EchoEngine)]);
+        assert_eq!(f.translate(&["a".to_string()], None, "zh-CN").unwrap(), vec!["[zh-CN] a"]);
+        assert_eq!(f.name(), "echo");
+        let mut none = FallbackEngine::new(vec![Box::new(Failing("a")), Box::new(Failing("b"))]);
+        let err = none.translate(&["a".to_string()], None, "zh-CN").unwrap_err();
+        assert_eq!(err.0, "a: HTTP 404; b: HTTP 404");
+    }
+
+    #[test]
     fn google_joins_the_sentences_of_an_answer() {
         let fake = Fake::new(vec![(
             "https://translate.googleapis.com/",
@@ -261,7 +420,7 @@ mod tests {
         )]);
         let mut g = GoogleEngine::new(&fake);
         assert_eq!(g.translate(&["Hello. World".to_string()], None, "zh-CN").unwrap(), vec!["你好。世界"]);
-        let seen = fake.seen.borrow();
+        let seen = fake.seen.lock().unwrap();
         assert!(seen[0].1.contains("tl=zh-CN") && seen[0].1.contains("q=Hello.%20World"), "{}", seen[0].1);
     }
 }

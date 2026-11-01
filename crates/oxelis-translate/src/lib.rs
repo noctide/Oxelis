@@ -17,7 +17,7 @@ pub mod render;
 pub mod text;
 
 pub use blocks::{split, Block};
-pub use engines::{EchoEngine, EdgeEngine, GoogleEngine, Http};
+pub use engines::{EchoEngine, EdgeEngine, FallbackEngine, GoogleEngine, Http};
 pub use render::side_by_side;
 
 /// Anything that went wrong while translating, as text for the user.

@@ -68,7 +68,7 @@ pub struct OcrOptions {
 
 /// Posted by the OCR thread; `lparam` carries a `Box<OcrPayload>`.
 const WM_OCR_DONE: u32 = WM_APP + 1;
-/// Posted by the translation thread; `lparam` carries a `Box<Result<Vec<String>, String>>`.
+/// Posted by the translation thread; `lparam` carries a `Box<Result<(String, Vec<String>), String>>` (engine used, grid).
 const WM_TRANSLATE_DONE: u32 = WM_APP + 2;
 /// A recognition result kept for Tab: lines (or the error), time taken, engine, doubtful stretches.
 type Recognition = (Result<Vec<String>, String>, u128, Source, Vec<Vec<crate::ocr::Mark>>);
@@ -121,6 +121,9 @@ struct State {
     dim: Dib,
     font: HFONT,
     mono: HFONT,
+    /// For CJK characters in the result grid: one face for all of them, so that no glyph comes from
+    /// a different fallback font than its neighbours.
+    cjk: HFONT,
     accent: HBRUSH,
     label_bg: HBRUSH,
     /// Guide-line colors: a dark band with a white center is visible on any background.
@@ -155,7 +158,7 @@ struct State {
     /// Draw the character grid behind the text (key `G`).
     grid: bool,
     /// The translation as a grid of its own, once it has arrived (or why it failed).
-    translation: Option<Result<Vec<String>, String>>,
+    translation: Option<Result<(String, Vec<String>), String>>,
     /// A translation request is running.
     translating: bool,
     /// Show the translation panel (key `T`).
@@ -255,6 +258,10 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
             mono_face.as_ptr(),
         );
+        let cjk = CreateFontW(
+            -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
+            face.as_ptr(),
+        );
         let state = State {
             width: w,
             height: h,
@@ -263,6 +270,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             dim,
             font,
             mono,
+            cjk,
             accent: CreateSolidBrush(ACCENT),
             label_bg: CreateSolidBrush(LABEL_BG),
             dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
@@ -300,6 +308,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
                 free_dib(&st.dim);
                 DeleteObject(st.font);
                 DeleteObject(st.mono);
+                DeleteObject(st.cjk);
                 DeleteObject(st.accent);
                 DeleteObject(st.label_bg);
                 DeleteObject(st.dark);
@@ -603,7 +612,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TRANSLATE_DONE => {
             // SAFETY: lparam is the pointer `post_translation` leaked with Box::into_raw, delivered once.
-            let result = *Box::from_raw(lparam as *mut Result<Vec<String>, String>);
+            let result = *Box::from_raw(lparam as *mut Result<(String, Vec<String>), String>);
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.translating = false;
@@ -738,7 +747,7 @@ unsafe fn start_translation(hwnd: HWND) {
 }
 
 /// Delivers a translation to the overlay's message loop (callable from any thread).
-pub(super) fn post_translation(hwnd: isize, result: Result<Vec<String>, String>) {
+pub(super) fn post_translation(hwnd: isize, result: Result<(String, Vec<String>), String>) {
     let raw = Box::into_raw(Box::new(result));
     // SAFETY: plain message post; if the window is already gone, take the allocation back.
     unsafe {
@@ -751,7 +760,7 @@ pub(super) fn post_translation(hwnd: isize, result: Result<Vec<String>, String>)
 /// Copies the translation (Ctrl+Shift+C).
 unsafe fn copy_translation(hwnd: HWND) -> bool {
     let text = STATE.with(|s| match s.borrow().as_ref().and_then(|st| st.translation.as_ref()) {
-        Some(Ok(lines)) if !lines.is_empty() => Some(lines.join("\r\n")),
+        Some(Ok((_, lines))) if !lines.is_empty() => Some(lines.join("\r\n")),
         _ => None,
     });
     let Some(text) = text else { return false };
@@ -897,7 +906,7 @@ unsafe fn draw_run(dc: HDC, text: &str, x: i32, y: i32, line_h: i32) {
 /// are drawn together (the font is monospaced, so they fall on the grid by themselves); every CJK
 /// character is placed on its own, two cells wide, because the fallback font a CJK glyph comes from
 /// has no relation to the width of a Latin character and would shift everything after it.
-unsafe fn draw_grid_line(dc: HDC, line: &str, x: i32, y: i32, cell_w: i32, line_h: i32) {
+unsafe fn draw_grid_line(dc: HDC, line: &str, (x, y): (i32, i32), (cell_w, line_h): (i32, i32), (latin, cjk): (HFONT, HFONT)) {
     let (mut col, mut run, mut run_col) = (0i32, String::new(), 0i32);
     for ch in line.chars() {
         if crate::ocr::is_cjk(ch) {
@@ -905,7 +914,9 @@ unsafe fn draw_grid_line(dc: HDC, line: &str, x: i32, y: i32, cell_w: i32, line_
                 draw_run(dc, &run, x + run_col * cell_w, y, line_h);
                 run.clear();
             }
+            SelectObject(dc, cjk);
             draw_run(dc, &ch.to_string(), x + col * cell_w, y, line_h);
+            SelectObject(dc, latin);
             col += 2;
         } else {
             if run.is_empty() {
@@ -1027,7 +1038,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     SelectObject(dc, st.mono);
     SetTextColor(dc, WHITE);
     for (i, line) in body.iter().enumerate() {
-        draw_grid_line(dc, line, x + 14, top + i as i32 * line_h, cell_w, line_h);
+        draw_grid_line(dc, line, (x + 14, top + i as i32 * line_h), (cell_w, line_h), (st.mono, st.cjk));
     }
     SelectObject(dc, old);
     panel
@@ -1041,8 +1052,8 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) {
     }
     let (title, mut body): (String, Vec<String>) = match &st.translation {
         None => ("译文".to_string(), vec!["翻译中…".to_string()]),
-        Some(Ok(lines)) if lines.is_empty() => ("译文".to_string(), vec!["（没有需要翻译的文字）".to_string()]),
-        Some(Ok(lines)) => (format!("译文   {}", super::translate::settings().0), lines.clone()),
+        Some(Ok((_, lines))) if lines.is_empty() => ("译文".to_string(), vec!["（没有需要翻译的文字）".to_string()]),
+        Some(Ok((engine, lines))) => (format!("译文   {engine}"), lines.clone()),
         Some(Err(e)) => ("翻译失败".to_string(), vec![e.clone()]),
     };
     let old = SelectObject(dc, st.mono);
@@ -1093,7 +1104,7 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) {
     SelectObject(dc, st.mono);
     SetTextColor(dc, WHITE);
     for (i, line) in body.iter().enumerate() {
-        draw_grid_line(dc, line, x + 14, top + i as i32 * line_h, cell_w, line_h);
+        draw_grid_line(dc, line, (x + 14, top + i as i32 * line_h), (cell_w, line_h), (st.mono, st.cjk));
     }
     SelectObject(dc, old);
 }
