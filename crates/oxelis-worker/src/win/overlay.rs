@@ -140,6 +140,8 @@ struct State {
     accurate_pending: bool,
     /// PP-OCR engine thread, if its files were found.
     ppocr: Option<Sender<super::ppocr::Job>>,
+    /// Show the placeholder for pictures (`ocr::ICON`) or leave their cells blank. Key `I`.
+    icons: bool,
     /// Short feedback such as "copied", shown in the panel.
     notice: Option<&'static str>,
     /// First visible line of the result panel (mouse wheel).
@@ -259,6 +261,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             source: None,
             accurate_pending: false,
             ppocr,
+            icons: true,
             notice: None,
             scroll: 0,
             visible: Cell::new(1),
@@ -362,7 +365,9 @@ fn outcome_now(st: &mut State) -> Outcome {
     match st.chosen.take() {
         Some(c) => {
             let text = match &st.text {
-                Some((Ok(lines), _)) if !lines.is_empty() => Some(lines.join("\n")),
+                Some((Ok(lines), _)) if !lines.is_empty() => {
+                    Some(lines.iter().map(|l| crate::ocr::show_icons(l, st.icons)).collect::<Vec<_>>().join("\n"))
+                }
                 _ => None,
             };
             Outcome::Selected { rect: c.rect, bgra: c.bgra, text }
@@ -585,6 +590,14 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
     unsafe {
         if key == VK_ESCAPE {
             cancel(hwnd);
+        } else if key == b'I' as u16 && !ctrl {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.icons = !st.icons;
+                    st.notice = Some(if st.icons { "图标占位符：显示" } else { "图标占位符：隐藏" });
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
         } else if key == b'C' as u16 && ctrl {
             copy_result(hwnd);
         } else if key == VK_RETURN && copy_result(hwnd) {
@@ -608,7 +621,10 @@ unsafe fn cancel(hwnd: HWND) {
 /// Copies the recognized text to the clipboard. `true` if there was text and it was copied.
 unsafe fn copy_result(hwnd: HWND) -> bool {
     let text = STATE.with(|s| match s.borrow().as_ref().and_then(|st| st.text.as_ref()) {
-        Some((Ok(lines), _)) if !lines.is_empty() => Some(lines.join("\r\n")),
+        Some((Ok(lines), _)) if !lines.is_empty() => {
+            let show = s.borrow().as_ref().is_some_and(|st| st.icons);
+            Some(lines.iter().map(|l| crate::ocr::show_icons(l, show)).collect::<Vec<_>>().join("\r\n"))
+        }
         _ => None,
     });
     let Some(text) = text else { return false };
@@ -769,7 +785,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
     let mut body: Vec<String> = match &st.text {
         None => vec!["识别中…".to_string()],
         Some((Ok(l), _)) if l.is_empty() => vec!["（没有识别到文字）".to_string()],
-        Some((Ok(l), _)) => l.clone(),
+        Some((Ok(l), _)) => l.iter().map(|l| crate::ocr::show_icons(l, st.icons)).collect(),
         Some((Err(e), _)) => vec![format!("识别失败：{e}")],
     };
     let old = SelectObject(dc, st.mono);
@@ -791,7 +807,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
         (None, true, true) => {
             format!("第 {}–{} 行 / 共 {total} 行   滚轮翻页   Ctrl+C 复制全部   Esc 关闭", start + 1, start + max_lines)
         }
-        (None, true, false) => "Ctrl+C 复制   Enter 复制并关闭   Esc 关闭".to_string(),
+        (None, true, false) => "Ctrl+C 复制   Enter 复制并关闭   I 图标显/隐   Esc 关闭".to_string(),
         (None, false, _) => "Esc 关闭".to_string(),
     };
     // the panel is a grid: every character sits in a cell of this width, a CJK character in two

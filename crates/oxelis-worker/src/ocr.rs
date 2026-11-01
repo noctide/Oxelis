@@ -26,7 +26,93 @@ pub struct Word {
 
 /// Display width in character cells: CJK / fullwidth characters take two.
 pub fn is_cjk(c: char) -> bool {
-    (c as u32) >= 0x2E80
+    (c as u32) >= 0x2E80 || c == ICON
+}
+
+/// Stands in for a picture (a menu icon, a glyph the engine can only guess at). It is two cells
+/// wide, like a CJK character, so the text next to it keeps its column whether it is shown or not.
+pub const ICON: char = '\u{25A2}';
+
+/// The line as it is displayed or copied: the icon placeholder either shown or blanked out
+/// (two spaces, so every other character stays in its column).
+pub fn show_icons(line: &str, show: bool) -> String {
+    if show {
+        line.to_string()
+    } else {
+        line.replace(ICON, "  ")
+    }
+}
+
+fn is_marker(text: &str) -> bool {
+    // bullets, dashes and list numbers are text, not pictures
+    text.chars().all(|c| matches!(c, '•' | '·' | '-' | '*' | '–' | '—' | '>' | '<' | '›' | '»' | '‹' | '«' | '.' | ')' | '(') || c.is_ascii_digit())
+}
+
+/// Turns boxes that are pictures rather than text into the `ICON` placeholder (whole-line boxes
+/// only, see `LayoutMode::Lines`):
+///  - a one or two character box standing left of a label on the same row, roughly square; a
+///    letter or CJK character only counts if another such box sits in the same column (a menu
+///    icon column), because on its own it may well be a real one-letter word;
+///  - a one or two character box of symbols or noise far right of a label (the arrow of a submenu
+///    that the recognizer read as `.M`).
+pub fn mark_icons(words: &mut [Word]) {
+    let typ = typical_height(words);
+    if typ <= 0.0 {
+        return;
+    }
+    let tiny = |w: &Word| {
+        let t = w.text.trim();
+        let n = t.chars().count();
+        (1..=2).contains(&n) && w.w <= 3.5 * w.h.max(typ * 0.6) && !is_marker(t)
+    };
+    let is_label = |w: &Word| cells(w.text.trim()) >= 3 && w.h >= 0.6 * typ;
+    let same_row = |a: &Word, b: &Word| (center(a) - center(b)).abs() <= 0.5 * typ;
+    // an arrow is often boxed half a line off its row; it still belongs to the nearest label
+    let near_row = |a: &Word, b: &Word| (center(a) - center(b)).abs() <= 0.95 * typ;
+
+    // (index, needs a partner in its column)
+    let mut left: Vec<(usize, bool)> = Vec::new();
+    let mut right: Vec<(usize, f32)> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if !tiny(w) {
+            continue;
+        }
+        let t = w.text.trim();
+        let before = words
+            .iter()
+            .enumerate()
+            .filter(|(j, l)| *j != i && is_label(l) && near_row(w, l) && l.x + l.w <= w.x + 0.2 * typ && w.x - (l.x + l.w) >= 1.5 * typ)
+            .min_by(|a, b| (center(a.1) - center(w)).abs().total_cmp(&(center(b.1) - center(w)).abs()))
+            .map(|(_, l)| center(l));
+        if let Some(row_center) = before {
+            // only noise or symbols count as a picture there
+            if t.chars().any(|c| !c.is_alphanumeric()) {
+                right.push((i, row_center));
+            }
+            continue;
+        }
+        let after = words.iter().enumerate().any(|(j, l)| {
+            j != i && is_label(l) && same_row(w, l) && l.x >= w.x + w.w - 0.2 * typ && l.x - (w.x + w.w) >= 0.3 * typ && l.x - (w.x + w.w) <= 3.0 * typ
+        });
+        if after && w.w <= 1.8 * w.h.max(typ * 0.6) {
+            let plain = t.chars().all(|c| c.is_ascii_alphanumeric()) || t.chars().any(|c| (c as u32) >= 0x2E80);
+            left.push((i, plain));
+        }
+    }
+    for (i, row_center) in right {
+        words[i].y = row_center - words[i].h / 2.0; // join the row of its label
+        words[i].text = ICON.to_string();
+    }
+    let mut icons: Vec<usize> = Vec::new();
+    for &(i, needs_partner) in &left {
+        let partner = left.iter().any(|&(j, _)| j != i && (words[j].x - words[i].x).abs() <= 0.6 * typ && (center(&words[j]) - center(&words[i])).abs() > 0.5 * typ);
+        if !needs_partner || partner {
+            icons.push(i);
+        }
+    }
+    for i in icons {
+        words[i].text = ICON.to_string();
+    }
 }
 
 pub fn cells(s: &str) -> usize {
@@ -582,6 +668,48 @@ mod tests {
         let close = out.iter().position(|l| l == "}").expect("closing brace of Redraw");
         assert!(out[close + 1].is_empty(), "blank line after the first method:\n{}", out.join("\n"));
         assert!(out[close + 2].starts_with("private void Draw"));
+    }
+
+    #[test]
+    fn real_ppocr_menu_noise_beside_labels_becomes_icon_placeholders() {
+        let mut words = ppocr_words("user_menu");
+        mark_icons(&mut words);
+        let out = layout(&words, LayoutMode::Lines);
+        println!("{}", out.join("\n"));
+        // the labels survive, in one column
+        let col = |label: &str| out.iter().find(|l| l.contains(label)).map(|l| l.find(label).unwrap()).unwrap();
+        assert_eq!(col("Search this tab"), col("Translate..."));
+        assert_eq!(col("Search this tab"), col("More tools"));
+        // the noise to the right of the menu ("· M", ".M", ":8") is no text any more
+        assert!(!out.iter().any(|l| l.contains(".M") || l.contains(":8") || l.contains('業')), "{}", out.join("\n"));
+    }
+
+    #[test]
+    fn a_lone_letter_left_of_a_label_is_an_icon_only_in_an_icon_column() {
+        let label = |t: &str, y: f32| line(t, 40.0, y, 120.0, 18.0);
+        // two letters in one column left of two labels: icons
+        let mut both = vec![line("C", 10.0, 0.0, 14.0, 18.0), label("Cast, save", 0.0), line("F", 10.0, 24.0, 14.0, 18.0), label("Find and edit", 24.0)];
+        mark_icons(&mut both);
+        assert_eq!((both[0].text.as_str(), both[2].text.as_str()), ("\u{25A2}", "\u{25A2}"));
+        // one letter alone could be a word ("A list")
+        let mut single = vec![line("A", 10.0, 0.0, 14.0, 18.0), label("list of things", 0.0)];
+        mark_icons(&mut single);
+        assert_eq!(single[0].text, "A");
+    }
+
+    #[test]
+    fn bullets_and_numbers_are_never_icons() {
+        let mut w = vec![line("•", 10.0, 0.0, 12.0, 18.0), line("Pin a live view", 40.0, 0.0, 200.0, 18.0), line("1.", 10.0, 24.0, 16.0, 18.0), line("Second item", 40.0, 24.0, 120.0, 18.0)];
+        mark_icons(&mut w);
+        assert_eq!((w[0].text.as_str(), w[2].text.as_str()), ("•", "1."));
+    }
+
+    #[test]
+    fn hidden_icons_keep_their_two_cells() {
+        let line = format!("{}Print", ICON);
+        assert_eq!(show_icons(&line, true), line);
+        assert_eq!(show_icons(&line, false), "  Print");
+        assert_eq!(cells(&line), cells(&show_icons(&line, false)));
     }
 
     #[test]

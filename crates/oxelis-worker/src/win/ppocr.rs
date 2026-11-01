@@ -1,7 +1,7 @@
 //! PP-OCR on its own thread. The models start loading as soon as the overlay appears, so by the
 //! time the user has dragged a selection the engine is usually ready.
 use super::overlay::{post_result, Source};
-use crate::ocr::{layout, LayoutMode, Word};
+use crate::ocr::{layout, mark_icons, LayoutMode, Word};
 use oxelis_ppocr::{Config, Engine, ModelPaths};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
@@ -56,10 +56,11 @@ pub fn start(assets: Assets) -> Sender<Job> {
             let started = Instant::now();
             let lines = match &mut engine {
                 Ok(e) => e.recognize(&job.bgra, job.w, job.h).map_err(|e| e.to_string()).map(|boxes| {
-                    let words: Vec<Word> = boxes
+                    let mut words: Vec<Word> = boxes
                         .iter()
                         .map(|b| Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h })
                         .collect();
+                    mark_icons(&mut words);
                     layout(&words, LayoutMode::Lines)
                 }),
                 Err(e) => Err(e.clone()),
