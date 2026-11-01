@@ -340,6 +340,7 @@ checksum = "8d22b0417f1838db5a3ac0b3f98dfe39f6fb73624aa0a27c6bbb5040b9c7db2b"
 name = "oxelis-daemon"
 version = "0.0.1"
 dependencies = [
+ "oxelis-i18n",
  "oxelis-ipc",
  "windows-sys",
 ]
@@ -349,6 +350,13 @@ name = "oxelis-host"
 version = "0.0.1"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "oxelis-i18n"
+version = "0.0.1"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
@@ -368,6 +376,7 @@ name = "oxelis-plugins"
 version = "0.0.1"
 dependencies = [
  "ed25519-compact",
+ "oxelis-i18n",
  "oxelis-translate",
  "rquickjs",
  "serde_json",
@@ -392,6 +401,7 @@ version = "0.0.1"
 name = "oxelis-worker"
 version = "0.0.1"
 dependencies = [
+ "oxelis-i18n",
  "oxelis-ipc",
  "oxelis-ml",
  "oxelis-plugins",

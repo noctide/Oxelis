@@ -704,7 +704,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 for r in select::crosshair_dirty(old, w, h) {
                                     BitBlt(hdc, r.x, r.y, r.w, r.h, st.dim.dc, r.x, r.y, SRCCOPY);
                                 }
-                                draw_label(hdc, st, "拖动鼠标选择区域   ·   Esc 或右键取消", None);
+                                draw_label(hdc, st, &oxelis_i18n::t("ov.select_hint"), None);
                                 draw_crosshair(hdc, st);
                                 ReleaseDC(hwnd, hdc);
                             }
@@ -1091,7 +1091,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         match (&result, &st.text) {
                             (Err(e), Some((Ok(_), _))) => {
                                 eprintln!("accurate OCR failed, keeping the quick result: {e}");
-                                st.notice = Some("精准识别失败，保留了快速结果");
+                                st.notice = Some("ov.notice.accurate_failed");
                             }
                             _ => {
                                 let replaced = st.source == Some(Source::Fast);
@@ -1105,7 +1105,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 st.source = Some(Source::Accurate);
                                 st.phase = Phase::Result;
                                 st.scroll = 0;
-                                st.notice = replaced.then_some("已更新为精准结果");
+                                st.notice = replaced.then_some("ov.notice.accurate_updated");
                             }
                         }
                     }
@@ -1140,7 +1140,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     st.translating = false;
                     st.show_translation = true;
-                    st.notice = Some(if result.is_ok() { "译文已生成" } else { "翻译失败" });
+                    st.notice = Some(if result.is_ok() { "ov.notice.translation_ready" } else { "ov.notice.translation_failed" });
                     st.translation = Some(result);
                     ui_notify(st, "translated", None);
                     refresh_panels(st);
@@ -1258,7 +1258,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                         st.show_translation = false;
                         st.source = Some(alt_source);
                         st.scroll = 0;
-                        st.notice = Some(if alt_source == Source::Fast { "已切换到快速结果" } else { "已切换到精准结果" });
+                        st.notice = Some(if alt_source == Source::Fast { "ov.notice.switched_fast" } else { "ov.notice.switched_accurate" });
                     }
                 }
             });
@@ -1281,7 +1281,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.icons = !st.icons;
-                    st.notice = Some(if st.icons { "图标占位符：显示" } else { "图标占位符：隐藏" });
+                    st.notice = Some(if st.icons { "ov.notice.icons_on" } else { "ov.notice.icons_off" });
                 }
             });
             InvalidateRect(hwnd, null(), 0);
@@ -1289,7 +1289,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.grid = !st.grid;
-                    st.notice = Some(if st.grid { "网格：显示" } else { "网格：隐藏" });
+                    st.notice = Some(if st.grid { "ov.notice.grid_on" } else { "ov.notice.grid_off" });
                 }
             });
             InvalidateRect(hwnd, null(), 0);
@@ -1335,7 +1335,7 @@ unsafe fn start_translation(hwnd: HWND) {
         };
         st.translating = true;
         st.translation = None;
-        st.notice = Some("翻译中…");
+        st.notice = Some("ov.notice.translating");
         // the room the screen leaves for the translation panel, in character cells
         let max_cells = ((st.width - 60) / st.cell_w.get().max(6)).max(40) as usize;
         Some(Some((lines, max_cells)))
@@ -1367,7 +1367,7 @@ unsafe fn copy_translation(hwnd: HWND) -> bool {
     let ok = copy_text(hwnd, &text);
     STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
-            st.notice = Some(if ok { "译文已复制" } else { "复制失败" });
+            st.notice = Some(if ok { "ov.notice.translation_copied" } else { "ov.notice.copy_failed" });
         }
     });
     InvalidateRect(hwnd, null(), 0);
@@ -1387,7 +1387,7 @@ unsafe fn copy_result(hwnd: HWND) -> bool {
     let ok = copy_text(hwnd, &text);
     STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
-            st.notice = Some(if ok { "已复制到剪贴板" } else { "复制失败" });
+            st.notice = Some(if ok { "ov.notice.copied" } else { "ov.notice.copy_failed" });
         }
     });
     InvalidateRect(hwnd, null(), 0);
@@ -2123,7 +2123,7 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
             FillRect(dc, &rc, hover);
         }
         SetTextColor(dc, if enabled { WHITE } else { DISABLED });
-        DrawTextW(dc, wide(it.glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         // a thin line in the wide gap between two groups
         if let (Some(next_item), Some(next)) = (ed.items.get(i + 1), rects.get(i + 1)) {
             if next_item.group != it.group {
@@ -2139,7 +2139,7 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
     SelectObject(dc, old);
     draw_options(dc, st, ed, origin.1 + bh);
     if let Some(i) = ed.hover_item.filter(|&i| i < 1000) {
-        let tip = if item_enabled(st, ed.items[i].id) { ed.items[i].tip.to_string() } else { format!("{}（还没做）", ed.items[i].tip) };
+        let tip = if item_enabled(st, ed.items[i].id) { oxelis_i18n::t(ed.items[i].tip) } else { oxelis_i18n::tf("tb.not_ready", &[&oxelis_i18n::t(ed.items[i].tip)]) };
         let (wtext, lw, lh) = measure_label(dc, st, &tip, (select::LABEL_MAX_W, select::LABEL_MAX_H));
         let x = (origin.0 + rects[i].x).min(st.width - lw).max(0);
         let below = bar.bottom() + 6;
@@ -2206,11 +2206,11 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, WHITE);
     let sample = match st.pick.sample {
-        pick::Sample::One => "1 像素",
-        pick::Sample::Avg3 => "3×3 平均",
-        pick::Sample::Avg5 => "5×5 平均",
+        pick::Sample::One => oxelis_i18n::t("ov.pick.sample1"),
+        pick::Sample::Avg3 => oxelis_i18n::t("ov.pick.sample3"),
+        pick::Sample::Avg5 => oxelis_i18n::t("ov.pick.sample5"),
     };
-    let line1 = st.pick.copied.as_ref().map_or_else(|| pick::format(color, st.pick.format), |c| format!("已复制 {c}"));
+    let line1 = st.pick.copied.as_ref().map_or_else(|| pick::format(color, st.pick.format), |c| oxelis_i18n::tf("ov.pick.copied", &[&c]));
     let mut r1 = RECT { left: x + 52, top: y + side + 6, right: x + side, bottom: y + side + 28 };
     DrawTextW(dc, wide(&line1).as_ptr(), -1, &mut r1, DT_SINGLELINE | DT_NOPREFIX);
     let mut r2 = RECT { left: x + 52, top: y + side + 28, right: x + side, bottom: y + side + 50 };
@@ -2298,7 +2298,7 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
                 DrawTextW(dc, wide(glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
             _ => {
-                DrawTextW(dc, wide(it.glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
     }
@@ -2307,7 +2307,7 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     DeleteObject(swatch_frame);
     SelectObject(dc, old);
     if let Some(k) = ed.hover_item.and_then(|i| i.checked_sub(1000)).filter(|&k| k < items.len()) {
-        let (wtext, lw, lh) = measure_label(dc, st, items[k].tip, (select::LABEL_MAX_W, select::LABEL_MAX_H));
+        let (wtext, lw, lh) = measure_label(dc, st, &oxelis_i18n::t(items[k].tip), (select::LABEL_MAX_W, select::LABEL_MAX_H));
         let x = (origin.0 + rects[k].x).min(st.width - lw).max(0);
         let below = bar.bottom() + 6;
         let y = if below + lh <= st.height { below } else { (bar.y - 6 - lh).max(0) };
@@ -2388,7 +2388,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             let a = if *which == "size" && matches!(st.tool, Some("text") | Some("number") | Some("eraser") | Some("local")) && st.opts.local != "marker" {
                 // not a line: a disc as big as the size says, or the text itself
                 if st.tool == Some("text") {
-                    let mask = textmask::render("Aa 文字", (st.opts.text_px as i32).min(ph - 6), false);
+                    let mask = textmask::render(&oxelis_i18n::t("ov.text_sample"), (st.opts.text_px as i32).min(ph - 6), false);
                     Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), mask }, color: st.opts.color, width: 1.0, dashed: false }
                 } else {
                     let r = (value / 2.0).clamp(2.0, ph as f32 / 2.0 - 2.0);
@@ -2456,7 +2456,7 @@ unsafe fn paint(hwnd: HWND) {
                             draw_label(mem, st, &select::label_text(sel, st.origin), Some(sel));
                         }
                         None if st.drag.is_none() => {
-                            draw_label(mem, st, "拖动鼠标选择区域   ·   Esc 或右键取消", None);
+                            draw_label(mem, st, &oxelis_i18n::t("ov.select_hint"), None);
                         }
                         None => {}
                     }
@@ -2547,10 +2547,10 @@ unsafe fn text_size(dc: HDC, text: &str) -> (i32, i32) {
 unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     let ready = matches!(&st.text, Some((Ok(l), _)) if !l.is_empty());
     let mut body: Vec<String> = match &st.text {
-        None => vec!["识别中…".to_string()],
-        Some((Ok(l), _)) if l.is_empty() => vec!["（没有识别到文字）".to_string()],
+        None => vec![oxelis_i18n::t("ov.panel.recognizing")],
+        Some((Ok(l), _)) if l.is_empty() => vec![oxelis_i18n::t("ov.panel.nothing")],
         Some((Ok(l), _)) => l.iter().map(|l| crate::ocr::show_icons(l, st.icons)).collect(),
-        Some((Err(e), _)) => vec![format!("识别失败：{e}")],
+        Some((Err(e), _)) => vec![oxelis_i18n::tf("ov.panel.failed", &[&e])],
     };
     let old = SelectObject(dc, st.mono);
     let line_h = text_size(dc, "Ag").1.max(14) + 2;
@@ -2562,20 +2562,17 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
         body = body[start..start + max_lines].to_vec();
     }
     let tag = match (st.source, st.accurate_pending) {
-        (Some(Source::Fast), true) => "快速结果，精准识别中…   ",
-        (Some(Source::Accurate), _) if st.ppocr.is_some() => "精准结果   ",
-        _ => "",
+        (Some(Source::Fast), true) => oxelis_i18n::t("ov.panel.tag_quick"),
+        (Some(Source::Accurate), _) if st.ppocr.is_some() => oxelis_i18n::t("ov.panel.tag_accurate"),
+        _ => String::new(),
     };
     let hint = match (st.notice, ready, total > max_lines) {
-        (Some(n), _, _) => n.to_string(),
+        (Some(n), _, _) => oxelis_i18n::t(n),
         (None, true, true) => {
-            format!("第 {}–{} 行 / 共 {total} 行   滚轮翻页   Ctrl+C 复制全部   Esc 关闭", start + 1, start + max_lines)
+            oxelis_i18n::tf("ov.panel.hint_scroll", &[&(start + 1), &(start + max_lines), &total])
         }
-        (None, true, false) => format!(
-            "Ctrl+C 复制   Enter 复制并关闭   T 翻译   Y 复制译文   I 图标   G 网格   {}Esc 关闭",
-            if st.alt.is_some() { "Tab 切换快速/精准   " } else { "" }
-        ),
-        (None, false, _) => "Esc 关闭".to_string(),
+        (None, true, false) => oxelis_i18n::tf("ov.panel.hint_main", &[&if st.alt.is_some() { oxelis_i18n::t("ov.panel.hint_tab") } else { String::new() }]),
+        (None, false, _) => oxelis_i18n::t("ov.panel.hint_close"),
     };
     // the panel is a grid: every character sits in a cell of this width, a CJK character in two
     let cell_w = text_size(dc, "M").0.max(6);
@@ -2657,19 +2654,19 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) -> Option<Rect> 
         return None;
     }
     let (title, mut body): (String, Vec<String>) = match &st.translation {
-        None => ("译文".to_string(), vec!["翻译中…".to_string()]),
-        Some(Ok((_, lines))) if lines.is_empty() => ("译文".to_string(), vec!["（没有需要翻译的文字）".to_string()]),
-        Some(Ok((engine, lines))) => (format!("译文   {engine}"), lines.clone()),
+        None => (oxelis_i18n::t("ov.tr.title"), vec![oxelis_i18n::t("ov.tr.working")]),
+        Some(Ok((_, lines))) if lines.is_empty() => (oxelis_i18n::t("ov.tr.title"), vec![oxelis_i18n::t("ov.tr.nothing")]),
+        Some(Ok((engine, lines))) => (oxelis_i18n::tf("ov.tr.title_engine", &[&engine]), lines.clone()),
         Some(Err(e)) => {
             // a message is text like any other: break it to the room the screen has
             // no wider than the original panel: a message is no reason for a panel across the screen
             let room = (((original.w - 28).min(st.width - 80)) / st.cell_w.get().max(6)).max(30) as usize;
-            ("翻译失败".to_string(), oxelis_translate::render::wrap(e, room))
+            (oxelis_i18n::t("ov.tr.failed"), oxelis_translate::render::wrap(e, room))
         }
     };
     // the news of the copy command belongs to this panel
     let title = match st.notice {
-        Some(n) if n.starts_with("译文") => format!("{title}   {n}"),
+        Some(n) if n.starts_with("ov.notice.translation_") => format!("{title}   {}", oxelis_i18n::t(n)),
         _ => title,
     };
     let old = SelectObject(dc, st.mono);

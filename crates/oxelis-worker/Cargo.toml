@@ -10,6 +10,7 @@ oxelis-ipc.workspace = true
 oxelis-translate.workspace = true
 oxelis-plugins.workspace = true
 oxelis-ml.workspace = true
+oxelis-i18n.workspace = true
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]

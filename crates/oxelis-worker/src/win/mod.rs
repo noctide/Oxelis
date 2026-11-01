@@ -87,8 +87,24 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Chooses the interface language: `OXELIS_LANG`, else the Windows language, among the built-in
+/// languages and the installed language packs.
+fn init_language() {
+    let requested = std::env::var("OXELIS_LANG").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(oxelis_i18n::system_language);
+    let packs: Vec<oxelis_i18n::Pack> = oxelis_plugins::language_packs(&translate::plugins_root())
+        .into_iter()
+        .filter_map(|p| {
+            // a catalog is text; a huge file is not one
+            let text = std::fs::read(&p.file).ok().filter(|b| b.len() <= 1 << 20).and_then(|b| String::from_utf8(b).ok())?;
+            Some(oxelis_i18n::Pack { code: p.code, text })
+        })
+        .collect();
+    oxelis_i18n::init(&requested, &packs);
+}
+
 pub fn run() -> i32 {
     secret::install();
+    init_language();
     if let Some(code) = mcpcall::dispatch() {
         return code;
     }

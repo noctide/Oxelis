@@ -9,9 +9,9 @@ use oxelis_translate::{translate_lines, EchoEngine, Engine};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Target language: `OXELIS_TRANSLATE_TO` (default `zh-CN`).
+/// Target language: `OXELIS_TRANSLATE_TO`, else the interface language.
 pub fn target_language() -> String {
-    std::env::var("OXELIS_TRANSLATE_TO").unwrap_or_else(|_| "zh-CN".to_string())
+    std::env::var("OXELIS_TRANSLATE_TO").unwrap_or_else(|_| oxelis_i18n::default_target_language())
 }
 
 /// The plugins folder: `OXELIS_PLUGINS`, else `plugins` next to the executable, else
@@ -112,14 +112,10 @@ pub fn with_engine<R>(f: impl FnOnce(&mut dyn Engine) -> Result<R, oxelis_transl
         None => offers.first(),
     };
     match pick {
-        None if offers.is_empty() => Err(format!(
-            "没有翻译插件。\nOxelis 本身不带翻译引擎，要翻译请安装翻译插件：\n1. 从 https://github.com/noctide/oxelis-meadow 下载官方插件\n2. 放进 {}\n（托盘菜单「插件…」可以启用和设置）",
-            root.join("official").display()
-        )),
-        None => Err(format!(
-            "找不到翻译器 \"{}\"。已安装：{}",
-            wanted.unwrap_or_default(),
-            offers.iter().map(|o| o.translator.as_str()).collect::<Vec<_>>().join("、")
+        None if offers.is_empty() => Err(oxelis_i18n::tf("trn.no_plugin", &[&root.join("official").display()])),
+        None => Err(oxelis_i18n::tf(
+            "trn.no_translator",
+            &[&wanted.unwrap_or_default(), &offers.iter().map(|o| o.translator.as_str()).collect::<Vec<_>>().join(&oxelis_i18n::t("trn.list_sep"))],
         )),
         Some(offer) => {
             let mut engine = PluginEngine { plugin: &plugins[offer.plugin], translator: offer.translator.clone() };

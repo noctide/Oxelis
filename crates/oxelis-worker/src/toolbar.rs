@@ -26,24 +26,24 @@ const fn item(id: &'static str, tip: &'static str, glyph: &'static str, group: u
 /// The built-in buttons, in the order of the five groups: draw, history, local and colour, recognize, output.
 pub fn items() -> Vec<Item> {
     vec![
-        item("shape", "形状", "□", 0, true, false),
-        item("text", "文字", "T", 0, true, false),
-        item("number", "序号", "①", 0, true, false),
-        item("line", "线条", "╱", 0, true, false),
-        item("pen", "手写笔", "✎", 0, true, false),
-        item("eraser", "擦除", "⌫", 0, true, false),
+        item("shape", "tb.shape", "□", 0, true, false),
+        item("text", "tb.text", "T", 0, true, false),
+        item("number", "tb.number", "①", 0, true, false),
+        item("line", "tb.line", "╱", 0, true, false),
+        item("pen", "tb.pen", "✎", 0, true, false),
+        item("eraser", "tb.eraser", "⌫", 0, true, false),
         // enabled only while there is something to take back (the overlay decides that)
-        item("undo", "撤回", "↶", 1, true, false),
-        item("redo", "恢复", "↷", 1, true, false),
-        item("clear", "清屏", "⌧", 1, true, false),
-        item("local", "局部（马赛克、放大镜、聚焦、高亮）", "▦", 2, true, false),
-        item("pick", "取色", "⌖", 2, true, false),
-        item("translate", "翻译", "译", 3, true, true),
-        item("ocr", "文字识别", "识", 3, true, false),
-        item("pin", "钉图", "钉", 4, true, false),
-        item("copy", "复制图片", "⧉", 4, true, false),
-        item("save", "保存", "存", 4, true, false),
-        item("cancel", "取消", "✕", 4, true, false),
+        item("undo", "tb.undo", "↶", 1, true, false),
+        item("redo", "tb.redo", "↷", 1, true, false),
+        item("clear", "tb.clear", "⌧", 1, true, false),
+        item("local", "tb.local", "▦", 2, true, false),
+        item("pick", "tb.pick", "⌖", 2, true, false),
+        item("translate", "tb.translate", "tb.glyph.translate", 3, true, true),
+        item("ocr", "tb.ocr", "tb.glyph.ocr", 3, true, false),
+        item("pin", "tb.pin", "tb.glyph.pin", 4, true, false),
+        item("copy", "tb.copy", "⧉", 4, true, false),
+        item("save", "tb.save", "tb.glyph.save", 4, true, false),
+        item("cancel", "tb.cancel", "✕", 4, true, false),
     ]
 }
 
@@ -54,58 +54,58 @@ pub fn options(tool: &str, sub: &str) -> Vec<Item> {
     let mut v = Vec::new();
     match tool {
         "shape" => {
-            v.push(item("shape:rect", "方形", "□", 0, true, false));
-            v.push(item("shape:ellipse", "圆形（拖拽变椭圆）", "○", 0, true, false));
-            v.push(item("shape:triangle", "三角形", "△", 0, true, false));
-            v.push(item("shape:star", "星形", "☆", 0, true, false));
-            v.push(item("shape:free", "任意图形", "〰", 0, true, false));
+            v.push(item("shape:rect", "opt.rect", "□", 0, true, false));
+            v.push(item("shape:ellipse", "opt.ellipse", "○", 0, true, false));
+            v.push(item("shape:triangle", "opt.triangle", "△", 0, true, false));
+            v.push(item("shape:star", "opt.star", "☆", 0, true, false));
+            v.push(item("shape:free", "opt.free", "〰", 0, true, false));
             if rect_selected {
                 // the rounded square is the square with a corner: a slider, not another shape
-                v.push(item("corner", "圆角（拖动滑杆；最左是直角）", "", 1, true, false));
+                v.push(item("corner", "opt.corner", "", 1, true, false));
             }
         }
         "line" => {
-            v.push(item("line:plain", "直线", "╱", 0, true, false));
-            v.push(item("line:arrow", "箭头", "↗", 0, true, false));
-            v.push(item("line:double", "双箭头", "⤢", 0, true, false));
+            v.push(item("line:plain", "opt.line_plain", "╱", 0, true, false));
+            v.push(item("line:arrow", "opt.arrow", "↗", 0, true, false));
+            v.push(item("line:double", "opt.double", "⤢", 0, true, false));
         }
         "text" => {
-            v.push(item("color", "颜色", "", 1, true, false));
-            v.push(item("size", "字号", "", 1, true, false));
+            v.push(item("color", "opt.color", "", 1, true, false));
+            v.push(item("size", "opt.font_size", "", 1, true, false));
             return v;
         }
         "number" => {
-            v.push(item("color", "颜色", "", 1, true, false));
-            v.push(item("size", "大小", "", 1, true, false));
+            v.push(item("color", "opt.color", "", 1, true, false));
+            v.push(item("size", "opt.size", "", 1, true, false));
             return v;
         }
         "eraser" => {
-            v.push(item("size", "擦除范围（画面上滚轮也能调）", "", 1, true, false));
+            v.push(item("size", "opt.erase_range", "", 1, true, false));
             return v;
         }
         "local" => {
-            v.push(item("local:mosaic", "马赛克（拖出一个框）", "▦", 0, true, false));
-            v.push(item("local:lens", "放大镜（点一下，拖动改大小）", "◎", 0, true, false));
-            v.push(item("local:focus", "聚焦（框外变暗）", "◩", 0, true, false));
-            v.push(item("local:marker", "高亮笔", "▬", 0, true, false));
+            v.push(item("local:mosaic", "opt.mosaic", "▦", 0, true, false));
+            v.push(item("local:lens", "opt.lens", "◎", 0, true, false));
+            v.push(item("local:focus", "opt.focus", "◩", 0, true, false));
+            v.push(item("local:marker", "opt.marker", "▬", 0, true, false));
             if sub != "focus" {
-                v.push(item("size", "大小（画面上滚轮也能调）", "", 1, true, false));
+                v.push(item("size", "opt.size_wheel", "", 1, true, false));
             }
             if sub == "marker" {
-                v.push(item("color", "颜色", "", 1, true, false));
+                v.push(item("color", "opt.color", "", 1, true, false));
             }
             return v;
         }
         "pick" => {
-            v.push(item("pick:format", "颜色格式（Shift 切换）", "", 0, true, false));
-            v.push(item("pick:sample", "取样：1 个像素 / 3×3 平均 / 5×5 平均", "", 0, true, false));
+            v.push(item("pick:format", "opt.pick_format", "", 0, true, false));
+            v.push(item("pick:sample", "opt.pick_sample", "", 0, true, false));
             return v;
         }
         _ => {}
     }
-    v.push(item("dash", "实线 / 虚线", "—", 1, true, false));
-    v.push(item("color", "颜色", "", 1, true, false));
-    v.push(item("width", "粗细（在画面上滚轮也能调）", "", 1, true, false));
+    v.push(item("dash", "opt.dash", "—", 1, true, false));
+    v.push(item("color", "opt.color", "", 1, true, false));
+    v.push(item("width", "opt.width", "", 1, true, false));
     v
 }
 

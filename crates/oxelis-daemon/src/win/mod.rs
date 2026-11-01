@@ -361,12 +361,12 @@ unsafe fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    AppendMenuW(menu, MF_STRING, CMD_DELAYED, wide("延时 3 秒截屏").as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_DELAYED, wide(&oxelis_i18n::t("tray.delayed")).as_ptr());
     let auto_flag = if autostart::is_enabled() { MF_CHECKED } else { MF_UNCHECKED };
-    AppendMenuW(menu, MF_STRING | auto_flag, CMD_AUTOSTART, wide("开机自启").as_ptr());
-    AppendMenuW(menu, MF_STRING, CMD_PLUGINS, wide("插件…").as_ptr());
+    AppendMenuW(menu, MF_STRING | auto_flag, CMD_AUTOSTART, wide(&oxelis_i18n::t("tray.autostart")).as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_PLUGINS, wide(&oxelis_i18n::t("tray.plugins")).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, CMD_QUIT, wide("退出").as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_QUIT, wide(&oxelis_i18n::t("tray.quit")).as_ptr());
 
     let mut pt = zeroed();
     GetCursorPos(&mut pt);

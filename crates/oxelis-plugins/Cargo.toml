@@ -23,3 +23,6 @@ tool = ["ed25519-compact/random"]
 name = "oxelis-sign"
 path = "src/bin/oxelis-sign.rs"
 required-features = ["tool"]
+
+[dev-dependencies]
+oxelis-i18n.workspace = true

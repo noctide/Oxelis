@@ -18,8 +18,8 @@ impl Found {
         let m = self.manifest.as_ref().map_err(|e| e.clone())?;
         match std::fs::read_to_string(self.dir.join(&m.main)) {
             Ok(s) => Ok(s),
-            // a model pack needs no script
-            Err(e) if m.ocr.is_some() && e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            // a model pack or a language pack needs no script
+            Err(e) if (m.ocr.is_some() || m.language.is_some()) && e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(e) => Err(format!("{}: {e}", m.main)),
         }
     }
@@ -88,6 +88,34 @@ pub fn ocr_packs(root: &Path) -> Vec<OcrFiles> {
         .collect()
 }
 
+/// A language pack that is installed and enabled.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LanguageFiles {
+    pub plugin: String,
+    pub code: String,
+    pub name: String,
+    pub file: PathBuf,
+}
+
+/// Language packs the user has, in plugin-folder order. A pack that is off, asks for new
+/// permissions or lacks its catalog file is skipped. Language packs ask for no permissions, so a
+/// community pack is enabled in the plugin manager like any other plugin.
+pub fn language_packs(root: &Path) -> Vec<LanguageFiles> {
+    let state = crate::state::State::load(root);
+    scan(root)
+        .into_iter()
+        .filter_map(|f| {
+            let m = f.manifest.as_ref().ok()?;
+            let l = m.language.as_ref()?;
+            if state.activation(m, f.trust) != crate::state::Activation::Active {
+                return None;
+            }
+            let file = f.dir.join(&l.strings);
+            file.is_file().then(|| LanguageFiles { plugin: m.id.clone(), code: l.code.clone(), name: l.name.clone(), file })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +173,26 @@ mod tests {
         assert_eq!(packs.iter().map(|p| p.plugin.as_str()).collect::<Vec<_>>(), ["ocr-full"]);
         assert_eq!(packs[0].runtime, Some(root.join("official/ocr-full/ort.dll")));
         assert_eq!(scan(&root)[0].read_source().unwrap(), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_packs_are_found_when_enabled_and_complete() {
+        let root = temp("langs");
+        let make = |kind: &str, id: &str, code: &str, with_file: bool| {
+            let dir = root.join(kind).join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), format!(r#"{{"id":"{id}","version":"1.0.0","language":{{"code":"{code}","name":"N","strings":"s.lang"}}}}"#)).unwrap();
+            if with_file {
+                std::fs::write(dir.join("s.lang"), "a.b = c\n").unwrap();
+            }
+        };
+        make("official", "lang-ja", "ja", true);
+        make("official", "lang-broken", "de", false);
+        make("community", "lang-fr", "fr", true);
+        let packs = language_packs(&root);
+        assert_eq!(packs.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["ja"], "the community pack waits for confirmation, the broken one has no file");
+        assert_eq!(scan(&root)[0].read_source().unwrap(), "", "a language pack needs no script");
         let _ = std::fs::remove_dir_all(&root);
     }
 

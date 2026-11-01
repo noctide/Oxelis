@@ -485,3 +485,22 @@ fn every_official_plugin_credits_the_work_of_others() {
     let m = Manifest::parse(&std::fs::read_to_string(format!("{}/../../plugins/official/paddleocr/manifest.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
     assert!(m.credits.iter().any(|c| c.name.starts_with("PaddleOCR") && c.license == "Apache-2.0"), "the original name, not a new one");
 }
+
+#[test]
+fn the_official_language_pack_covers_every_key_and_is_found_by_the_language_chooser() {
+    let dir = format!("{}/../../plugins/official/language-zh-tw", env!("CARGO_MANIFEST_DIR"));
+    let manifest = Manifest::parse(&std::fs::read_to_string(format!("{dir}/manifest.json")).unwrap()).unwrap();
+    let lang = manifest.language.clone().unwrap();
+    assert_eq!(lang.code, "zh-TW");
+    let pack = oxelis_i18n::Catalog::parse(&std::fs::read_to_string(format!("{dir}/{}", lang.strings)).unwrap());
+    let english = oxelis_i18n::Catalog::parse(oxelis_i18n::EN);
+    for k in english.keys() {
+        let t = pack.get(k).unwrap_or_else(|| panic!("the pack lacks {k}"));
+        for n in 0..6 {
+            let ph = format!("{{{n}}}");
+            assert_eq!(english.get(k).unwrap().contains(&ph), t.contains(&ph), "placeholder {ph} of {k}");
+        }
+    }
+    assert_eq!(oxelis_i18n::choose("zh-Hant-TW", &["en", "zh-CN", "zh-TW"]).as_deref(), Some("zh-TW"));
+    assert!(!manifest.lacks_credits());
+}

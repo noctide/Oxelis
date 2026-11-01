@@ -49,6 +49,18 @@ pub struct SettingDef {
     pub default: String,
 }
 
+/// An interface language a plugin brings (a language pack): its code, its own name and the
+/// catalog file (docs/design.md 30.20).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguagePack {
+    /// BCP 47 code, e.g. `ja`, `pt-BR`, `zh-TW`.
+    pub code: String,
+    /// The language's name in that language, e.g. `日本語`.
+    pub name: String,
+    /// Catalog file inside the plugin folder.
+    pub strings: String,
+}
+
 /// Somebody else's work a plugin uses (a model, a service, a program). The name is written exactly
 /// as its owner writes it; the app shows these lines wherever the plugin is shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +106,8 @@ pub struct Manifest {
     pub ocr: Option<OcrPack>,
     /// Third-party work the plugin uses; required when it uses a model, a service or a program of others.
     pub credits: Vec<Credit>,
+    /// An interface language the plugin provides.
+    pub language: Option<LanguagePack>,
 }
 
 impl Manifest {
@@ -197,7 +211,23 @@ impl Manifest {
                 credits.push(Credit { name: field("name")?, by: field("by")?, license: field("license")?, url });
             }
         }
+        let language = match v.get("language") {
+            None => None,
+            Some(l) => {
+                let get = |k: &str| text(l, k).filter(|t| !t.trim().is_empty()).ok_or_else(|| format!("manifest.json: language.{k} is missing"));
+                let pack = LanguagePack { code: get("code")?, name: get("name")?, strings: get("strings")? };
+                let code_ok = (2..=16).contains(&pack.code.len()) && pack.code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && pack.code.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+                if !code_ok {
+                    return Err(format!("manifest.json: language.code {:?} must look like ja or pt-BR", pack.code));
+                }
+                if !inside_folder(&pack.strings) {
+                    return Err(format!("manifest.json: language.strings {:?} must be a path inside the plugin folder", pack.strings));
+                }
+                Some(pack)
+            }
+        };
         Ok(Manifest {
+            language,
             credits,
             ocr,
             name: text(&v, "name").unwrap_or_else(|| id.clone()),
@@ -233,6 +263,15 @@ mod tests {
         assert!(Manifest::parse(r#"{"id":"ocr-x","version":"1.0.0","ocr":{"engine":"ppocr","det":"../d","rec":"r","dict":"k"}}"#).unwrap_err().contains("inside"));
         assert!(Manifest::parse(r#"{"id":"ocr-x","version":"1.0.0","ocr":{"engine":"ppocr","det":"d"}}"#).unwrap_err().contains("ocr.rec"));
         assert!(Manifest::parse(r#"{"id":"plain","version":"1.0.0"}"#).unwrap().ocr.is_none());
+    }
+
+    #[test]
+    fn a_language_pack_names_its_code_and_catalog() {
+        let m = Manifest::parse(r#"{"id":"lang-ja","version":"1.0.0","language":{"code":"ja","name":"日本語","strings":"ja.lang"}}"#).unwrap();
+        assert_eq!(m.language.unwrap().code, "ja");
+        for bad in [r#"{"code":"1","name":"x","strings":"a.lang"}"#, r#"{"code":"ja","name":"x","strings":"../a.lang"}"#, r#"{"code":"ja","strings":"a.lang"}"#, r#"{"code":"j a","name":"x","strings":"a.lang"}"#] {
+            assert!(Manifest::parse(&format!(r#"{{"id":"lang-x","version":"1.0.0","language":{bad}}}"#)).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ Resident screen capture, text recognition and translation tool for Windows, buil
 | `oxelis-plugins` | 插件宿主：清单、权限、QuickJS 沙箱、签名目录与安装 |
 | `oxelis-ml` | 供 `oxelis.ml` 使用的 ONNX Runtime 后端 |
 | `oxelis-ppocr` | PaddleOCR 系列 PP-OCR 模型的推理运行器（模型由插件 `paddleocr` 提供） |
+| `oxelis-i18n` | 界面语言：内置英文与简体中文，其他语言由语言包插件提供 |
 | `oxelis-translate` | 翻译流水线：文本分块、引擎接口、并排版面 |
 | `oxelis-ipc` | daemon 与 worker 共用的帧格式 |
 
@@ -37,6 +38,8 @@ cargo test --workspace --release                          # 单元与集成测�
 cargo build --release --target x86_64-pc-windows-gnu      # 在 Linux 上交叉编译 Windows 可执行文件
 cargo build --release                                     # 在 Windows 上直接编译
 ```
+
+界面语言默认跟随 Windows，可用环境变量 `OXELIS_LANG`（如 `en`、`zh-CN`、`zh-TW`）指定。
 
 交叉编译需要 `rustup target add x86_64-pc-windows-gnu` 与 `gcc-mingw-w64-x86-64`。`oxelis-ml` 的真实推理测试需要设置环境变量 `OXELIS_ORT_LIB` 指向 ONNX Runtime 库文件，未设置时跳过。
 
