@@ -150,7 +150,7 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
 
 /// Longest blank stretch, in text heights, that is still "the same word or symbol run" when growing
 /// a box sideways. Glyphs of a run are 1-2 px apart; menu icons are 10+ px from their label.
-const EXTEND_GAP: f32 = 0.15;
+const EXTEND_GAP: f32 = 0.3;
 
 /// The same toward the right, where a line that the detector cut short continues after a word
 /// space (a monospace space is about half a text height wide). To the left a gap that wide would
