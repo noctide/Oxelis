@@ -143,6 +143,11 @@ impl UiHost {
         uiext::build(builtins, &self.contributions, &self.hidden)
     }
 
+    /// The plugins' buttons and panel switches as (id, glyph), for the strip on the result screen.
+    pub fn strip(&self) -> Vec<(String, String)> {
+        self.contributions.iter().map(|c| (c.id.clone(), c.glyph.clone())).collect()
+    }
+
     pub fn is_panel(&self, item_id: &str) -> bool {
         self.targets.iter().any(|(k, t)| k == item_id && matches!(t, Target::Panel))
     }

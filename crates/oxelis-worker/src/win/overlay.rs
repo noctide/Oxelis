@@ -302,6 +302,8 @@ struct State {
     panel_lines: std::collections::HashMap<String, Vec<String>>,
     /// Feedback text from a plugin (`oxelis.app.notify`).
     plugin_notice: Option<String>,
+    /// Where the plugin buttons of the result screen were drawn last.
+    strip_rects: std::cell::RefCell<Vec<(Rect, String)>>,
 }
 
 thread_local! {
@@ -448,6 +450,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             open_panels: Vec::new(),
             panel_lines: std::collections::HashMap::new(),
             plugin_notice: None,
+            strip_rects: std::cell::RefCell::new(Vec::new()),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
@@ -982,10 +985,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONDOWN if result_phase() => {
             // a click outside the selection and its panels: choose another region
             let p = lparam_xy(lparam);
+            // a plugin's button under the result panel
+            let clicked = STATE.with(|s| s.borrow().as_ref().and_then(|st| st.strip_rects.borrow().iter().find(|(r, _)| inside(*r, p)).map(|(_, id)| id.clone())));
+            if let Some(id) = clicked {
+                plugin_click(hwnd, &id);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             let restarted = STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return false };
-                let on_something = st.chosen.as_ref().is_some_and(|c| inside(c.rect, p)) || st.panel_rects.borrow().iter().any(|r| inside(*r, p));
+                let on_something = st.chosen.as_ref().is_some_and(|c| inside(c.rect, p)) || st.panel_rects.borrow().iter().any(|r| inside(*r, p))
+                    || st.strip_rects.borrow().iter().any(|(r, _)| inside(*r, p));
                 if on_something {
                     return false;
                 }
@@ -1996,6 +2007,38 @@ fn apply_theme(st: &mut State, host: &super::uihost::UiHost) {
     }
 }
 
+/// The plugins' buttons as a row under the result panel; returns the bottom edge of what was drawn.
+unsafe fn draw_plugin_strip(dc: HDC, st: &State, panel: Rect) -> i32 {
+    st.strip_rects.borrow_mut().clear();
+    let buttons = st.ui.as_ref().map(|u| u.strip()).unwrap_or_default();
+    if buttons.is_empty() {
+        return panel.bottom();
+    }
+    let old = SelectObject(dc, st.font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, WHITE);
+    let (w, h, gap) = (toolbar::BUTTON, toolbar::BUTTON, toolbar::GAP);
+    let y = (panel.bottom() + 6).min(st.height - h).max(0);
+    let active = CreateSolidBrush(rgb(0x2F, 0x5B, 0xC4));
+    let mut x = panel.x;
+    let mut rects = st.strip_rects.borrow_mut();
+    for (id, glyph) in buttons {
+        if x + w > st.width {
+            break;
+        }
+        let r = Rect { x, y, w, h };
+        FillRect(dc, &to_rect(r), if st.open_panels.contains(&id) { active } else { st.label_bg });
+        FrameRect(dc, &to_rect(r), st.accent);
+        let mut rc = to_rect(r);
+        DrawTextW(dc, wide(&glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        rects.push((r, id));
+        x += w + gap;
+    }
+    DeleteObject(active);
+    SelectObject(dc, old);
+    y + h
+}
+
 /// Plugin panels: text boxes beside the selection (right, or below the toolbar), side by side.
 unsafe fn draw_plugin_panels(dc: HDC, st: &State, sel: Rect, below: i32) {
     let Some(ui) = &st.ui else { return };
@@ -2439,7 +2482,8 @@ unsafe fn paint(hwnd: HWND) {
                         let panel = draw_panel(mem, st, c.rect);
                         let second = draw_translation(mem, st, panel);
                         *st.panel_rects.borrow_mut() = std::iter::once(panel).chain(second).collect();
-                        draw_plugin_panels(mem, st, c.rect, panel.bottom() + 6);
+                        let strip_bottom = draw_plugin_strip(mem, st, panel);
+                        draw_plugin_panels(mem, st, c.rect, strip_bottom + 6);
                     }
                 }
             }
