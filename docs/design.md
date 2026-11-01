@@ -1251,6 +1251,7 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 - **OCR 模型包**：清单里的 `ocr: {engine, det, rec, dict, runtime}` 声明一个模型包插件（官方的是 `ocr-ppocr`）。程序本体不带任何模型和 `onnxruntime.dll`；`oxelis_plugins::ocr_packs` 找出已启用且文件齐全的包，worker 从包里加载。没有包时回退到 Windows 自带 OCR。模型包不需要 `main.js`。`tools/fetch-ocr-assets.py` 生成 `ocr-ppocr` 文件夹（模型不进仓库）。
 - **诚实的折中**：PP-OCR 的检测、识别、版面代码（`oxelis-ppocr`）仍在程序里，当作"PP-OCR 系列模型的通用运行器"；换成别的模型族要加新的运行器，或者以后做 `api.ml`/WASM 层让插件自带推理代码。纯 JS 做检测后处理太慢，所以这一步没有走 JS。
 - **离线翻译**：没有把神经翻译模型嵌进程序（本环境访问不到模型站，也无法验证推理正确性，所以不写盲写的解码器）。改为让插件访问本机服务：`http://localhost`/`127.0.0.1` 允许明文 http（其他地址仍只许 https），`translate-openai` 可指向本机 Ollama（`http://localhost:11434/v1`，无需密钥），新增 `translate-libre`（本机 LibreTranslate/Argos）。要完全离线，禁用联网的翻译插件即可。
+- **MTranServer**（xxnuo/MTranServer，Apache-2.0，Firefox Translations 的 Bergamot 模型，纯 CPU）：新增官方插件 `translate-mtran`，调用它的 `POST /translate/batch`（默认 `http://localhost:8989`，可选 Bearer 令牌）。它的文档没有写响应格式，插件按常见的几种形状（`translations`/`results`/数组，元素为字符串或带 `text`/`translatedText` 的对象）读取，读不出来时把服务器返回的开头贴在错误里；语言码把 `zh-CN`→`zh-Hans`、`zh-TW`→`zh-Hant`。源语言默认 `auto`，服务器若不支持，在插件设置里填 `en`。**没有对真实服务器测过**，只用模拟响应测过。
 - **密钥加密**：清单里 `secret: true` 的设置在 `plugins/data/<id>.json` 里以 `dpapi:<hex>` 保存（Windows DPAPI，绑定当前 Windows 账户）；加密失败时不写入，绝不悄悄存明文；换账户后打不开的值视为未填写。旧的明文值仍可读取，在管理页保存一次后改为加密。非 secret 的设置保持明文便于手改。
 - 状态：以上逻辑在 Linux 上有测试（用假的加密器）；DPAPI 调用、模型包在真机上的加载没有在 Windows 上验证。
 

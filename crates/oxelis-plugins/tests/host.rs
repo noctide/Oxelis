@@ -474,3 +474,27 @@ mod ml {
         assert_ne!(fingerprint(&plain.permissions), fingerprint(&with_ml.permissions));
     }
 }
+
+#[test]
+fn the_mtran_plugin_reads_the_usual_answer_shapes_and_maps_codes() {
+    let (m, js) = sample("translate-mtran");
+    let t = |s: &str| vec![s.to_string(), "b".to_string()];
+    for answer in [
+        r#"{"translations":["你好","世界"]}"#,
+        r#"{"translations":[{"text":"你好"},{"text":"世界"}]}"#,
+        r#"{"results":[{"translatedText":"你好"},{"translatedText":"世界"}]}"#,
+        r#"["你好","世界"]"#,
+    ] {
+        let net = Net::new(vec![("http://localhost:8989/translate/batch", 200, answer)]);
+        let p = load(&m, &js, net, Limits::default()).unwrap();
+        assert_eq!(p.translate("mtran", &t("a"), None, "zh-CN").unwrap(), vec!["你好", "世界"], "{answer}");
+    }
+    // the request carries the mapped codes; an unknown shape is reported with what came back
+    let net = Net::new(vec![("http://localhost:8989/", 200, r#"{"weird":1}"#)]);
+    let p = load(&m, &js, net.clone(), Limits::default()).unwrap();
+    let err = p.translate("mtran", &t("a"), None, "zh-TW").unwrap_err();
+    assert!(err.contains("could not find 2 translations") && err.contains("weird"), "{err}");
+    let down = Net::new(vec![("http://localhost:8989/", 401, "unauthorized")]);
+    let p = load(&m, &js, down, Limits::default()).unwrap();
+    assert!(p.translate("mtran", &t("a"), None, "en").unwrap_err().contains("HTTP 401"));
+}
