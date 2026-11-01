@@ -4,6 +4,7 @@
 //! like the rest of Windows.
 
 use super::translate::plugins_root;
+use oxelis_plugins::catalog::{self, Entry, Tier};
 use oxelis_plugins::{scan, write_settings, read_settings, Activation, Found, Manifest, State, Trust};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ const ID_TOGGLE: usize = 101;
 const ID_SAVE: usize = 102;
 const ID_OPEN: usize = 103;
 const ID_CLOSE: usize = 104;
+const ID_BROWSE: usize = 106;
 /// Setting rows the window has room for.
 const ROWS: usize = 6;
 /// Message to a text box: show every character as this one (0 = show them as they are).
@@ -59,6 +61,9 @@ struct Window {
     edits: [HWND; ROWS],
     font: HFONT,
     items: Vec<Item>,
+    /// Browsing the signed catalog instead of the installed plugins.
+    online: Option<Vec<Entry>>,
+    browse: HWND,
 }
 
 thread_local! {
@@ -182,10 +187,153 @@ unsafe fn refresh(win: &mut Window, keep: Option<usize>) {
 fn selected(win: &Window) -> Option<usize> {
     // SAFETY: plain message to our own list box
     let k = unsafe { SendMessageW(win.list, LB_GETCURSEL, 0, 0) };
-    (k >= 0).then_some(k as usize).filter(|&k| k < win.items.len())
+    let len = win.online.as_ref().map_or(win.items.len(), Vec::len);
+    (k >= 0).then_some(k as usize).filter(|&k| k < len)
+}
+
+/// What the catalog says about an entry next to what is installed.
+fn online_label(e: &Entry, items: &[Item]) -> String {
+    let tier = if e.tier == Tier::Official { "官方" } else { "社区" };
+    let installed = items.iter().find_map(|i| i.manifest().filter(|m| m.id == e.id));
+    let state = match installed {
+        None => "未安装".to_string(),
+        Some(m) if catalog::is_newer(&m.version, &e.version) => format!("可更新（已装 {}）", m.version),
+        Some(_) => "已安装".to_string(),
+    };
+    format!("{}  {}   [{tier}]   {state}", e.name, e.version)
+}
+
+fn online_details(e: &Entry) -> String {
+    let who = if e.tier == Tier::Official { "官方插件，由 Oxelis 项目维护；安装后直接启用。" } else { "社区插件，来自第三方；安装后需要你确认权限才会运行。" };
+    let net = if e.net.is_empty() { "不联网".to_string() } else { format!("联网（仅 https），只访问：{}", e.net.join("、")) };
+    format!(
+        "{}  {}\r\n作者：{}\r\n{}\r\n\r\n{who}\r\n\r\n目录里写明的权限：{net}\r\n大小：{} KB\r\nSHA-256：{}\r\n\r\n目录和文件都经过签名/校验和核对，不符合就不会安装。",
+        e.name,
+        e.version,
+        if e.author.is_empty() { "（未写）" } else { &e.author },
+        e.description,
+        e.size / 1024 + 1,
+        e.sha256
+    )
+}
+
+unsafe fn fill_online(win: &mut Window, keep: Option<usize>) {
+    SendMessageW(win.list, LB_RESETCONTENT, 0, 0);
+    if let Some(entries) = &win.online {
+        for e in entries {
+            SendMessageW(win.list, LB_ADDSTRING, 0, wide(&online_label(e, &win.items)).as_ptr() as LPARAM);
+        }
+        let k = keep.filter(|&k| k < entries.len()).or(if entries.is_empty() { None } else { Some(0) });
+        SendMessageW(win.list, LB_SETCURSEL, k.unwrap_or(usize::MAX), 0);
+    }
+    show_selected(win);
+}
+
+/// Downloads and checks the signed index.
+fn fetch_index() -> Result<Vec<Entry>, String> {
+    use oxelis_translate::Http;
+    let bytes = super::http::WinHttp.request("GET", catalog::INDEX_URL, &[], None).map_err(|e| format!("无法获取在线目录：{e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| "在线目录不是文本".to_string())?;
+    catalog::parse_index(&text, catalog::MEADOW_KEY.trim())
+}
+
+unsafe fn browse(parent: HWND) {
+    let online = WINDOW.with(|w| w.borrow().as_ref().map(|win| win.online.is_some()));
+    if online == Some(true) {
+        // back to the installed plugins
+        WINDOW.with(|w| {
+            if let Some(win) = w.borrow_mut().as_mut() {
+                win.online = None;
+                set_text(win.browse, "在线浏览…");
+                refresh(win, None);
+            }
+        });
+        return;
+    }
+    set_text(parent, "Oxelis 插件 — 正在获取在线目录…");
+    let result = fetch_index();
+    set_text(parent, "Oxelis 插件");
+    match result {
+        Ok(entries) => WINDOW.with(|w| {
+            if let Some(win) = w.borrow_mut().as_mut() {
+                win.online = Some(entries);
+                set_text(win.browse, "返回已安装");
+                fill_online(win, None);
+            }
+        }),
+        Err(e) => {
+            MessageBoxW(parent, wide(&e).as_ptr(), wide("Oxelis 插件").as_ptr(), 0);
+        }
+    }
+}
+
+unsafe fn install_selected(parent: HWND) {
+    use oxelis_translate::Http;
+    let picked = WINDOW.with(|w| {
+        let b = w.borrow();
+        let win = b.as_ref()?;
+        let e = win.online.as_ref()?.get(selected(win)?)?.clone();
+        Some((e, win.root.clone()))
+    });
+    let Some((entry, root)) = picked else { return };
+    if entry.tier == Tier::Community {
+        let net = if entry.net.is_empty() { "不联网".to_string() } else { format!("联网：{}", entry.net.join("、")) };
+        let text = format!("安装社区插件「{}」{}？\r\n作者：{}\r\n{net}\r\n\r\n安装后不会自动运行：你还要在「已安装」里查看权限并启用。", entry.name, entry.version, entry.author);
+        if !confirm(parent, &text) {
+            return;
+        }
+    }
+    set_text(parent, "Oxelis 插件 — 正在下载…");
+    let outcome = super::http::WinHttp.request("GET", &entry.url, &[], None).and_then(|bytes| catalog::install(&root, &entry, &bytes));
+    set_text(parent, "Oxelis 插件");
+    match outcome {
+        Ok(_) => WINDOW.with(|w| {
+            if let Some(win) = w.borrow_mut().as_mut() {
+                win.items = load_items(&win.root);
+                let keep = selected(win);
+                fill_online(win, keep);
+                set_text(win.info, &format!("已安装「{}」{}。\r\n\r\n点「返回已安装」查看{}", entry.name, entry.version, if entry.tier == Tier::Official { "；官方插件已启用。" } else { "，并确认权限后启用。" }));
+            }
+        }),
+        Err(e) => {
+            MessageBoxW(parent, wide(&format!("没有安装：{e}")).as_ptr(), wide("Oxelis 插件").as_ptr(), 0);
+        }
+    }
 }
 
 unsafe fn show_selected(win: &Window) {
+    if let Some(entries) = &win.online {
+        for i in 0..ROWS {
+            ShowWindow(win.labels[i], SW_HIDE);
+            ShowWindow(win.edits[i], SW_HIDE);
+        }
+        ShowWindow(win.save, SW_HIDE);
+        match selected(win).and_then(|k| entries.get(k)) {
+            Some(e) => {
+                set_text(win.info, &online_details(e));
+                let installed = win.items.iter().find_map(|i| i.manifest().filter(|m| m.id == e.id));
+                let label = match installed {
+                    None => Some("安装"),
+                    Some(m) if catalog::is_newer(&m.version, &e.version) => Some("更新"),
+                    Some(_) => None,
+                };
+                match label {
+                    Some(l) => {
+                        set_text(win.toggle, l);
+                        ShowWindow(win.toggle, SW_SHOW);
+                    }
+                    None => {
+                        ShowWindow(win.toggle, SW_HIDE);
+                    }
+                }
+            }
+            None => {
+                set_text(win.info, "目录里没有插件。");
+                ShowWindow(win.toggle, SW_HIDE);
+            }
+        }
+        return;
+    }
     let Some(k) = selected(win) else {
         set_text(win.info, &format!("还没有插件。\r\n\r\n把插件文件夹放进：\r\n{}\r\n（官方插件放 official，第三方的放 community），再点这里的刷新。\r\n官方插件在 https://github.com/noctide/oxelis-meadow", win.root.display()));
         for i in 0..ROWS {
@@ -302,7 +450,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         show_selected(win);
                     }
                 }),
-                ID_TOGGLE => toggle(hwnd),
+                ID_TOGGLE => {
+                    if WINDOW.with(|w| w.borrow().as_ref().is_some_and(|win| win.online.is_some())) {
+                        install_selected(hwnd)
+                    } else {
+                        toggle(hwnd)
+                    }
+                }
+                ID_BROWSE => browse(hwnd),
                 ID_SAVE => save_settings(hwnd),
                 ID_OPEN => {
                     let root = WINDOW.with(|w| w.borrow().as_ref().map(|win| win.root.clone()));
@@ -377,9 +532,10 @@ pub fn run() -> Result<(), String> {
         let save = control("BUTTON", "保存设置", BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(324), sc(448), sc(120), sc(30)), main, ID_SAVE, font);
         control("BUTTON", "打开插件文件夹", BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(12), sc(448), sc(150), sc(30)), main, ID_OPEN, font);
         control("BUTTON", "关闭", BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(694), sc(448), sc(100), sc(30)), main, ID_CLOSE, font);
-        control("STATIC", "密钥目前以明文保存在 plugins\\data\\<id>.json；改用 Windows 数据保护是下一步。", 0, (sc(12), sc(490), sc(790), sc(22)), main, 300, font);
+        control("STATIC", "密钥用 Windows 数据保护加密保存，只有你这个 Windows 账户能读。在线目录由发布者签名，下载的文件会核对校验和。", 0, (sc(12), sc(490), sc(790), sc(22)), main, 300, font);
 
-        let mut win = Window { root, main, list, info, toggle: toggle_btn, save, labels, edits, font, items: Vec::new() };
+        let browse = control("BUTTON", "在线浏览…", BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(170), sc(448), sc(142), sc(30)), main, ID_BROWSE, font);
+        let mut win = Window { root, main, list, info, toggle: toggle_btn, save, labels, edits, font, items: Vec::new(), online: None, browse };
         refresh(&mut win, None);
         WINDOW.with(|w| *w.borrow_mut() = Some(win));
         ShowWindow(main, SW_SHOW);

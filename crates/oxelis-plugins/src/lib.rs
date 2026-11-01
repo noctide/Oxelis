@@ -2,6 +2,7 @@
 //! else (translation engines, OCR engines, extra buttons) comes from plugins written in
 //! JavaScript, one sandboxed QuickJS runtime each. See docs/design.md section 30.
 
+pub mod catalog;
 pub mod manifest;
 pub mod runtime;
 pub mod state;
