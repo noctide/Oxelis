@@ -77,6 +77,15 @@ pub fn icon_like(r: (f32, f32, f32, f32), typ: f32, labels: &[RowItem]) -> bool 
         return false;
     }
     let cy = (r.1 + r.3) / 2.0;
+    // a character between two pieces of text on the same row belongs to the line (a `/` between
+    // words), it is no picture at the edge of a row
+    let near = |l: &RowItem, left: bool| {
+        let ly = (l.y0 + l.y1) / 2.0;
+        (cy - ly).abs() <= 0.6 * typ && if left { r.0 - l.x1 } else { l.x0 - r.2 } >= -0.2 * typ && if left { r.0 - l.x1 } else { l.x0 - r.2 } <= 1.5 * typ
+    };
+    if labels.iter().any(|l| near(l, true)) && labels.iter().any(|l| near(l, false)) {
+        return false;
+    }
     labels.iter().any(|l| {
         let ly = (l.y0 + l.y1) / 2.0;
         let long = l.text.chars().filter(|c| !c.is_whitespace()).count() >= 3;
@@ -268,5 +277,16 @@ mod tests {
         // the submenu arrow of a menu row, read as ")" at 0.33 or even 0.9
         assert!(!keep_result(")", 0.33, true, T, L, S));
         assert!(!keep_result(")", 0.90, true, T, L, S));
+    }
+
+    #[test]
+    fn a_character_between_two_words_is_no_icon() {
+        let left = RowItem { x0: 10.0, x1: 100.0, y0: 10.0, y1: 28.0, text: "outer 24" };
+        let right = RowItem { x0: 115.0, x1: 200.0, y0: 10.0, y1: 28.0, text: "inner 18." };
+        let slash = (103.0, 12.0, 112.0, 28.0);
+        assert!(!icon_like(slash, 18.0, &[left, right]));
+        // the same glyph at the start of a row, left of a label, is one
+        let label = RowItem { x0: 52.0, x1: 200.0, y0: 10.0, y1: 28.0, text: "New window" };
+        assert!(icon_like((20.0, 10.0, 40.0, 28.0), 18.0, &[label]));
     }
 }

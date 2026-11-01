@@ -23,7 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
@@ -134,6 +134,9 @@ struct State {
     chosen: Option<Chosen>,
     /// `None` until recognition has finished; then the lines (or the error) and the time taken.
     text: Option<(Result<Vec<String>, String>, u128)>,
+    /// The other engine's result, kept when the accurate one replaced the quick one, so Tab can
+    /// switch back and forth: the accurate result is not always the better one.
+    alt: Option<(Result<Vec<String>, String>, u128, Source)>,
     /// Which engine produced `text`.
     source: Option<Source>,
     /// The accurate engine has been asked and has not answered yet.
@@ -263,6 +266,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             source: None,
             accurate_pending: false,
             ppocr,
+            alt: None,
             icons: true,
             grid: true,
             notice: None,
@@ -526,7 +530,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 println!("ocr ({source:?}) finished in {ms} ms");
                 match source {
                     // a late quick result never replaces an accurate one
-                    Source::Fast if st.source == Some(Source::Accurate) => {}
+                    Source::Fast if st.source == Some(Source::Accurate) => {
+                        if result.is_ok() {
+                            st.alt = Some((result, ms, Source::Fast)); // still reachable with Tab
+                        }
+                    }
                     Source::Fast => {
                         st.text = Some((result, ms));
                         st.source = Some(Source::Fast);
@@ -541,6 +549,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             }
                             _ => {
                                 let replaced = st.source == Some(Source::Fast);
+                                if let (true, Some((Ok(old), old_ms))) = (replaced, st.text.take()) {
+                                    st.alt = Some((Ok(old), old_ms, Source::Fast));
+                                }
                                 st.text = Some((result, ms));
                                 st.source = Some(Source::Accurate);
                                 st.phase = Phase::Result;
@@ -593,6 +604,19 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
     unsafe {
         if key == VK_ESCAPE {
             cancel(hwnd);
+        } else if key == VK_TAB {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    if let (Some((alt, alt_ms, alt_source)), Some(cur), Some(src)) = (st.alt.take(), st.text.take(), st.source) {
+                        st.alt = Some((cur.0, cur.1, src));
+                        st.text = Some((alt, alt_ms));
+                        st.source = Some(alt_source);
+                        st.scroll = 0;
+                        st.notice = Some(if alt_source == Source::Fast { "已切换到快速结果" } else { "已切换到精准结果" });
+                    }
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
         } else if key == b'I' as u16 && !ctrl {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
@@ -818,7 +842,10 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) {
         (None, true, true) => {
             format!("第 {}–{} 行 / 共 {total} 行   滚轮翻页   Ctrl+C 复制全部   Esc 关闭", start + 1, start + max_lines)
         }
-        (None, true, false) => "Ctrl+C 复制   Enter 复制并关闭   I 图标   G 网格   Esc 关闭".to_string(),
+        (None, true, false) => format!(
+            "Ctrl+C 复制   Enter 复制并关闭   I 图标   G 网格   {}Esc 关闭",
+            if st.alt.is_some() { "Tab 切换快速/精准   " } else { "" }
+        ),
         (None, false, _) => "Esc 关闭".to_string(),
     };
     // the panel is a grid: every character sits in a cell of this width, a CJK character in two

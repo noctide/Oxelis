@@ -146,6 +146,11 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
 /// a box sideways. Glyphs of a run are 1-2 px apart; menu icons are 10+ px from their label.
 const EXTEND_GAP: f32 = 0.3;
 
+/// The same toward the right, where a line that the detector cut short continues after a word
+/// space (a monospace space is about half a text height wide). To the left a gap that wide would
+/// swallow the icon of a menu row.
+const EXTEND_GAP_RIGHT: f32 = 0.65;
+
 /// Grows `b` left and right over ink that sits right next to it and is covered by no other box.
 ///
 /// The detector decides where a line starts and ends from a blurry probability map, so a box can
@@ -163,6 +168,7 @@ pub fn extend_over_ink(bgra: &[u8], w: usize, h: usize, b: &DetBox, others: &[De
     let band_bottom = ((b.y1 - 0.2 * bh).ceil().max(0.0) as usize).clamp(band_top + 1, h);
     let col_has_ink = |x: usize| (band_top..band_bottom).any(|y| is_ink(bgra, y * w + x, bg));
     let max_gap = (EXTEND_GAP * bh).max(2.0) as usize;
+    let max_gap_right = (EXTEND_GAP_RIGHT * bh).max(2.0) as usize;
     let reach = (4.0 * bh) as usize;
 
     // never grow into columns that another box on this row already covers (boxes may overlap: the
@@ -202,7 +208,7 @@ pub fn extend_over_ink(bgra: &[u8], w: usize, h: usize, b: &DetBox, others: &[De
             gap = 0;
         } else {
             gap += 1;
-            if gap > max_gap {
+            if gap > max_gap_right {
                 break;
             }
         }
@@ -210,6 +216,24 @@ pub fn extend_over_ink(bgra: &[u8], w: usize, h: usize, b: &DetBox, others: &[De
     }
     // one pixel of margin, as the unclipped detector boxes have
     DetBox { x0: (x0.saturating_sub(1)) as f32, x1: ((x1 + 1).min(w)) as f32, ..*b }
+}
+
+/// Two boxes of one row may overlap where the detector found the end of a line twice (a long line
+/// whose last word got a box of its own as well). The word would be read twice, the first time as a
+/// meaningless sliver at the end of the long line. A box that starts in the second half of another
+/// box on the same row takes that box's tail over.
+pub fn clip_overlaps(mut boxes: Vec<DetBox>) -> Vec<DetBox> {
+    let starts: Vec<DetBox> = boxes.clone();
+    for b in &mut boxes {
+        let bh = b.y1 - b.y0;
+        for o in &starts {
+            let overlap_y = o.y1.min(b.y1) - o.y0.max(b.y0);
+            if overlap_y > 0.5 * bh.min(o.y1 - o.y0) && o.x0 > b.x0 + 0.5 * (b.x1 - b.x0) && o.x0 < b.x1 {
+                b.x1 = b.x1.min(o.x0 - 1.0);
+            }
+        }
+    }
+    boxes
 }
 
 /// Joins boxes of one line that the detector cut apart although nothing but a hair of space
@@ -278,6 +302,18 @@ mod tests {
         let regions = uncovered_ink(&img, 80, 120, &boxes);
         assert_eq!(regions.len(), 1, "{regions:?}");
         assert!(regions[0].x0 <= 20 && regions[0].x1 >= 22 && regions[0].y0 <= 50 && regions[0].y1 >= 63);
+    }
+
+    #[test]
+    fn a_box_that_starts_inside_the_tail_of_another_clips_it() {
+        let long = DetBox { x0: 8.0, y0: 10.0, x1: 615.0, y1: 30.0, score: 0.9 };
+        let last_word = DetBox { x0: 604.0, y0: 11.0, x1: 680.0, y1: 29.0, score: 0.9 };
+        let out = clip_overlaps(vec![long, last_word]);
+        assert_eq!(out[0].x1, 603.0);
+        assert_eq!(out[1].x0, 604.0);
+        // a lone brace inside the start of a long box is left alone
+        let brace = DetBox { x0: 10.0, y0: 10.0, x1: 20.0, y1: 30.0, score: 0.9 };
+        assert_eq!(clip_overlaps(vec![long, brace])[0].x1, 615.0);
     }
 
     #[test]

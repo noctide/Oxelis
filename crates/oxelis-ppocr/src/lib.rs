@@ -174,6 +174,7 @@ impl Engine {
                 .collect();
             boxes = grown;
         }
+        boxes = gaps::clip_overlaps(boxes);
         if self.cfg.merge_gap > 0.0 {
             boxes = gaps::merge_neighbours(boxes, self.cfg.merge_gap);
         }

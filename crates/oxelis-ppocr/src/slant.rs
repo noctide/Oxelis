@@ -42,7 +42,16 @@ pub fn fix_slash_prefix(bgra: &[u8], w: usize, h: usize, bg: [u8; 3], b: (f32, f
         return None;
     }
     let trimmed = text.trim_start();
-    let token_len = trimmed.chars().take_while(|&c| confusable(c)).count();
+    let token: Vec<char> = trimmed.chars().take_while(|&c| confusable(c)).collect();
+    let token_len = token.len();
+    // `i`, `l` and `I` alone start real words ("if", "int", "Item"); and a token that runs into a
+    // letter ("if (hover)", "Item") is a word, not a comment prefix: slashes are followed by a space
+    // or by `<`
+    let next = trimmed.chars().nth(token_len);
+    let alone_ok = token_len != 1 || matches!(token[0], '1' | '|' | '!' | '/' | '\'' | '`');
+    if token_len > 0 && (!alone_ok || next.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')) {
+        return None;
+    }
     // a line that opens with a letter or digit run longer than this is something else
     // (a prefix the recognizer dropped altogether leaves a line that starts with `<`)
     if token_len > 4 || (token_len == 0 && !trimmed.starts_with('<')) {
@@ -130,6 +139,16 @@ mod tests {
         let img = render(140, 24, &[(10.0, 4.0), (20.0, 14.0), (30.0, 24.0)]);
         let fixed = fix_slash_prefix(&img, 140, 24, BG, (2.0, 2.0, 132.0, 22.0), "1|1 <summary>");
         assert_eq!(fixed.as_deref(), Some("/// <summary>"));
+    }
+
+    #[test]
+    fn words_that_start_with_i_or_l_are_not_taken_for_slashes() {
+        // "if (hover)": the f leans like a slash; the text must stay as it was
+        let img = render(140, 24, &[(10.0, 4.0), (20.0, 14.0)]);
+        let b = (2.0, 2.0, 132.0, 22.0);
+        assert_eq!(fix_slash_prefix(&img, 140, 24, BG, b, "if (hover)"), None);
+        assert_eq!(fix_slash_prefix(&img, 140, 24, BG, b, "i"), None);
+        assert_eq!(fix_slash_prefix(&img, 140, 24, BG, b, "Item list"), None);
     }
 
     #[test]
