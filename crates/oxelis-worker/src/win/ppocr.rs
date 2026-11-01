@@ -56,6 +56,11 @@ pub fn start(assets: Assets) -> Sender<Job> {
             let started = Instant::now();
             let lines = match &mut engine {
                 Ok(e) => e.recognize(&job.bgra, job.w, job.h).map_err(|e| e.to_string()).map(|boxes| {
+                    let t = e.last;
+                    eprintln!(
+                        "ppocr: {}x{} px, {} boxes: detect {} ms, read {} ms, gaps {} ms",
+                        job.w, job.h, boxes.len(), t.detect, t.read, t.gaps
+                    );
                     let mut words: Vec<Word> = boxes
                         .iter()
                         .map(|b| Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h })

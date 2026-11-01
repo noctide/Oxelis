@@ -211,6 +211,41 @@ fn rows(words: &[Word], mode: LayoutMode) -> Vec<Vec<Word>> {
     for r in &mut out {
         r.sort_by(|a, b| a.x.total_cmp(&b.x));
     }
+    if mode == LayoutMode::Lines {
+        out = merge_interleaved(out, typ);
+    }
+    out
+}
+
+/// Two side-by-side columns whose lines are out of step (a menu next to a paragraph, each with its
+/// own line pitch) form rows that alternate: paragraph, menu item, paragraph, menu item. Copied out
+/// of the original they would stand on the same lines, so a row that has no horizontal overlap with
+/// its neighbour, lies less than one text height away from it and is clearly separate from it
+/// (2.5 text heights of blank), joins that neighbour's row. Ordinary consecutive lines are a full
+/// line pitch apart, so a single column of text or code is never touched.
+fn merge_interleaved(rows: Vec<Vec<Word>>, typ: f32) -> Vec<Vec<Word>> {
+    let extent = |r: &[Word]| -> (f32, f32) {
+        (r.iter().map(|w| w.x).fold(f32::INFINITY, f32::min), r.iter().map(|w| w.x + w.w).fold(f32::NEG_INFINITY, f32::max))
+    };
+    let center_of = |r: &[Word]| -> f32 {
+        let mut cs: Vec<f32> = r.iter().map(center).collect();
+        median(&mut cs).unwrap_or(0.0)
+    };
+    let mut out: Vec<Vec<Word>> = Vec::new();
+    let mut anchor_center = 0.0;
+    for row in rows {
+        if let Some(prev) = out.last_mut() {
+            let (pa, pb) = extent(prev);
+            let (ra, rb) = extent(&row);
+            let gap = if ra >= pb { ra - pb } else if pa >= rb { pa - rb } else { f32::NEG_INFINITY };
+            if gap >= 2.5 * typ && (center_of(&row) - anchor_center).abs() <= 0.85 * typ {
+                prev.extend(row);
+                continue;
+            }
+        }
+        anchor_center = center_of(&row);
+        out.push(row);
+    }
     out
 }
 
@@ -700,6 +735,25 @@ mod tests {
         let icon_cols: Vec<usize> = out.iter().filter_map(|l| l.find(ICON).map(|i| cells(&l[..i]))).collect();
         assert!(icon_cols.len() >= 8, "{} icons", icon_cols.len());
         assert!(icon_cols.iter().filter(|&&c| c == 0).count() >= 8, "icons not in one column: {icon_cols:?}");
+    }
+
+    #[test]
+    fn real_ppocr_menu_beside_a_paragraph_shares_its_lines() {
+        let mut words = ppocr_words("user_wide");
+        mark_icons(&mut words);
+        let out = layout(&words, LayoutMode::Lines);
+        println!("{}", out.join("\n"));
+        let line_of = |s: &str| out.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s} missing:\n{}", out.join("\n")));
+        assert_eq!(line_of("Print"), line_of("together"));
+        assert_eq!(line_of("Search this tab"), line_of("Crop pinned"));
+        assert!(out.len() <= 8, "{} lines:\n{}", out.len(), out.join("\n"));
+    }
+
+    #[test]
+    fn a_single_column_is_never_merged_across_lines() {
+        // a short line followed by an indented one far to the right must stay two lines
+        let w = vec![line("fn f()", 0.0, 0.0, 60.0, 20.0), line("let value = compute(arguments);", 200.0, 20.0, 300.0, 20.0)];
+        assert_eq!(layout(&w, LayoutMode::Lines).len(), 2);
     }
 
     #[test]

@@ -84,12 +84,27 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
         }
     }
     let bg = background(bgra, w, h);
-    let free_ink = |x: usize, y: usize| !covered[y * w + x] && is_ink(bgra, y * w + x, bg);
+    // Long vertical lines (the frame of the selection, an indent guide, a scroll bar) are not text,
+    // and one that runs along the whole block would tie every row of ink into one tall group.
+    let mut vertical = vec![false; w];
+    for (x, v) in vertical.iter_mut().enumerate() {
+        let (mut run, mut best) = (0usize, 0usize);
+        for y in 0..h {
+            if is_ink(bgra, y * w + x, bg) {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        *v = best as f32 >= 2.5 * typ;
+    }
+    let free_ink = |x: usize, y: usize| !vertical[x] && !covered[y * w + x] && is_ink(bgra, y * w + x, bg);
 
     // rows that carry uncovered ink (a couple of stray pixels do not count), grouped
     let mut groups: Vec<(usize, usize)> = Vec::new();
     for y in top..bottom {
-        if (0..w).filter(|&x| free_ink(x, y)).take(3).count() < 3 {
+        if (0..w).filter(|&x| free_ink(x, y)).take(2).count() < 2 {
             continue;
         }
         match groups.last_mut() {
@@ -235,6 +250,34 @@ pub fn merge_neighbours(mut boxes: Vec<DetBox>, max_gap_ratio: f32) -> Vec<DetBo
 mod tests {
     fn bx(x0: f32, x1: f32) -> DetBox {
         DetBox { x0, y0: 10.0, x1, y1: 30.0, score: 0.9 }
+    }
+
+    /// Dark 80x120 image with a vertical line along the whole left side (a selection frame) and a
+    /// thin glyph of two pixels' width and 13 rows between two detected lines.
+    fn frame_and_thin_glyph() -> (Vec<u8>, Vec<DetBox>) {
+        let (w, h) = (80usize, 120usize);
+        let mut img = vec![18u8; w * h * 4];
+        let mut paint = |x: usize, y: usize| img[(y * w + x) * 4..(y * w + x) * 4 + 3].fill(200);
+        for y in 0..h {
+            paint(3, y);
+        }
+        for y in 50..63 {
+            paint(20, y);
+            paint(21, y);
+        }
+        let boxes = vec![
+            DetBox { x0: 15.0, y0: 20.0, x1: 70.0, y1: 40.0, score: 0.9 },
+            DetBox { x0: 15.0, y0: 70.0, x1: 70.0, y1: 90.0, score: 0.9 },
+        ];
+        (img, boxes)
+    }
+
+    #[test]
+    fn a_thin_glyph_between_lines_is_found_despite_a_frame_line_beside_it() {
+        let (img, boxes) = frame_and_thin_glyph();
+        let regions = uncovered_ink(&img, 80, 120, &boxes);
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert!(regions[0].x0 <= 20 && regions[0].x1 >= 22 && regions[0].y0 <= 50 && regions[0].y1 >= 63);
     }
 
     #[test]
