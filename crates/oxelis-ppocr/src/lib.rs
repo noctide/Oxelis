@@ -493,7 +493,7 @@ impl Engine {
             load[k] += b.width * b.indices.len();
             plan[k].push(b);
         }
-        let outcomes: Vec<Result<Vec<(usize, (String, f32))>, Error>> = std::thread::scope(|scope| {
+        let outcomes: Vec<BatchOutcome> = std::thread::scope(|scope| {
             let handles: Vec<_> = sessions
                 .iter_mut()
                 .zip(&plan)
@@ -519,6 +519,9 @@ impl Engine {
     }
 }
 
+/// The recognized texts of one batch, with the index of the crop each belongs to.
+type BatchOutcome = Result<Vec<(usize, (String, f32))>, Error>;
+
 /// Runs one batch of crops through a recognizer session and decodes it.
 fn run_batch(
     session: &mut Session,
@@ -526,7 +529,7 @@ fn run_batch(
     chars: &[String],
     crops: &[(Vec<u8>, usize, usize)],
     batch: &rec::Batch,
-) -> Result<Vec<(usize, (String, f32))>, Error> {
+) -> BatchOutcome {
     let classes = chars.len();
     let refs: Vec<rec::Crop> =
         batch.indices.iter().map(|&i| rec::Crop { bgra: &crops[i].0, w: crops[i].1, h: crops[i].2 }).collect();
