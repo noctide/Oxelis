@@ -116,7 +116,7 @@ pub struct Engine {
     rec: Session,
     chars: Vec<String>,
     cfg: Config,
-    rejected: Vec<(f32, f32, f32, f32, bool)>,
+    rejected: Vec<(f32, f32, f32, f32, String, f32)>,
 }
 
 impl Engine {
@@ -215,8 +215,17 @@ impl Engine {
         let labels: Vec<post::RowItem> =
             found.iter().map(|t| post::RowItem { x0: t.x, x1: t.x + t.w, y0: t.y, y1: t.y + t.h, text: &t.text }).collect();
         let mut out: Vec<TextBox> = Vec::new();
-        for &(x0, y0, x1, y1, readable) in &self.rejected {
+        for (x0, y0, x1, y1, text, score) in &self.rejected {
+            let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
             let r = (x0, y0, x1, y1);
+            // a plus or a minus read with some confidence is a symbol of its own (the zoom buttons
+            // of a menu): shown as it is, as a picture it would turn into a placeholder
+            let t = text.trim();
+            if *score >= 0.3 && t.chars().count() == 1 && t.chars().all(|c| matches!(c, '+' | '-' | '−' | '–' | '—' | '×' | '=' | '*')) {
+                out.push(TextBox { x: x0, y: y0, w: x1 - x0, h: y1 - y0, text: t.to_string(), score: *score });
+                continue;
+            }
+            let readable = post::reads_as_text(text, *score);
             if !readable && post::icon_like(r, typ, &labels) && !out.iter().any(|o| o.x < r.2 && r.0 < o.x + o.w && o.y < r.3 && r.1 < o.y + o.h) {
                 out.push(TextBox { x: r.0, y: r.1, w: r.2 - r.0, h: r.3 - r.1, text: post::ICON.to_string(), score: 1.0 });
             }
@@ -259,7 +268,7 @@ impl Engine {
             if post::keep_result(text, *score, ui_symbol, cfg.gap_score, cfg.lone_symbol_score, cfg.single_char_score) {
                 out.push(TextBox { x: r.x0 as f32, y: r.y0 as f32, w: (r.x1 - r.x0) as f32, h: (r.y1 - r.y0) as f32, text: text.clone(), score: *score });
             } else {
-                self.rejected.push((r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32, post::reads_as_text(text, *score)));
+                self.rejected.push((r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32, text.clone(), *score));
             }
         }
         Ok(out)
@@ -344,14 +353,14 @@ impl Engine {
         let items: Vec<post::RowItem> =
             kept.iter().zip(&results).map(|(b, (text, _))| post::RowItem { x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1, text }).collect();
         let mut out = Vec::new();
-        let mut rejected: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
+        let mut rejected: Vec<(f32, f32, f32, f32, String, f32)> = Vec::new();
         for (i, (b, (text, score))) in kept.iter().zip(&results).enumerate() {
             let cfg = &self.cfg;
             let ui_symbol = post::beside_label(&items, i);
             if post::keep_result(text, *score, ui_symbol, cfg.text_score, cfg.lone_symbol_score, cfg.single_char_score) {
                 out.push(TextBox { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, text: text.clone(), score: *score });
             } else {
-                rejected.push((b.x0, b.y0, b.x1, b.y1, post::reads_as_text(text, *score)));
+                rejected.push((b.x0, b.y0, b.x1, b.y1, text.clone(), *score));
             }
         }
         self.rejected = rejected;

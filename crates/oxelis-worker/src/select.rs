@@ -117,6 +117,22 @@ pub fn tag_position(cursor: (i32, i32), tw: i32, th: i32, width: i32, height: i3
     (x.max(0), y.max(0))
 }
 
+/// Everything the full crosshair (two guide lines and the tag) can have painted for a cursor
+/// position. Restoring the old set and drawing the new one on every move leaves nothing behind.
+pub fn crosshair_dirty(cursor: (i32, i32), width: i32, height: i32) -> [Rect; 3] {
+    let (cx, cy) = cursor;
+    [
+        Rect { x: cx - 2, y: 0, w: 5, h: height },
+        Rect { x: 0, y: cy - 2, w: width, h: 5 },
+        Rect {
+            x: cx - TAG_OFFSET - TAG_MAX_W,
+            y: cy - TAG_OFFSET - TAG_MAX_H,
+            w: 2 * (TAG_OFFSET + TAG_MAX_W),
+            h: 2 * (TAG_OFFSET + TAG_MAX_H),
+        },
+    ]
+}
+
 /// Area touched by the short arms drawn at the cursor during a drag.
 pub fn arms_rect(cursor: (i32, i32)) -> Rect {
     Rect { x: cursor.0 - ARM - 2, y: cursor.1 - ARM - 2, w: 2 * (ARM + 2) + 1, h: 2 * (ARM + 2) + 1 }
@@ -265,6 +281,26 @@ mod tests {
         assert_eq!(tag_position((1900, 100), 80, 24, 1920, 1080), (1804, 116)); // flipped left
         assert_eq!(tag_position((100, 1070), 80, 24, 1920, 1080), (116, 1030)); // flipped up
         assert_eq!(tag_position((5, 5), 80, 24, 1920, 1080), (21, 21));
+    }
+
+    #[test]
+    fn crosshair_dirty_covers_the_guide_lines_and_the_tag_everywhere() {
+        let (w, h) = (1920, 1080);
+        for cx in [0, 1, 16, 960, 1700, 1904, 1919] {
+            for cy in [0, 1, 16, 540, 1000, 1064, 1079] {
+                let zones = crosshair_dirty((cx, cy), w, h);
+                let inside = |r: Rect| zones.iter().any(|z| contains(*z, r));
+                assert!(inside(Rect { x: cx - 1, y: 0, w: 3, h }), "vertical line at {cx},{cy}");
+                assert!(inside(Rect { x: 0, y: cy - 1, w, h: 3 }), "horizontal line at {cx},{cy}");
+                for tw in [40, 100, TAG_MAX_W] {
+                    for th in [16, 30, TAG_MAX_H] {
+                        let (tx, ty) = tag_position((cx, cy), tw, th, w, h);
+                        let tag = Rect { x: tx, y: ty, w: tw, h: th };
+                        assert!(inside(tag), "tag {tag:?} for cursor {cx},{cy}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

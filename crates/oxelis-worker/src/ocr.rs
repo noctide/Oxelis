@@ -221,26 +221,56 @@ fn rows(words: &[Word], mode: LayoutMode) -> Vec<Vec<Word>> {
 
 /// Two side-by-side columns whose lines are out of step (a menu next to a paragraph, each with its
 /// own line pitch) form rows that alternate: paragraph, menu item, paragraph, menu item. Copied out
-/// of the original they would stand on the same lines, so a row that has no horizontal overlap with
-/// its neighbour, lies less than one text height away from it and is clearly separate from it
-/// (2.5 text heights of blank), joins that neighbour's row. Ordinary consecutive lines are a full
-/// line pitch apart, so a single column of text or code is never touched.
+/// of the original they would stand on the same lines.
+///
+/// The columns are found as bands: stretches of x that some word covers, separated by a gutter at
+/// least 0.8 text heights wide that no word crosses on any row. Without such a gutter (code, prose,
+/// a single list) nothing happens. A row joins the output row before it when the two have no band
+/// in common and their centres lie within half of the row's own band pitch (the spacing of its
+/// column's lines), so the n-th menu item lands on the line of the n-th paragraph line and never
+/// two lines of one column share a row.
 fn merge_interleaved(rows: Vec<Vec<Word>>, typ: f32) -> Vec<Vec<Word>> {
-    let extent = |r: &[Word]| -> (f32, f32) {
-        (r.iter().map(|w| w.x).fold(f32::INFINITY, f32::min), r.iter().map(|w| w.x + w.w).fold(f32::NEG_INFINITY, f32::max))
-    };
+    // bands from the union of all word extents
+    let mut spans: Vec<(f32, f32)> = rows.iter().flatten().map(|w| (w.x, w.x + w.w)).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut bands: Vec<(f32, f32)> = Vec::new();
+    for (a, b) in spans {
+        match bands.last_mut() {
+            Some(last) if a - last.1 < 0.8 * typ => last.1 = last.1.max(b),
+            _ => bands.push((a, b)),
+        }
+    }
+    if bands.len() < 2 {
+        return rows;
+    }
+    let band_of = |w: &Word| bands.iter().position(|(a, b)| w.x + w.w / 2.0 >= *a && w.x + w.w / 2.0 <= *b).unwrap_or(0);
     let center_of = |r: &[Word]| -> f32 {
         let mut cs: Vec<f32> = r.iter().map(center).collect();
         median(&mut cs).unwrap_or(0.0)
     };
+    let row_bands = |r: &[Word]| -> Vec<usize> {
+        let mut v: Vec<usize> = r.iter().map(&band_of).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    // line pitch of each band: the median spacing of its own rows
+    let pitch_of = |band: usize| -> f32 {
+        let cs: Vec<f32> = rows.iter().filter(|r| row_bands(r).contains(&band)).map(|r| center_of(r)).collect();
+        let mut d: Vec<f32> = cs.windows(2).map(|p| p[1] - p[0]).filter(|d| *d > 0.2 * typ).collect();
+        median(&mut d).unwrap_or(1.3 * typ)
+    };
+    let pitches: Vec<f32> = (0..bands.len()).map(pitch_of).collect();
+
     let mut out: Vec<Vec<Word>> = Vec::new();
     let mut anchor_center = 0.0;
     for row in rows {
+        let mine = row_bands(&row);
         if let Some(prev) = out.last_mut() {
-            let (pa, pb) = extent(prev);
-            let (ra, rb) = extent(&row);
-            let gap = if ra >= pb { ra - pb } else if pa >= rb { pa - rb } else { f32::NEG_INFINITY };
-            if gap >= 2.5 * typ && (center_of(&row) - anchor_center).abs() <= 0.85 * typ {
+            let theirs = row_bands(prev);
+            let disjoint = mine.iter().all(|b| !theirs.contains(b));
+            let pitch = mine.iter().map(|&b| pitches[b]).fold(0.0, f32::max);
+            if disjoint && (center_of(&row) - anchor_center).abs() <= 0.55 * pitch {
                 prev.extend(row);
                 // the row's words must stay in reading order, whichever of the two came first
                 prev.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -797,6 +827,31 @@ mod tests {
         let (c0, c1, score) = marks[0][0];
         assert_eq!(&lines[0][c0..c1], "renderTarget");
         assert_eq!(score, 0.7);
+    }
+
+    #[test]
+    fn a_menu_half_a_line_off_a_paragraph_pairs_up_line_by_line() {
+        // paragraph lines every 28 px, menu items every 28 px, half a line lower
+        let mut w = Vec::new();
+        for i in 0..5 {
+            w.push(line(&format!("paragraph line number {i}"), 0.0, i as f32 * 28.0, 900.0, 20.0));
+            w.push(line(&format!("Menu item {i}"), 1000.0, i as f32 * 28.0 + 14.0, 120.0, 20.0));
+        }
+        let out = layout(&w, LayoutMode::Lines);
+        assert_eq!(out.len(), 5, "{out:?}");
+        for (i, l) in out.iter().enumerate() {
+            assert!(l.contains(&format!("number {i}")) && l.contains(&format!("Menu item {i}")), "{l}");
+        }
+    }
+
+    #[test]
+    fn code_with_a_short_line_before_a_deep_indent_stays_on_separate_lines() {
+        let w = vec![
+            line("}", 0.0, 0.0, 10.0, 20.0),
+            line("        deep_call(argument);", 80.0, 19.5, 230.0, 20.0),
+            line("    other();", 40.0, 39.0, 110.0, 20.0),
+        ];
+        assert_eq!(layout(&w, LayoutMode::Lines).len(), 3);
     }
 
     #[test]

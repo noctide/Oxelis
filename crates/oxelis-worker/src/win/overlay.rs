@@ -459,10 +459,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         out.push(select::arms_rect(p));
                     }
                     None => {
-                        // Before the drag the guide lines span the screen: repaint the whole window
-                        // (the paint is coalesced to the display rate). Repainting only the strips
-                        // of the old and new position left ghost lines behind on a fast mouse.
-                        out.push(select::Rect { x: 0, y: 0, w, h });
+                        // Before the drag the crosshair follows the cursor: put back the dimmed picture
+                        // where the old one was and draw the new one straight on the window, a few
+                        // thousand pixels instead of a repaint of the whole screen. Going through
+                        // WM_PAINT made the lines trail behind a fast mouse.
+                        if old != p {
+                            let hdc = GetDC(hwnd);
+                            if hdc.is_null() {
+                                out.push(select::Rect { x: 0, y: 0, w, h });
+                            } else {
+                                for r in select::crosshair_dirty(old, w, h) {
+                                    BitBlt(hdc, r.x, r.y, r.w, r.h, st.dim.dc, r.x, r.y, SRCCOPY);
+                                }
+                                draw_label(hdc, st, "拖动鼠标选择区域   ·   Esc 或右键取消", None);
+                                draw_crosshair(hdc, st);
+                                ReleaseDC(hwnd, hdc);
+                            }
+                        }
                     }
                 }
                 out
