@@ -53,7 +53,7 @@ pub struct SettingDef {
 /// as its owner writes it; the app shows these lines wherever the plugin is shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Credit {
-    /// The work's own name, unchanged: `PaddleOCR`, `MTranServer`, `Hy-MT2`.
+    /// The work's own name, unchanged: `PaddleOCR`, `MTranServer`, `ONNX Runtime`.
     pub name: String,
     /// Who made it.
     pub by: String,
@@ -237,8 +237,8 @@ mod tests {
 
     #[test]
     fn credits_are_read_checked_and_required_for_plugins_that_build_on_others() {
-        let m = Manifest::parse(r#"{"id":"c1","version":"1.0.0","permissions":{"ml":true},"credits":[{"name":"Hy-MT2","by":"Tencent Hunyuan","license":"see the model page","url":"https://github.com/Tencent-Hunyuan/Hy-MT2"}]}"#).unwrap();
-        assert_eq!((m.credits[0].name.as_str(), m.credits[0].by.as_str()), ("Hy-MT2", "Tencent Hunyuan"));
+        let m = Manifest::parse(r#"{"id":"c1","version":"1.0.0","permissions":{"ml":true},"credits":[{"name":"MTranServer","by":"xxnuo","license":"Apache-2.0","url":"https://github.com/xxnuo/MTranServer"}]}"#).unwrap();
+        assert_eq!((m.credits[0].name.as_str(), m.credits[0].by.as_str()), ("MTranServer", "xxnuo"));
         assert!(!m.lacks_credits());
         assert!(Manifest::parse(r#"{"id":"c1","version":"1.0.0","permissions":{"ml":true}}"#).unwrap().lacks_credits());
         assert!(Manifest::parse(r#"{"id":"c1","version":"1.0.0","permissions":{"net":["api.x.com"]}}"#).unwrap().lacks_credits());

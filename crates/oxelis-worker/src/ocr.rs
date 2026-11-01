@@ -808,7 +808,7 @@ mod tests {
         let out = layout(&words, LayoutMode::Lines);
         println!("{}", out.join("\n"));
         let line_of = |s: &str| out.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s} missing:\n{}", out.join("\n")));
-        assert_eq!(line_of("Print"), line_of("together"));
+        assert_eq!(line_of("Print"), line_of("Capture a scrolling"));
         assert_eq!(line_of("Search this tab"), line_of("Crop pinned"));
         assert!(out.len() <= 8, "{} lines:\n{}", out.len(), out.join("\n"));
     }
@@ -845,7 +845,7 @@ mod tests {
             let out = layout(&words, LayoutMode::Lines);
             println!("{name}\n{}", out.join("\n"));
             let line_of = |s: &str| out.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s} missing in {name}:\n{}", out.join("\n")));
-            assert_eq!(line_of("Print"), line_of("together"), "{name}:\n{}", out.join("\n"));
+            assert_eq!(line_of("Print"), line_of("Capture a scrolling"), "{name}:\n{}", out.join("\n"));
             assert_eq!(line_of("Search this tab"), line_of("Crop pinned"), "{name}:\n{}", out.join("\n"));
             assert_eq!(line_of("Find and edit"), line_of("Open images"), "{name}:\n{}", out.join("\n"));
             // an icon stands on the line of its label, not on the line above

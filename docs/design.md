@@ -1196,7 +1196,7 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 ### 30.6 翻译在新结构里的位置
 
 - **留在核心**（离线、与引擎无关）：切块（逻辑块、代码只取注释、跳过已是目标语言/快捷键）、并排排版、译文面板、复制。这部分已经做好并有测试（`oxelis-translate` 的 blocks/render）。
-- **搬出核心，变成官方示例插件（JS）**：Google、MyMemory、Edge（接口已下线，仅示例）、DeepL、OpenAI 兼容大模型。它们本来就只是"HTTP + JSON"，用 JS 写最短。
+- **搬出核心，变成官方示例插件（JS）**：最初是 Google、MyMemory、Edge、DeepL、OpenAI 兼容大模型；其中 Google（非官方接口）与 Edge（接口已下线）后来因服务条款风险被移除，见 30.19。它们本来就只是"HTTP + JSON"，用 JS 写最短。
 - **离线翻译插件**：模型推理需要原生速度。核心已经带着 ONNX Runtime（OCR 在用），所以宿主提供一个 `api.ml`（有权限）：插件带模型文件和分词逻辑，通过宿主跑 ONNX。诚实说明：做一个质量够用的离线翻译插件（例如 Opus-MT 一类的小模型 + SentencePiece 分词）工作量不小，不在第一阶段。
 - 没装翻译插件时按 `T`：面板提示"没有翻译插件"，并给出打开插件目录的按钮。
 
@@ -1230,7 +1230,7 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 |---|---|
 | 插件宿主：清单、权限（https、主机白名单、`netFromSettings`）、QuickJS 沙箱（48 MB、60 秒）、翻译器注册、`http.fetch/fetchAll`、`settings`、`log`、命令与事件 | 已实现并通过集成测试 |
 | 翻译核心不包含任何联网引擎 | 已实现 |
-| 官方翻译插件：Google Translate、MyMemory、DeepL、OpenAI 兼容接口、LibreTranslate、MTranServer、Hy-MT2 | 已实现；以模拟网络测试，其中 DeepL 已由用户在真机验证 |
+| 官方翻译插件：MyMemory、DeepL、OpenAI 兼容接口、MTranServer | 已实现；以模拟网络测试，其中 DeepL 已由用户在真机验证 |
 | 编辑器界面扩展（按钮、面板、主题、布局、`ocr` 事件后处理） | 已实现，见 30.11；Windows 上未验证 |
 | OCR 模型包、本机翻译服务、密钥加密 | 已实现，见 30.12；Windows 上未验证 |
 | 签名目录、应用内浏览与安装 | 已实现，见 30.13；Windows 上未验证 |
@@ -1255,7 +1255,7 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 
 - **OCR 模型包**：清单字段 `ocr: {engine, det, rec, dict, runtime}` 声明一个模型包插件，官方模型包为 `paddleocr`。程序本体不包含任何模型及 ONNX Runtime 库；`oxelis_plugins::ocr_packs` 返回已启用且文件完整的模型包，worker 由其加载。无模型包时回退到 Windows 自带 OCR。模型包无需 `main.js`。`tools/fetch-ocr-assets.py` 生成 `paddleocr` 文件夹，模型文件不进入代码仓库。
 - **运行器**：`oxelis-ppocr` 是 PaddleOCR 系列 PP-OCR 模型的推理与版面后处理代码，保留在程序内；支持其他模型族需要新增运行器，或由插件通过 `oxelis.ml`（30.16）自带推理逻辑。检测结果的后处理在 JavaScript 中执行过慢，因此未采用插件实现。
-- **离线翻译**：程序不内置神经翻译模型。插件可通过本机服务翻译：`http://localhost` 与 `127.0.0.1` 允许使用明文 http，其他地址仍限 https。可用方案包括 `translate-openai` 指向本机 Ollama（`http://localhost:11434/v1`，无需密钥）、`translate-libre`（LibreTranslate）、`translate-mtran`（MTranServer）与 `translate-hymt2`（Hy-MT2）。需要完全离线时，停用联网的翻译插件即可。
+- **离线翻译**：程序不内置神经翻译模型。插件可通过本机服务翻译：`http://localhost` 与 `127.0.0.1` 允许使用明文 http，其他地址仍限 https。可用方案包括 `translate-openai` 指向本机 Ollama（`http://localhost:11434/v1`，无需密钥）与 `translate-mtran`（MTranServer）。需要完全离线时，停用联网的翻译插件即可。
 - **MTranServer**（xxnuo/MTranServer，Apache-2.0，使用 Mozilla Firefox Translations 的 Bergamot 模型，仅需 CPU）：插件调用 `POST /translate/batch`（默认 `http://localhost:8989`，可选 Bearer 令牌）。其文档未给出响应格式，插件按常见结构读取（`translations`、`results` 或数组，元素为字符串或含 `text`/`translatedText` 的对象），无法识别时在错误信息中附上响应开头。语言码映射：`zh-CN` → `zh-Hans`，`zh-TW` → `zh-Hant`。源语言默认 `auto`，服务器不支持时在插件设置中改为 `en`。仅以模拟响应测试，未对真实服务器验证。
 - **密钥加密**：清单中 `secret: true` 的设置在 `plugins/data/<id>.json` 中以 `dpapi:<hex>` 存储（Windows DPAPI，绑定当前 Windows 账户）。加密失败时不写入；换用其他账户后无法解密的值视为未填写。早期的明文值仍可读取，在管理页保存一次后转为密文。非机密设置保持明文，便于手工编辑。
 - **验证状态**：上述逻辑在 Linux 上以模拟加密器测试；DPAPI 调用及模型包在 Windows 上的加载未经验证。
@@ -1296,12 +1296,12 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 
 项目原则：使用他人的成果必须注明；名称保持原样，不得更名；他人的模型属于其作者，放在插件中，不随程序安装。具体规则如下。
 
-1. **原名**：第三方名称一律按其所有者的写法书写（`PaddleOCR`、`MTranServer`、`Hy-MT2`、`LibreTranslate`、`ONNX Runtime`），不另起别名。OCR 插件据此由 `ocr-ppocr` 更名为 `paddleocr`。`oxelis-ppocr` 仅是 PaddleOCR 系列 PP-OCR 模型的运行器，其文件头注明模型为 PaddleOCR 作者的成果。
+1. **原名**：第三方名称一律按其所有者的写法书写（`PaddleOCR`、`MTranServer`、`ONNX Runtime`），不另起别名。OCR 插件据此由 `ocr-ppocr` 更名为 `paddleocr`。`oxelis-ppocr` 仅是 PaddleOCR 系列 PP-OCR 模型的运行器，其文件头注明模型为 PaddleOCR 作者的成果。
 2. **署名**：清单字段 `credits`，每项须含 `name`、`by`、`license`、`url`（`url` 须为 https）。插件管理页的详情与在线目录均显示这些信息，目录中的署名随目录一同签名。许可无法确认时，如实注明“未说明，使用前请查阅模型页面”，不代为推定。
 3. **强制**：声明了 `net`、`netFromSettings`、`ml` 或 `ocr` 的插件若缺少 `credits`，发布者工具 `oxelis-sign index` 拒绝收录；测试亦检查仓库内每个官方插件均已署名。
-4. **不随程序安装**：程序本体不含任何翻译或 OCR 模型。模型与运行库由插件提供，用户从官方目录或模型作者处获取；`paddleocr` 因体积较大不进入目录，由 `tools/fetch-ocr-assets.py` 从原发布包提取。`translate-hymt2`、`translate-mtran`、`translate-libre` 仅连接用户自行运行的本机服务，模型由用户从其作者处下载。
+4. **不随程序安装**：程序本体不含任何翻译或 OCR 模型。模型与运行库由插件提供，用户从官方目录或模型作者处获取；`paddleocr` 因体积较大不进入目录，由 `tools/fetch-ocr-assets.py` 从原发布包提取。`translate-mtran` 仅连接用户自行运行的本机服务，模型由用户从其作者处下载。
 5. **总清单**：`THIRD_PARTY_NOTICES.md` 由 `tools/gen-notices.py` 生成（Rust 库来自 `cargo metadata`，模型、程序与服务为手工整理）；依赖变化后须重新生成。
-6. **Hy-MT2**：`translate-hymt2` 采用其 README 给出的提示词模板与推荐采样参数，每段文本单独请求，服务端为 llama.cpp、vLLM 或 Ollama 提供的 OpenAI 兼容接口。其 README 未载明许可证，插件清单照实注明，使用前须查阅模型页面（开发环境无法访问 Hugging Face，未能核实）。仅以模拟响应测试，未对真实服务器验证。
+6. **许可风险**：带有无法满足的使用限制或许可不明的作品不收录，见 30.19。
 
 ### 30.18 来源核查：哪些是自有的，哪些是引用的
 
@@ -1311,19 +1311,28 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 |---|---|---|
 | 自有 | 程序结构与全部 Rust 源码（捕获、覆盖层、编辑器、版面重建、翻译流水线、插件宿主、目录签名与安装、MCP 桥、钉图宿主）、插件接口设计、官方示例插件（`text-tools`、`selection-stats`、`theme-amber`、`mcp-server`）、各翻译插件的适配代码、`assets/icons` 图标草图、`oxelis-sign` 工具 | Oxelis 项目（Apache-2.0） |
 | 引用的方法（自行实现，未复制代码） | DB 文本检测及其后处理、CRNN 与贪心 CTC 解码、OpenCV 的双线性采样与 2x2 膨胀约定 | 论文作者与 PaddleOCR、OpenCV；已在 `det.rs`、`rec.rs`、`image.rs` 文件头注明 |
-| 引用的文本 | Hy-MT2 的翻译指令模板、推荐采样参数、语言名称表 | 腾讯混元；已在插件源码与署名中注明 |
-| 引用的模型与程序（不随程序分发） | PaddleOCR 模型、onnxocr 转换包、ONNX Runtime、MTranServer、Firefox Translations 模型、LibreTranslate、Argos Translate、Hy-MT2 | 各自作者；通过插件由用户获取，见 30.17 |
+| 引用的模型与程序（不随程序分发） | PaddleOCR 模型、onnxocr 转换包、ONNX Runtime、MTranServer、Firefox Translations 模型 | 各自作者；通过插件由用户获取，见 30.17 |
 | 引用的规范与格式 | MCP、JSON-RPC 2.0、Ed25519、SHA-256、ZIP、PNG、ONNX | 各规范的制定者 |
 | 链接进程序的库 | 87 个 Rust 库及 QuickJS | 各自作者，许可见清单 |
 | 平台接口 | Windows GDI、WinRT OCR、WinHTTP、DPAPI、输入法接口；系统字体按名称调用，不分发 | Microsoft |
 | 仅用于开发的材料 | `prototype/` 中的 RapidOCR、OpenCV、Pillow、NumPy、Tesseract、Playwright；Windows OCR 的对比数据 | 各自作者；不进入发布版本 |
-| 测试截图 | `prototype/tests/real_*.png`、`user*.png`、`tools/winocr-test/images/`：来自项目所有者的屏幕，含 Visual Studio Code、Google Chrome 的界面以及所有者自己的代码与文字 | 所有者及相应产品；仅作精度测试 |
+| 测试素材 | `prototype/` 与 `tools/winocr-test/` 中仅保留由 `gen.js` 生成的合成图；所有真实屏幕截图已移除。识别结果夹具（`prototype/ppocr_out`、`winocr_out`）中的第三方产品文字与人名已替换为中性文字 | 项目自有 |
 
-待项目所有者决定的事项：
+### 30.19 许可与条款风险：不收录的内容
 
-1. 测试截图含所有者自己的代码与界面，若仓库公开，需确认其中没有不宜公开的内容，或改为仅保留合成图。
-2. LibreTranslate 为 AGPL-3.0。Oxelis 仅通过网络接口调用，不包含其代码，因此不受其传染；若将来分发其程序或代码，须重新评估。
-3. Hy-MT2 的许可证未能核实，在核实前不得在文档中宣称其许可条件。
+项目所有者的决定：有风险的内容一律不收录。依据与结果如下。
+
+| 内容 | 风险 | 处理 |
+|---|---|---|
+| Hy-MT2（腾讯混元） | 其许可含：月活跃用户超过 1 亿须另行向腾讯申请授权；不得以暗示腾讯背书或合作的方式使用“腾讯”的名称或商标；协议定义了“Territory”（地域），并限制在该地域之外使用，而 Oxelis 面向全球分发。许可原文未能核实 | 移除插件 `translate-hymt2` 及全部相关文字，不再收录 |
+| Google Translate 非官方网页接口 | 非官方接口，可能违反服务条款，且随时可能变更或限流 | 移除插件 `translate-google` |
+| LibreTranslate（AGPL-3.0） | 仅经网络接口调用，不包含其代码，预期不受影响；出于“有风险的不收录”的原则仍予移除 | 移除插件 `translate-libre` |
+| 真实屏幕截图 | 含第三方产品界面、个人姓名与头像、项目所有者自己的代码 | 从仓库工作树移除；识别结果夹具中的姓名、品牌与第三方发布说明已替换 |
+
+说明：
+1. 仓库的 git 历史中仍保留已移除的文件；若仓库将公开，应在公开前清理历史（需要强制推送，须项目所有者明确同意）。
+2. 保留的翻译插件：`translate-deepl`（官方 API，用户自备密钥）、`translate-mymemory`（有公开文档的公共接口）、`translate-openai`（OpenAI 兼容接口，可指向本机服务）、`translate-mtran`（MTranServer，Apache-2.0，由用户自行运行）。
+3. 新增任何第三方作品之前，先核实其许可原文；许可不明或带有地域、规模、品牌限制的，不收录。
 
 ## 31. 截屏编辑器的布局与功能（用户给定）
 

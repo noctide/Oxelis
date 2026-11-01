@@ -179,7 +179,7 @@ mod tests {
         let blocks = split(&lines, "zh-CN");
         let out = side_by_side(&lines, &blocks, &[Some("Search this tab with Search Mode, translated".to_string())], 60);
         assert!(out.iter().all(|r| cells(r) <= 60), "{out:?}");
-        assert!(out.iter().any(|r| r.contains("Google")));
+        assert!(out.iter().any(|r| r.contains("Search Mode")));
     }
 
     #[test]

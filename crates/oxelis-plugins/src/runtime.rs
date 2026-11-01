@@ -192,7 +192,7 @@ pub fn https_host(url: &str) -> Option<String> {
 }
 
 /// Host of the URL a plugin wants to reach: any `https://` address, or `http://` to this very
-/// machine (`localhost`, `127.0.0.1`) for servers the user runs himself (Ollama, LibreTranslate).
+/// machine (`localhost`, `127.0.0.1`) for servers the user runs himself (for example Ollama or MTranServer).
 /// Plain http to anything else is refused: nothing leaves the machine unencrypted.
 pub fn request_host(url: &str) -> Option<String> {
     if let Some(rest) = url.strip_prefix("http://") {
