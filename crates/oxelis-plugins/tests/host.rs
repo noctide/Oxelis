@@ -358,3 +358,119 @@ fn the_libre_plugin_sends_one_list_and_maps_language_codes() {
     let p = load(&m, &js, down, Limits::default()).unwrap();
     assert!(p.translate("libre", &["a".to_string()], None, "en").unwrap_err().contains("model missing"));
 }
+
+mod ml {
+    use super::*;
+    use oxelis_plugins::ml::{Ml, ModelInfo, Tensor};
+    use std::path::Path;
+
+    /// A pretend engine: every model doubles its input `x` into `y`.
+    struct Doubler {
+        loaded: Mutex<Vec<String>>,
+    }
+
+    impl Ml for Doubler {
+        fn load(&self, path: &Path) -> Result<ModelInfo, String> {
+            let mut l = self.loaded.lock().unwrap();
+            l.push(path.to_string_lossy().to_string());
+            Ok(ModelInfo { id: 100 + l.len() as u32, inputs: vec!["x".into()], outputs: vec!["y".into(), "z".into()] })
+        }
+
+        fn run(&self, _: u32, feeds: &[(String, Tensor)], wanted: &[String]) -> Result<Vec<(String, Tensor)>, String> {
+            let x = &feeds.iter().find(|(k, _)| k == "x").ok_or("missing input x")?.1;
+            let y = Tensor { dtype: x.dtype.clone(), shape: x.shape.clone(), data: x.data.iter().map(|v| v * 2.0).collect() };
+            let mut out = vec![("y".to_string(), y.clone()), ("z".to_string(), y)];
+            if !wanted.is_empty() {
+                out.retain(|(k, _)| wanted.contains(k));
+            }
+            Ok(out)
+        }
+    }
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("oxelis-ml-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("models")).unwrap();
+        std::fs::write(d.join("models/m.onnx"), "x").unwrap();
+        std::fs::write(d.join("models/readme.txt"), "x").unwrap();
+        d
+    }
+
+    fn plugin(manifest: &str, src: &str, dir: &Path, engine: Arc<Doubler>) -> Plugin {
+        Plugin::load_with_ml(Manifest::parse(manifest).unwrap(), Trust::Community, src, Net::new(vec![]), HashMap::new(), Limits::default(), Some((dir.to_path_buf(), engine))).unwrap()
+    }
+
+    const USES_ML: &str = r#"module.exports = { onload(o) {
+        o.commands.add({ id: 'go', name: 'go', run(a) {
+          const m = o.ml.load(a.path || 'models/m.onnx');
+          const out = m.run({ x: { dtype: 'int64', shape: [1, 3], data: [1, 2, 3] } }, a.wanted);
+          return { inputs: m.inputs, outputs: m.outputs, got: Object.keys(out), y: out.y };
+        } });
+    } };"#;
+
+    #[test]
+    fn a_plugin_with_the_permission_loads_and_runs_a_model() {
+        let dir = folder("ok");
+        let engine = Arc::new(Doubler { loaded: Mutex::new(vec![]) });
+        let p = plugin(r#"{"id":"mlp","version":"1.0.0","permissions":{"ml":true}}"#, USES_ML, &dir, engine.clone());
+        let r = p.call("command", "go", &serde_json::json!({})).unwrap();
+        assert_eq!(r["inputs"], serde_json::json!(["x"]));
+        assert_eq!(r["got"], serde_json::json!(["y", "z"]));
+        assert_eq!(r["y"], serde_json::json!({ "dtype": "int64", "shape": [1, 3], "data": [2, 4, 6] }));
+        // only the outputs asked for
+        let r = p.call("command", "go", &serde_json::json!({ "wanted": ["z"] })).unwrap();
+        assert_eq!(r["got"], serde_json::json!(["z"]));
+        assert!(engine.loaded.lock().unwrap()[0].ends_with("m.onnx"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_need_the_permission_and_stay_inside_the_plugin_folder() {
+        let dir = folder("deny");
+        let engine = Arc::new(Doubler { loaded: Mutex::new(vec![]) });
+        let denied = plugin(r#"{"id":"mlp","version":"1.0.0"}"#, USES_ML, &dir, engine.clone());
+        assert!(denied.call("command", "go", &serde_json::json!({})).unwrap_err().contains("permissions.ml"));
+        let p = plugin(r#"{"id":"mlp","version":"1.0.0","permissions":{"ml":true}}"#, USES_ML, &dir, engine.clone());
+        for (path, why) in [("../outside.onnx", "inside"), ("/etc/x.onnx", "inside"), ("c:/x.onnx", "inside"), ("models/readme.txt", ".onnx"), ("models/missing.onnx", "not found"), ("a\\b.onnx", "inside")] {
+            let e = p.call("command", "go", &serde_json::json!({ "path": path })).unwrap_err();
+            assert!(e.contains(why), "{path}: {e}");
+        }
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("oxelis-ml-outside-{}.onnx", std::process::id()));
+            std::fs::write(&outside, "x").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("models/link.onnx")).unwrap();
+            let e = p.call("command", "go", &serde_json::json!({ "path": "models/link.onnx" })).unwrap_err();
+            assert!(e.contains("leaves the plugin folder"), "{e}");
+            let _ = std::fs::remove_file(outside);
+        }
+        assert!(engine.loaded.lock().unwrap().is_empty(), "nothing reached the engine");
+        // no engine at all (no ONNX Runtime): a clear message
+        let none = Plugin::load(Manifest::parse(r#"{"id":"mlp","version":"1.0.0","permissions":{"ml":true}}"#).unwrap(), Trust::Community, USES_ML, Net::new(vec![]), HashMap::new(), Limits::default()).unwrap();
+        assert!(none.call("command", "go", &serde_json::json!({})).unwrap_err().contains("inference engine"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_tensors_and_too_many_models_are_refused() {
+        let dir = folder("limits");
+        let engine = Arc::new(Doubler { loaded: Mutex::new(vec![]) });
+        let src = r#"module.exports = { onload(o) {
+          o.commands.add({ id: 'bad', name: 'b', run() { const m = o.ml.load('models/m.onnx'); return m.run({ x: { shape: [2, 2], data: [1] } }); } });
+          o.commands.add({ id: 'many', name: 'm', run() { for (let i = 0; i < 9; i++) o.ml.load('models/m.onnx'); } });
+        } };"#;
+        let p = plugin(r#"{"id":"mlp","version":"1.0.0","permissions":{"ml":true}}"#, src, &dir, engine);
+        assert!(p.call("command", "bad", &serde_json::json!({})).unwrap_err().contains("needs 4 values"));
+        assert!(p.call("command", "many", &serde_json::json!({})).unwrap_err().contains("at most 8"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asking_for_models_changes_the_fingerprint_without_breaking_old_confirmations() {
+        use oxelis_plugins::fingerprint;
+        let plain = Manifest::parse(r#"{"id":"a1","version":"1.0.0"}"#).unwrap();
+        let with_ml = Manifest::parse(r#"{"id":"a1","version":"1.0.0","permissions":{"ml":true}}"#).unwrap();
+        assert_eq!(fingerprint(&plain.permissions), "net=;settings=;clipboard=0", "same as before ml existed");
+        assert_ne!(fingerprint(&plain.permissions), fingerprint(&with_ml.permissions));
+    }
+}

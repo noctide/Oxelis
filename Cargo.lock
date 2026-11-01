@@ -356,6 +356,14 @@ name = "oxelis-ipc"
 version = "0.0.1"
 
 [[package]]
+name = "oxelis-ml"
+version = "0.0.1"
+dependencies = [
+ "ort",
+ "oxelis-plugins",
+]
+
+[[package]]
 name = "oxelis-plugins"
 version = "0.0.1"
 dependencies = [
@@ -385,6 +393,7 @@ name = "oxelis-worker"
 version = "0.0.1"
 dependencies = [
  "oxelis-ipc",
+ "oxelis-ml",
  "oxelis-plugins",
  "oxelis-ppocr",
  "oxelis-translate",

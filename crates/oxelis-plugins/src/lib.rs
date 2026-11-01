@@ -4,6 +4,7 @@
 
 pub mod catalog;
 pub mod manifest;
+pub mod ml;
 pub mod runtime;
 pub mod state;
 pub mod store;

@@ -2,6 +2,7 @@
 //! `oxelis` object (log, http, settings, registries) to reach the outside world.
 
 use crate::manifest::{Manifest, Trust};
+use crate::ml::{Ml, Tensor};
 use oxelis_translate::Http;
 use rquickjs::{CatchResultExt, Context, Function, Object, Promise, Runtime};
 use serde_json::{json, Value};
@@ -69,6 +70,22 @@ const SHIM: &str = r#"
     },
     // fetchAll([{url, ...}, ...]): the requests run at the same time (up to four); the answers come back in order
     // and a failed one is { error } instead of throwing, so one failure does not lose the others
+    ml: {
+      // load('model.onnx') -> { inputs, outputs, run(feeds, wanted?) }; needs permissions.ml in the manifest.
+      // A tensor is { dtype: 'float32'|'int64'|'int32'|'uint8'|'bool', shape: [...], data: [flat numbers] }.
+      load(path) {
+        const info = JSON.parse(__host.mlLoad(String(path)));
+        if (info.error) throw new Error(info.error);
+        return Object.freeze({
+          inputs: info.inputs, outputs: info.outputs,
+          run(feeds, wanted) {
+            const r = JSON.parse(__host.mlRun(info.id, JSON.stringify({ feeds, wanted: wanted || [] })));
+            if (r.error) throw new Error(r.error);
+            return r.outputs;
+          },
+        });
+      },
+    },
     settings: { get(key) { const v = __host.setting(String(key)); return v === undefined ? null : v; } },
     services: {
       translate: { register(def) {
@@ -204,6 +221,23 @@ fn fetch_one(plugin_id: &str, perms: &crate::manifest::Permissions, http: &(dyn 
     Ok(json!({ "status": status, "body": String::from_utf8_lossy(&bytes) }))
 }
 
+/// A model path given by a plugin: relative, inside the plugin folder, an existing `.onnx` file.
+fn safe_model_path(dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') || rel.split('/').any(|p| p == "..") {
+        return Err(format!("model path {rel:?} must be a path inside the plugin folder"));
+    }
+    if !rel.to_ascii_lowercase().ends_with(".onnx") {
+        return Err("only .onnx models can be loaded".into());
+    }
+    let file = dir.join(rel);
+    // resolve links: the real file must still be inside the real plugin folder
+    let (real_dir, real_file) = (dir.canonicalize().map_err(|e| e.to_string())?, file.canonicalize().map_err(|_| format!("model {rel:?} not found"))?);
+    if !real_file.starts_with(&real_dir) {
+        return Err(format!("model path {rel:?} leaves the plugin folder"));
+    }
+    Ok(real_file)
+}
+
 pub struct Plugin {
     pub manifest: Manifest,
     pub trust: Trust,
@@ -226,6 +260,20 @@ impl Plugin {
         http: Arc<dyn Http + Send + Sync>,
         settings: HashMap<String, String>,
         limits: Limits,
+    ) -> Result<Plugin, String> {
+        Self::load_with_ml(manifest, trust, source, http, settings, limits, None)
+    }
+
+    /// `load`, with an inference engine and the plugin's folder for `oxelis.ml` (which also needs
+    /// `permissions.ml` in the manifest).
+    pub fn load_with_ml(
+        manifest: Manifest,
+        trust: Trust,
+        source: &str,
+        http: Arc<dyn Http + Send + Sync>,
+        settings: HashMap<String, String>,
+        limits: Limits,
+        ml: Option<(std::path::PathBuf, Arc<dyn Ml>)>,
     ) -> Result<Plugin, String> {
         let rt = Runtime::new().map_err(|e| format!("runtime: {e}"))?;
         rt.set_memory_limit(limits.memory_bytes);
@@ -259,6 +307,7 @@ impl Plugin {
         let reg_data = registered.clone();
         let req_list = requests.clone();
         let plugin_id = manifest.id.clone();
+        let plugin_id2 = manifest.id.clone();
         ctx.with(|ctx| -> Result<(), String> {
             let host = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
             let log_id = id.clone();
@@ -347,6 +396,57 @@ impl Plugin {
                         out
                     });
                     Value::Array(answers).to_string()
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let ml_perm = manifest.permissions.ml;
+            let ml_load = ml.clone();
+            let ml_id = plugin_id2.clone();
+            let mine: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+            let mine_load = mine.clone();
+            host.set(
+                "mlLoad",
+                Function::new(ctx.clone(), move |path: String| -> String {
+                    let r = (|| -> Result<Value, String> {
+                        if !ml_perm {
+                            return Err(format!("permission denied: plugin {ml_id} may not run models (set permissions.ml in its manifest)"));
+                        }
+                        let (dir, engine) = ml_load.as_ref().ok_or("this app has no inference engine (install an OCR model pack for the ONNX Runtime library)")?;
+                        if mine_load.borrow().len() >= 8 {
+                            return Err("a plugin may load at most 8 models".into());
+                        }
+                        let file = safe_model_path(dir, &path)?;
+                        let info = engine.load(&file)?;
+                        mine_load.borrow_mut().push(info.id);
+                        Ok(json!({ "id": info.id, "inputs": info.inputs, "outputs": info.outputs }))
+                    })();
+                    r.unwrap_or_else(|e| json!({ "error": e })).to_string()
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let ml_run = ml.clone();
+            host.set(
+                "mlRun",
+                Function::new(ctx.clone(), move |id: u32, request: String| -> String {
+                    let r = (|| -> Result<Value, String> {
+                        let (_, engine) = ml_run.as_ref().ok_or("no inference engine")?;
+                        if !mine.borrow().contains(&id) {
+                            return Err("that model was not loaded by this plugin".into());
+                        }
+                        let req: Value = serde_json::from_str(&request).map_err(|e| e.to_string())?;
+                        let feeds: Vec<(String, Tensor)> = req["feeds"]
+                            .as_object()
+                            .ok_or("run needs an object of named tensors")?
+                            .iter()
+                            .map(|(k, v)| Tensor::from_json(v).map(|t| (k.clone(), t)).map_err(|e| format!("input {k:?}: {e}")))
+                            .collect::<Result<_, _>>()?;
+                        let wanted: Vec<String> = req["wanted"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                        let out = engine.run(id, &feeds, &wanted)?;
+                        Ok(json!({ "outputs": out.into_iter().map(|(k, t)| (k, t.to_json())).collect::<serde_json::Map<_, _>>() }))
+                    })();
+                    r.unwrap_or_else(|e| json!({ "error": e })).to_string()
                 })
                 .map_err(|e| e.to_string())?,
             )

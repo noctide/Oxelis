@@ -25,6 +25,8 @@ pub struct Permissions {
     /// address when entering it; the host adds its host name to `net` when the plugin starts.
     pub net_from_settings: Vec<String>,
     pub clipboard: bool,
+    /// May load and run ONNX models shipped in the plugin folder (`oxelis.ml`).
+    pub ml: bool,
 }
 
 impl Permissions {
@@ -133,6 +135,7 @@ impl Manifest {
                 }
             }
             permissions.clipboard = p.get("clipboard").and_then(Value::as_bool).unwrap_or(false);
+            permissions.ml = p.get("ml").and_then(Value::as_bool).unwrap_or(false);
         }
         let mut settings = Vec::new();
         if let Some(list) = v.get("settings").and_then(Value::as_array) {

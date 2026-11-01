@@ -121,6 +121,9 @@ fn permissions_text(m: &Manifest) -> String {
     if m.permissions.clipboard {
         lines.push("  · 读写剪贴板".to_string());
     }
+    if m.permissions.ml {
+        lines.push("  · 运行它自带的 ONNX 模型（占用 CPU 和内存；模型文件只能在它自己的文件夹里）".to_string());
+    }
     if lines.is_empty() {
         lines.push("  · 不需要任何权限（不能联网）".to_string());
     }

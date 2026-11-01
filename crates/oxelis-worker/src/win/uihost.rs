@@ -94,7 +94,7 @@ impl UiHost {
                 }
             };
             let settings = read_settings(root, &manifest.id);
-            let plugin = match Plugin::load(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default()) {
+            let plugin = match Plugin::load_with_ml(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default(), super::translate::ml_for(root, &found.dir, &manifest)) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("{e}");

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/oxelis-ipc", "crates/oxelis-daemon", "crates/oxelis-worker", "crates/oxelis-ppocr", "crates/oxelis-translate", "crates/oxelis-plugins", "crates/oxelis-host"]
+members = ["crates/oxelis-ipc", "crates/oxelis-daemon", "crates/oxelis-worker", "crates/oxelis-ppocr", "crates/oxelis-translate", "crates/oxelis-plugins", "crates/oxelis-host", "crates/oxelis-ml"]
 
 [workspace.package]
 version = "0.0.1"
@@ -13,6 +13,7 @@ oxelis-ipc = { path = "crates/oxelis-ipc" }
 oxelis-ppocr = { path = "crates/oxelis-ppocr" }
 oxelis-translate = { path = "crates/oxelis-translate" }
 oxelis-plugins = { path = "crates/oxelis-plugins" }
+oxelis-ml = { path = "crates/oxelis-ml" }
 windows-sys = "0.59"
 
 # Resident-footprint first: small, no unwinding, link-time optimized.

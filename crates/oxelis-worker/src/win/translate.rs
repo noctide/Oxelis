@@ -28,6 +28,16 @@ pub fn plugins_root() -> PathBuf {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Oxelis").join("plugins")).unwrap_or_else(|| PathBuf::from("plugins"))
 }
 
+/// The inference engine for a plugin that asked for `permissions.ml` (none for the others, so
+/// the ONNX Runtime library is never loaded unless a plugin needs it).
+pub fn ml_for(root: &Path, dir: &Path, manifest: &oxelis_plugins::Manifest) -> Option<(PathBuf, Arc<dyn oxelis_plugins::ml::Ml>)> {
+    if !manifest.permissions.ml {
+        return None;
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default();
+    Some((dir.to_path_buf(), Arc::new(oxelis_ml::LazyOrt::new(root.to_path_buf(), exe_dir))))
+}
+
 /// A translator some plugin registered.
 struct Offer {
     plugin: usize,
@@ -72,7 +82,7 @@ fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
         };
         let settings = read_settings(root, &manifest.id);
         let needs_key = manifest.settings.iter().any(|s| s.secret && s.default.is_empty() && !settings.contains_key(&s.key));
-        match Plugin::load(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default()) {
+        match Plugin::load_with_ml(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default(), ml_for(root, &found.dir, &manifest)) {
             Ok(plugin) => {
                 for r in plugin.registrations().into_iter().filter(|r| r.kind == "translate") {
                     offers.push(Offer { plugin: plugins.len(), translator: r.id.clone(), label: format!("{} / {}", manifest.name, r.name), needs_key });

@@ -20,7 +20,8 @@ pub fn fingerprint(p: &Permissions) -> String {
     net.sort();
     let mut from_settings = p.net_from_settings.clone();
     from_settings.sort();
-    format!("net={};settings={};clipboard={}", net.join(","), from_settings.join(","), p.clipboard as u8)
+    // `ml` is added only when asked for, so confirmations made before it existed stay valid
+    format!("net={};settings={};clipboard={}{}", net.join(","), from_settings.join(","), p.clipboard as u8, if p.ml { ";ml=1" } else { "" })
 }
 
 /// Why a plugin does or does not run.
