@@ -35,3 +35,25 @@ prototype/ocr_raw.json
 *.onnx
 onnxruntime.dll
 libonnxruntime*
+
+# personal terms the guard must refuse (never committed)
+tools/.private-terms
+# real screenshots, recordings and captured data: keep them outside the repository
+private/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.webp
+*.pkl
+*.onnx
+# synthetic images that are allowed (see tools/repo-allowlist.txt)
+!assets/icons/*.png
+!prototype/tests/code.png
+!prototype/tests/table.png
+!prototype/tests/web.png
+!tools/winocr-test/images/code.png
+!tools/winocr-test/images/table.png
+!tools/winocr-test/images/web.png
+!crates/oxelis-ml/tests/data/*.onnx

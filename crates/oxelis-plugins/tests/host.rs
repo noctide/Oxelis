@@ -73,7 +73,7 @@ fn a_plugin_may_only_contact_hosts_its_manifest_declares() {
     let p2 = load(r#"{"id":"strict","version":"1.0.0","permissions":{"net":["api.deepl.com"]}}"#, src2, net, Limits::default()).unwrap();
     assert!(p2.translate("y", &["http://api.deepl.com/x".to_string()], None, "en").unwrap_err().contains("only https"));
     assert!(p2.translate("y", &["https://api.deepl.com.evil.net/x".to_string()], None, "en").unwrap_err().contains("permission denied"));
-    assert!(p2.translate("y", &["https://api.deepl.com@evil.net/x".to_string()], None, "en").unwrap_err().contains("only https"));
+    assert!(p2.translate("y", &["https://api.deepl.com@example.org/x".to_string()], None, "en").unwrap_err().contains("only https"));
 }
 
 #[test]
