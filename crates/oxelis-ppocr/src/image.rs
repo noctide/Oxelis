@@ -44,6 +44,20 @@ pub fn crop(src: &[u8], sw: usize, x0: usize, y0: usize, x1: usize, y1: usize) -
     out
 }
 
+/// The image with `pad` pixels of `color` (B, G, R) added on every side.
+pub fn pad(src: &[u8], w: usize, h: usize, pad: usize, color: [u8; 3]) -> (Vec<u8>, usize, usize) {
+    let (nw, nh) = (w + 2 * pad, h + 2 * pad);
+    let mut out = vec![255u8; nw * nh * 4];
+    for px in out.chunks_exact_mut(4) {
+        px[..3].copy_from_slice(&color);
+    }
+    for y in 0..h {
+        let dst = ((y + pad) * nw + pad) * 4;
+        out[dst..dst + w * 4].copy_from_slice(&src[y * w * 4..(y + 1) * w * 4]);
+    }
+    (out, nw, nh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +128,17 @@ mod tests {
         assert_eq!(c.len(), 2 * 2 * 4);
         let firsts: Vec<u8> = c.chunks_exact(4).map(|p| p[0]).collect();
         assert_eq!(firsts, vec![11, 12, 21, 22]);
+    }
+
+    #[test]
+    fn pad_adds_a_border_and_keeps_the_pixels() {
+        let img = [10u8, 20, 30, 255, 40, 50, 60, 255]; // 2 x 1
+        let (out, w, h) = pad(&img, 2, 1, 2, [7, 8, 9]);
+        assert_eq!((w, h), (6, 5));
+        assert_eq!(&out[0..4], &[7, 8, 9, 255]); // corner is background
+        let at = |x: usize, y: usize| &out[(y * w + x) * 4..(y * w + x) * 4 + 3];
+        assert_eq!(at(2, 2), &[10, 20, 30]);
+        assert_eq!(at(3, 2), &[40, 50, 60]);
+        assert_eq!(at(4, 2), &[7, 8, 9]);
     }
 }

@@ -65,6 +65,12 @@ fn main() {
     if let Some(v) = env("PPOCR_BATCH") {
         cfg.rec_batch = v;
     }
+    if let Some(v) = std::env::var("PPOCR_MAX_RATIO").ok().and_then(|v| v.parse::<f32>().ok()) {
+        cfg.max_line_ratio = v;
+    }
+    if let Some(v) = env("PPOCR_PAD") {
+        cfg.det_pad = v;
+    }
     if let Some(v) = env("PPOCR_ARENA") {
         cfg.arena = v != 0;
     }

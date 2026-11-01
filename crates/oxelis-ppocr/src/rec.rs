@@ -81,6 +81,63 @@ pub fn plan_batches(ratios: &[f32], height: usize, min_width: usize, size: usize
     batches
 }
 
+/// Columns at which to cut a very wide line into pieces that are recognized separately.
+///
+/// The recognizer was trained on short lines (about 25 characters) and loses characters on much
+/// longer ones, mostly towards the end: a 1100 px bilingual line dropped three Chinese characters
+/// as one input, and read them correctly in two halves. `has_ink[x]` says whether column `x` of the
+/// crop has any ink; pieces are cut in blank columns, never through a glyph if a blank column is
+/// near, and are about equally wide, at most `max_ratio` times the crop height.
+pub fn split_columns(has_ink: &[bool], height: usize, max_ratio: f32) -> Vec<usize> {
+    let width = has_ink.len();
+    let max_w = (max_ratio * height as f32).max(1.0);
+    if max_ratio <= 0.0 || width as f32 <= max_w * 1.15 {
+        return Vec::new();
+    }
+    let pieces = (width as f32 / max_w).ceil() as usize;
+    let target = width as f32 / pieces as f32;
+    let window = (0.25 * target) as usize;
+    let mut cuts = Vec::with_capacity(pieces - 1);
+    for k in 1..pieces {
+        let ideal = (k as f32 * target) as usize;
+        let (lo, hi) = (ideal.saturating_sub(window).max(cuts.last().copied().unwrap_or(0) + 1), (ideal + window).min(width - 1));
+        // the widest blank run in the window; its middle is the cut
+        let (mut best_len, mut best_mid, mut run) = (0usize, ideal, 0usize);
+        for (x, &inked) in has_ink.iter().enumerate().take(hi + 1).skip(lo) {
+            if inked {
+                run = 0;
+            } else {
+                run += 1;
+                if run > best_len {
+                    best_len = run;
+                    best_mid = x - run / 2;
+                }
+            }
+        }
+        cuts.push(if best_len > 0 { best_mid } else { ideal });
+    }
+    cuts
+}
+
+/// Joins the texts of the pieces of one line. A cut in Latin text falls on a word space, which the
+/// pieces no longer carry; between two Chinese characters there is none.
+pub fn join_pieces(pieces: &[String]) -> String {
+    let mut out = String::new();
+    for p in pieces {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (out.chars().last(), p.chars().next()) {
+            if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
+                out.push(' ');
+            }
+        }
+        out.push_str(p);
+    }
+    out
+}
+
 /// A crop to recognize: BGRA pixels and size.
 pub struct Crop<'a> {
     pub bgra: &'a [u8],
@@ -218,5 +275,52 @@ mod tests {
         let white = [255u8; 4 * 10];
         let out = fill_batch(&[Crop { bgra: &white, w: 10, h: 1 }], 48, 100); // wants 480 wide
         assert!((out[99] - 1.0).abs() < 1e-5); // fills the whole row, nothing overflows
+    }
+
+    #[test]
+    fn a_line_that_is_not_too_wide_is_not_cut() {
+        let ink = vec![true; 500];
+        assert!(split_columns(&ink, 48, 14.0).is_empty()); // 14 * 48 = 672 px allowed
+        assert!(split_columns(&ink, 48, 0.0).is_empty()); // switched off
+    }
+
+    #[test]
+    fn a_wide_line_is_cut_in_a_blank_column_near_the_middle() {
+        // 1400 px, 672 allowed -> 3 pieces; the blank columns sit near 466 and 933
+        let mut ink = vec![true; 1400];
+        ink[460..470].fill(false);
+        ink[930..934].fill(false);
+        let cuts = split_columns(&ink, 48, 14.0);
+        assert_eq!(cuts.len(), 2, "{cuts:?}");
+        assert!((460..470).contains(&cuts[0]), "{cuts:?}");
+        assert!((930..934).contains(&cuts[1]), "{cuts:?}");
+    }
+
+    #[test]
+    fn without_any_blank_column_the_cut_falls_at_the_even_split() {
+        let ink = vec![true; 1400];
+        let cuts = split_columns(&ink, 48, 14.0);
+        assert_eq!(cuts, vec![466, 933]);
+    }
+
+    #[test]
+    fn the_widest_blank_run_in_the_window_wins() {
+        let mut ink = vec![true; 1000];
+        // 1000 px in two pieces: the ideal cut is at 500, the window is 375..625
+        ink[490] = false; // a hairline gap, close to the ideal cut
+        ink[560..572].fill(false); // a word space, further away but wider
+        let cuts = split_columns(&ink, 48, 14.0);
+        assert_eq!(cuts.len(), 1);
+        assert!((560..572).contains(&cuts[0]), "{cuts:?}");
+    }
+
+    #[test]
+    fn pieces_of_latin_text_get_their_space_back() {
+        let p = |a: &str, b: &str| join_pieces(&[a.to_string(), b.to_string()]);
+        assert_eq!(p("hide other pins", "with a shake."), "hide other pins with a shake.");
+        assert_eq!(p("贴图支持裁剪，", "编辑后的图片"), "贴图支持裁剪，编辑后的图片");
+        assert_eq!(p("shake./", "贴图"), "shake./贴图");
+        assert_eq!(p("", "alone"), "alone");
+        assert_eq!(p("cut.", "  "), "cut.");
     }
 }

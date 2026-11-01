@@ -61,6 +61,14 @@ pub struct Config {
     pub fill_gaps: bool,
     /// Grow detected boxes sideways over ink right next to them (a `///` the box left out).
     pub extend_boxes: bool,
+    /// Lines wider than this many text heights are cut at blank columns and recognized in pieces
+    /// (the recognizer loses characters on very long lines). 0 turns it off.
+    pub max_line_ratio: f32,
+    /// Background border added around the image before detection, in pixels. Off by default: it
+    /// does find text that touches the image edge, but it also changes what the detector sees of
+    /// small things like lone brackets, and cost more than it gained on the test images. Text at the
+    /// edge is found by the gap pass instead.
+    pub det_pad: usize,
     /// Turn full-width punctuation into ASCII on lines without Chinese/Japanese/Korean letters.
     pub ascii_punctuation: bool,
     pub rec_height: usize,
@@ -75,7 +83,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, extend_boxes: true, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
     }
 }
 
@@ -162,7 +170,8 @@ impl Engine {
         let read = t.elapsed().as_millis();
         let t = std::time::Instant::now();
         if self.cfg.fill_gaps {
-            out.extend(self.fill_gaps(bgra, w, h, &boxes)?);
+            let extra = self.fill_gaps(bgra, w, h, &boxes, &out)?;
+            out.extend(extra);
         }
         self.last = Timings { detect, read, gaps: t.elapsed().as_millis() };
         if self.cfg.ascii_punctuation {
@@ -174,35 +183,55 @@ impl Engine {
         Ok(out)
     }
 
-    /// Reads regions that have ink but no detected box. Only confident results are kept.
-    fn fill_gaps(&mut self, bgra: &[u8], w: usize, h: usize, boxes: &[det::DetBox]) -> Result<Vec<TextBox>, Error> {
-        let regions = gaps::uncovered_ink(bgra, w, h, boxes);
+    /// Reads regions that have ink but no detected box (lone braces, lines the detector missed,
+    /// text at the very edge). The same rules as for detected boxes apply, with the stricter gap score.
+    fn fill_gaps(&mut self, bgra: &[u8], w: usize, h: usize, boxes: &[det::DetBox], found: &[TextBox]) -> Result<Vec<TextBox>, Error> {
+        let regions: Vec<gaps::Region> =
+            gaps::uncovered_ink(bgra, w, h, boxes).into_iter().filter(|r| !boxes.iter().any(|b| gaps::encloses(r, b))).collect();
         if regions.is_empty() {
             return Ok(Vec::new());
         }
+        let bg = gaps::background(bgra, w, h);
         let crops: Vec<(Vec<u8>, usize, usize)> = regions
             .iter()
             .map(|r| (image::crop(bgra, w, r.x0, r.y0, r.x1, r.y1), r.x1 - r.x0, r.y1 - r.y0))
             .collect();
-        let read = self.recognize_crops(&crops)?;
-        Ok(regions
+        let inks: Vec<Vec<bool>> = regions
             .iter()
-            .zip(read)
-            .filter(|(_, (text, score))| !text.trim().is_empty() && *score >= self.cfg.gap_score)
-            .map(|(r, (text, score))| TextBox {
-                x: r.x0 as f32,
-                y: r.y0 as f32,
-                w: (r.x1 - r.x0) as f32,
-                h: (r.y1 - r.y0) as f32,
-                text,
-                score,
-            })
-            .collect())
+            .map(|r| (r.x0..r.x1).map(|x| (r.y0..r.y1).any(|y| gaps::is_ink(bgra, y * w + x, bg))).collect())
+            .collect();
+        let read = self.recognize_split(&crops, &inks)?;
+
+        // a gap result is judged next to what was already found
+        let mut items: Vec<post::RowItem> = found.iter().map(|t| post::RowItem { x0: t.x, x1: t.x + t.w, y0: t.y, y1: t.y + t.h, text: &t.text }).collect();
+        let base = items.len();
+        items.extend(regions.iter().zip(&read).map(|(r, (text, _))| post::RowItem { x0: r.x0 as f32, x1: r.x1 as f32, y0: r.y0 as f32, y1: r.y1 as f32, text }));
+        let mut out = Vec::new();
+        for (i, (r, (text, score))) in regions.iter().zip(&read).enumerate() {
+            let cfg = &self.cfg;
+            let ui_symbol = post::beside_label(&items, base + i);
+            if post::keep_result(text, *score, ui_symbol, cfg.gap_score, cfg.lone_symbol_score, cfg.single_char_score) {
+                out.push(TextBox { x: r.x0 as f32, y: r.y0 as f32, w: (r.x1 - r.x0) as f32, h: (r.y1 - r.y0) as f32, text: text.clone(), score: *score });
+            }
+        }
+        Ok(out)
     }
 
+
     fn detect(&mut self, bgra: &[u8], w: usize, h: usize) -> Result<Vec<det::DetBox>, Error> {
-        let (dw, dh) = det::target_size(w, h, self.cfg.det.limit_side);
-        let input = image::resize_normalize_chw(bgra, w, h, dw, dh, 0.5, 0.5);
+        // Text that touches the image edge is missed by the detector: it wants some background around
+        // it, as it had in its training pictures. Add a border and shift the boxes back afterwards.
+        let pad = self.cfg.det_pad;
+        let owned;
+        let (img, iw, ih): (&[u8], usize, usize) = if pad > 0 {
+            let (p, nw, nh) = image::pad(bgra, w, h, pad, gaps::background(bgra, w, h));
+            owned = p;
+            (&owned, nw, nh)
+        } else {
+            (bgra, w, h)
+        };
+        let (dw, dh) = det::target_size(iw, ih, self.cfg.det.limit_side);
+        let input = image::resize_normalize_chw(img, iw, ih, dw, dh, 0.5, 0.5);
         let arr = Array4::from_shape_vec((1, 3, dh, dw), input).map_err(err("detector input"))?;
         let outputs = self
             .det
@@ -215,7 +244,13 @@ impl Engine {
         }
         let (mh, mw) = (shape[2], shape[3]);
         let flat: Vec<f32> = prob.iter().copied().collect();
-        Ok(det::boxes_from_prob(&flat, mw, mh, w, h, &self.cfg.det))
+        let p = pad as f32;
+        let (fw, fh) = (w as f32, h as f32);
+        Ok(det::boxes_from_prob(&flat, mw, mh, iw, ih, &self.cfg.det)
+            .into_iter()
+            .map(|b| det::DetBox { x0: (b.x0 - p).clamp(0.0, fw), y0: (b.y0 - p).clamp(0.0, fh), x1: (b.x1 - p).clamp(0.0, fw), y1: (b.y1 - p).clamp(0.0, fh), ..b })
+            .filter(|b| b.x1 - b.x0 > 3.0 && b.y1 - b.y0 > 3.0)
+            .collect())
     }
 
     fn read(&mut self, bgra: &[u8], w: usize, h: usize, boxes: &[det::DetBox]) -> Result<Vec<TextBox>, Error> {
@@ -229,7 +264,9 @@ impl Engine {
         // Cut every box out of the image. A box around a tiny glyph (a lone `{`) hugs it; the
         // recognizer was trained on crops with some margin and reads a hugging crop wrongly (`{` as
         // `「`), so small boxes get a little background around them.
+        let bg = gaps::background(bgra, w, h);
         let mut crops: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(boxes.len());
+        let mut inks: Vec<Vec<bool>> = Vec::with_capacity(boxes.len());
         let mut kept: Vec<&det::DetBox> = Vec::with_capacity(boxes.len());
         for b in boxes {
             let small = (b.x1 - b.x0) < 1.5 * typ && (b.y1 - b.y0) < typ;
@@ -238,10 +275,11 @@ impl Engine {
             let (x1, y1) = (((b.x1 + px).ceil() as usize).min(w), ((b.y1 + py).ceil() as usize).min(h));
             if x1 > x0 && y1 > y0 {
                 crops.push((image::crop(bgra, w, x0, y0, x1, y1), x1 - x0, y1 - y0));
+                inks.push((x0..x1).map(|x| (y0..y1).any(|y| gaps::is_ink(bgra, y * w + x, bg))).collect());
                 kept.push(b);
             }
         }
-        let results = self.recognize_crops(&crops)?;
+        let results = self.recognize_split(&crops, &inks)?;
 
         // Is a lone symbol a UI element (a submenu arrow far right of its label)? See post::keep_result.
         let items: Vec<post::RowItem> =
@@ -253,6 +291,33 @@ impl Engine {
             if post::keep_result(text, *score, ui_symbol, cfg.text_score, cfg.lone_symbol_score, cfg.single_char_score) {
                 out.push(TextBox { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, text: text.clone(), score: *score });
             }
+        }
+        Ok(out)
+    }
+
+    /// Recognizes crops; a very wide one is cut at blank columns and recognized in pieces that are
+    /// joined again (see `rec::split_columns`). `inks[i]` says which columns of crop `i` have ink.
+    fn recognize_split(&mut self, crops: &[(Vec<u8>, usize, usize)], inks: &[Vec<bool>]) -> Result<Vec<(String, f32)>, Error> {
+        let mut pieces: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+        let mut owner: Vec<usize> = Vec::new();
+        for (i, ((crop, cw, ch), ink)) in crops.iter().zip(inks).enumerate() {
+            let cuts = rec::split_columns(ink, *ch, self.cfg.max_line_ratio);
+            let mut from = 0;
+            for end in cuts.iter().copied().chain(std::iter::once(*cw)) {
+                if end > from {
+                    pieces.push((image::crop(crop, *cw, from, 0, end, *ch), end - from, *ch));
+                    owner.push(i);
+                }
+                from = end;
+            }
+        }
+        let read = self.recognize_crops(&pieces)?;
+        let mut out = Vec::with_capacity(crops.len());
+        for i in 0..crops.len() {
+            let mine: Vec<&(String, f32)> = read.iter().zip(&owner).filter(|(_, &o)| o == i).map(|(r, _)| r).collect();
+            let weight: f32 = mine.iter().map(|r| r.0.chars().count() as f32).sum::<f32>().max(1.0);
+            let score = mine.iter().map(|r| r.1 * r.0.chars().count() as f32).sum::<f32>() / weight;
+            out.push((rec::join_pieces(&mine.iter().map(|r| r.0.clone()).collect::<Vec<_>>()), score));
         }
         Ok(out)
     }

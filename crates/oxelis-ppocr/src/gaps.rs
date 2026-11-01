@@ -41,7 +41,28 @@ pub fn is_ink(bgra: &[u8], i: usize, bg: [u8; 3]) -> bool {
     (0..3).any(|c| (bgra[i * 4 + c] as i32 - bg[c] as i32).abs() > INK_THRESHOLD)
 }
 
-/// Regions with ink that no detected box covers vertically, near the detected text.
+/// Does `r` cover a good part of `b`? A region found as "ink outside every box" can still enclose a
+/// detected box when the ink is the background of a widget (a green "Signed in" pill around a text
+/// the detector did find); reading it again would only duplicate that text.
+pub fn encloses(r: &Region, b: &DetBox) -> bool {
+    let w = (r.x1 as f32).min(b.x1) - (r.x0 as f32).max(b.x0);
+    let h = (r.y1 as f32).min(b.y1) - (r.y0 as f32).max(b.y0);
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let area = ((b.x1 - b.x0) * (b.y1 - b.y0)).max(1.0);
+    w * h / area > 0.5
+}
+
+/// Blank stretch, in text heights, that separates two independent pieces of uncovered ink on the same
+/// rows (a line of text in one column, something else far to its right).
+const CLUSTER_GAP: f32 = 2.5;
+
+/// Regions with ink that no detected box covers, near the detected text.
+///
+/// Coverage is two-dimensional: a pixel is covered only if it lies inside some box. (An earlier
+/// version looked at rows only, so a line of text beside a box of another column was taken for
+/// covered: a Chrome menu on the right hid the first line of a bullet list on the left.)
 pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<Region> {
     if boxes.is_empty() || w == 0 || h == 0 {
         return Vec::new();
@@ -54,18 +75,21 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
     let top = (boxes.iter().map(|b| b.y0).fold(f32::INFINITY, f32::min) - 2.0 * typ).max(0.0) as usize;
     let bottom = ((boxes.iter().map(|b| b.y1).fold(0.0, f32::max) + 2.0 * typ) as usize).min(h);
 
-    let mut covered = vec![false; h];
+    let mut covered = vec![false; w * h];
     for b in boxes {
-        for c in covered.iter_mut().take((b.y1.ceil() as usize + 1).min(h)).skip(b.y0.floor().max(0.0) as usize) {
-            *c = true;
+        let (x0, x1) = ((b.x0.floor() as i64 - 1).max(0) as usize, ((b.x1.ceil() as usize) + 1).min(w));
+        let (y0, y1) = ((b.y0.floor() as i64 - 1).max(0) as usize, ((b.y1.ceil() as usize) + 1).min(h));
+        for y in y0..y1 {
+            covered[y * w + x0..y * w + x1].fill(true);
         }
     }
     let bg = background(bgra, w, h);
-    let row_has_ink = |y: usize| (0..w).any(|x| is_ink(bgra, y * w + x, bg));
+    let free_ink = |x: usize, y: usize| !covered[y * w + x] && is_ink(bgra, y * w + x, bg);
 
+    // rows that carry uncovered ink (a couple of stray pixels do not count), grouped
     let mut groups: Vec<(usize, usize)> = Vec::new();
-    for (y, &is_covered) in covered.iter().enumerate().take(bottom).skip(top) {
-        if is_covered || !row_has_ink(y) {
+    for y in top..bottom {
+        if (0..w).filter(|&x| free_ink(x, y)).take(3).count() < 3 {
             continue;
         }
         match groups.last_mut() {
@@ -80,17 +104,25 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
         if rows < 5 || rows as f32 > 3.0 * typ {
             continue; // a speck, or something much too tall to be one line of text
         }
-        let cols: Vec<usize> = (0..w).filter(|&x| (y0..=y1).any(|y| is_ink(bgra, y * w + x, bg))).collect();
-        let (Some(&xa), Some(&xb)) = (cols.first(), cols.last()) else { continue };
-        if xb - xa < 2 {
-            continue;
+        let cols: Vec<usize> = (0..w).filter(|&x| (y0..=y1).any(|y| free_ink(x, y))).collect();
+        // independent pieces: split where the blank stretch is wide
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
+        for &x in &cols {
+            match clusters.last_mut() {
+                Some(c) if (x - c.1) as f32 <= CLUSTER_GAP * typ => c.1 = x,
+                _ => clusters.push((x, x)),
+            }
         }
-        out.push(Region {
-            x0: xa.saturating_sub(MARGIN),
-            y0: y0.saturating_sub(MARGIN / 2),
-            x1: (xb + 1 + MARGIN).min(w),
-            y1: (y1 + 1 + MARGIN / 2).min(h),
-        });
+        for (xa, xb) in clusters {
+            if xb - xa < 2 {
+                continue;
+            }
+            // a margin of background helps the recognizer, but must not take in a neighbouring box
+            let blocked = |x: usize| (y0..=y1).any(|y| covered[y * w + x]);
+            let left = (xa.saturating_sub(MARGIN)..xa).rev().find(|&x| blocked(x)).map_or(xa.saturating_sub(MARGIN), |x| x + 1);
+            let right = (xb + 1..(xb + 1 + MARGIN).min(w)).find(|&x| blocked(x)).unwrap_or((xb + 1 + MARGIN).min(w));
+            out.push(Region { x0: left, y0: y0.saturating_sub(MARGIN / 2), x1: right, y1: (y1 + 1 + MARGIN / 2).min(h) });
+        }
     }
     out
 }
@@ -213,6 +245,44 @@ mod tests {
         ink(&mut px, 10, 36, 16, 50); // closing "}" below the last detected line
         let found = uncovered_ink(&px, W, H, &[det(8.0, 27.0)]);
         assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_line_beside_a_box_of_another_column_is_found() {
+        // a bullet line on the left (x 5..90, rows 10..24) with no box, and a box of a menu on the
+        // right that covers the same rows (x 95..118): the rows alone would say "covered"
+        let mut px = blank();
+        ink(&mut px, 5, 10, 90, 24); // the missed line
+        ink(&mut px, 98, 12, 116, 26); // the menu item, detected
+        ink(&mut px, 5, 40, 90, 54); // a normal line, detected
+        let menu = DetBox { x0: 96.0, y0: 10.0, x1: 118.0, y1: 28.0, score: 0.9 };
+        let line = DetBox { x0: 3.0, y0: 38.0, x1: 92.0, y1: 56.0, score: 0.9 };
+        let found = uncovered_ink(&px, W, H, &[menu, line]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].x0 <= 5 && found[0].x1 >= 90 && found[0].y0 <= 10 && found[0].y1 >= 24, "{:?}", found[0]);
+        assert!(found[0].x1 < 96, "must not reach into the detected box: {:?}", found[0]);
+    }
+
+    #[test]
+    fn two_independent_pieces_on_one_row_become_two_regions() {
+        let mut px = blank();
+        ink(&mut px, 5, 10, 25, 24);
+        ink(&mut px, 100, 10, 115, 24); // far to the right of the first
+        ink(&mut px, 5, 50, 60, 64); // anchor: a detected line below
+        let anchor = DetBox { x0: 3.0, y0: 48.0, x1: 62.0, y1: 66.0, score: 0.9 };
+        let found = uncovered_ink(&px, W, H, &[anchor]);
+        assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn a_region_that_encloses_a_detected_box_is_a_duplicate() {
+        let b = DetBox { x0: 30.0, y0: 10.0, x1: 80.0, y1: 28.0, score: 0.9 };
+        // the pill around a detected text
+        assert!(encloses(&Region { x0: 20, y0: 6, x1: 92, y1: 32 }, &b));
+        // a neighbouring region that merely touches it
+        assert!(!encloses(&Region { x0: 0, y0: 6, x1: 31, y1: 32 }, &b));
+        // somewhere else
+        assert!(!encloses(&Region { x0: 100, y0: 6, x1: 110, y1: 32 }, &b));
     }
 
     #[test]

@@ -7,7 +7,7 @@ from winocr_import import win_items, available
 
 IMGS = {'code':'tests/code.png','web':'tests/web.png','table':'tests/table.png',
         'chrome':'tests/real_chrome.png','params':'tests/real_params.png','json':'tests/real_json.png',
-        'real_cs':'tests/real_cs.png','real_mix':'tests/real_mix.png','real_zhfix':'tests/real_zhfix.png'}
+        'real_cs':'tests/real_cs.png','real_bilingual':'tests/real_bilingual.png','real_mix':'tests/real_mix.png','real_zhfix':'tests/real_zhfix.png'}
 SYM = set('{}[]()<>=;:,.\'"|/\\-_+*%&!?#')
 
 def lev(a, b):
