@@ -92,12 +92,27 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+        // Recognizer sessions side by side: one session cannot use many cores (measured on an
+        // i7-12700H, 20 logical cores: read 2063 ms with one, 1333 / 1088 / 714 ms with 2 / 3 / 4),
+        // but each costs about 35-40 MB while the panel is open. More sessions only on machines
+        // with the cores for them.
+        let workers = std::env::var("OXELIS_REC_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(match cores {
+                0..=7 => 1,
+                8..=11 => 2,
+                12..=15 => 3,
+                _ => 4,
+            });
         let threads = std::env::var("OXELIS_OCR_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4));
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.12, retry_below: 0.97, fix_slashes: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, rec_workers: std::env::var("OXELIS_REC_WORKERS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(1), arena: false }
+            .unwrap_or_else(|| (2 * workers).max(cores.min(4)));
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, merge_gap: 0.12, retry_below: 0.97, fix_slashes: true, extend_boxes: true, max_line_ratio: 14.0, det_pad: 0, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, rec_workers: workers, arena: false }
     }
 }
 
@@ -163,7 +178,10 @@ impl Engine {
             p[..3].fill(v);
         }
         self.detect(&img, w, h)?;
-        self.recognize_crops(&[(image::crop(&img, w, 0, 0, 320, 48), 320, 48)])?;
+        // one crop per session, so each of them gets its first run now
+        let crop = (image::crop(&img, w, 0, 0, 320, 48), 320, 48);
+        let crops: Vec<_> = (0..self.rec_extra.len() + 1).map(|_| crop.clone()).collect();
+        self.recognize_crops(&crops)?;
         Ok(())
     }
 
