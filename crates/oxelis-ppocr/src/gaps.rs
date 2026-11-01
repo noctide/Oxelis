@@ -19,7 +19,7 @@ const INK_THRESHOLD: i32 = 60;
 const MARGIN: usize = 6;
 
 /// Typical background color: the per-channel median of a sparse sample of the image.
-fn background(bgra: &[u8], w: usize, h: usize) -> [u8; 3] {
+pub fn background(bgra: &[u8], w: usize, h: usize) -> [u8; 3] {
     let mut ch: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for y in (0..h).step_by(5) {
         for x in (0..w).step_by(5) {
@@ -37,7 +37,7 @@ fn background(bgra: &[u8], w: usize, h: usize) -> [u8; 3] {
     out
 }
 
-fn is_ink(bgra: &[u8], i: usize, bg: [u8; 3]) -> bool {
+pub fn is_ink(bgra: &[u8], i: usize, bg: [u8; 3]) -> bool {
     (0..3).any(|c| (bgra[i * 4 + c] as i32 - bg[c] as i32).abs() > INK_THRESHOLD)
 }
 
@@ -93,6 +93,76 @@ pub fn uncovered_ink(bgra: &[u8], w: usize, h: usize, boxes: &[DetBox]) -> Vec<R
         });
     }
     out
+}
+
+/// Longest blank stretch, in text heights, that is still "the same word or symbol run" when growing
+/// a box sideways. Glyphs of a run are 1-2 px apart; menu icons are 10+ px from their label.
+const EXTEND_GAP: f32 = 0.3;
+
+/// Grows `b` left and right over ink that sits right next to it and is covered by no other box.
+///
+/// The detector decides where a line starts and ends from a blurry probability map, so a box can
+/// begin a pixel too far right and leave the first characters outside. A dim `///` at the start of
+/// a comment was left out of its line in about half the runs, depending on where the selection
+/// started. Only the middle of the box's height is looked at, so ink of the lines above and below
+/// does not count. The growth stops at a blank stretch wider than `EXTEND_GAP` text heights, at
+/// another box on the same row, and after at most four text heights per side.
+pub fn extend_over_ink(bgra: &[u8], w: usize, h: usize, b: &DetBox, others: &[DetBox], bg: [u8; 3]) -> DetBox {
+    let bh = b.y1 - b.y0;
+    if bh < 4.0 || w == 0 || h == 0 {
+        return *b;
+    }
+    let band_top = ((b.y0 + 0.2 * bh).floor().max(0.0) as usize).min(h - 1);
+    let band_bottom = ((b.y1 - 0.2 * bh).ceil().max(0.0) as usize).clamp(band_top + 1, h);
+    let col_has_ink = |x: usize| (band_top..band_bottom).any(|y| is_ink(bgra, y * w + x, bg));
+    let max_gap = (EXTEND_GAP * bh).max(2.0) as usize;
+    let reach = (4.0 * bh) as usize;
+
+    // never grow into columns that another box on this row already covers (boxes may overlap: the
+    // lone `{` of a JSON line and the text after it)
+    let same_row = |o: &DetBox| o.y1.min(b.y1) - o.y0.max(b.y0) > 0.5 * bh.min(o.y1 - o.y0);
+    let covered = |x: usize| others.iter().any(|o| same_row(o) && (x as f32) >= o.x0 && (x as f32) < o.x1);
+
+    let start = b.x0.floor().max(0.0) as usize;
+    let mut x0 = start;
+    let mut gap = 0;
+    let mut x = start;
+    while x > 0 && start - x < reach {
+        x -= 1;
+        if covered(x) {
+            break;
+        }
+        if col_has_ink(x) {
+            x0 = x;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > max_gap {
+                break;
+            }
+        }
+    }
+    let mut x1 = (b.x1.ceil() as usize).min(w);
+    gap = 0;
+    x = x1;
+    let right_end = w.min(x1 + reach);
+    while x < right_end {
+        if covered(x) {
+            break;
+        }
+        if col_has_ink(x) {
+            x1 = x + 1;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > max_gap {
+                break;
+            }
+        }
+        x += 1;
+    }
+    // one pixel of margin, as the unclipped detector boxes have
+    DetBox { x0: (x0.saturating_sub(1)) as f32, x1: ((x1 + 1).min(w)) as f32, ..*b }
 }
 
 #[cfg(test)]
@@ -189,5 +259,89 @@ mod tests {
         let mut px = blank();
         ink(&mut px, 10, 10, 100, 25);
         assert!(uncovered_ink(&px, W, H, &[]).is_empty());
+    }
+
+    // --- extend_over_ink ---------------------------------------------------------------------
+
+    fn text_box(x0: f32, x1: f32) -> DetBox {
+        DetBox { x0, y0: 10.0, x1, y1: 30.0, score: 0.9 }
+    }
+
+    #[test]
+    fn a_box_that_starts_one_pixel_too_far_right_takes_in_the_missing_glyphs() {
+        // the `///` case: three slashes at x 10..31, the box starts at 32
+        let mut px = blank();
+        ink(&mut px, 10, 14, 13, 26);
+        ink(&mut px, 18, 14, 21, 26);
+        ink(&mut px, 26, 14, 29, 26);
+        ink(&mut px, 40, 14, 100, 26); // the rest of the line, inside the box
+        let b = text_box(32.0, 102.0);
+        let grown = extend_over_ink(&px, W, H, &b, &[], background(&px, W, H));
+        assert!(grown.x0 <= 10.0, "{grown:?}");
+        assert!(grown.x1 >= 100.0 && grown.y0 == b.y0 && grown.y1 == b.y1, "{grown:?}");
+    }
+
+    #[test]
+    fn ink_a_label_gap_away_is_not_taken() {
+        // a menu icon 12 px left of its label: more than 0.3 text heights, so it stays out
+        let mut px = blank();
+        ink(&mut px, 10, 12, 28, 28); // icon
+        ink(&mut px, 40, 14, 100, 26); // label
+        let b = text_box(38.0, 102.0);
+        let grown = extend_over_ink(&px, W, H, &b, &[], background(&px, W, H));
+        assert!(grown.x0 >= 36.0, "{grown:?}");
+    }
+
+    #[test]
+    fn growth_stops_at_a_neighbouring_box_on_the_same_row() {
+        let mut px = blank();
+        ink(&mut px, 4, 14, 24, 26); // belongs to the box on its left
+        ink(&mut px, 28, 14, 31, 26); // would be taken by the right box
+        ink(&mut px, 40, 14, 100, 26);
+        let neighbour = text_box(2.0, 26.0);
+        let b = text_box(34.0, 102.0);
+        let grown = extend_over_ink(&px, W, H, &b, &[neighbour], background(&px, W, H));
+        assert!(grown.x0 >= 26.0 && grown.x0 <= 28.0, "{grown:?}");
+    }
+
+    #[test]
+    fn overlapping_boxes_do_not_swallow_each_other() {
+        // a JSON line: a lone "{" box (x 35..52) and the long box of the text (x 45..)
+        let mut px = blank();
+        ink(&mut px, 36, 14, 44, 26); // the "{"
+        ink(&mut px, 46, 14, 110, 26); // the text
+        let brace = text_box(35.0, 52.0);
+        let line = text_box(45.0, 112.0);
+        let bg = background(&px, W, H);
+        let g1 = extend_over_ink(&px, W, H, &brace, &[line], bg);
+        let g2 = extend_over_ink(&px, W, H, &line, &[brace], bg);
+        assert!(g1.x1 <= 53.0, "the brace box must not run into the text: {g1:?}");
+        assert!(g2.x0 >= 44.0, "the text box must not take the brace: {g2:?}");
+    }
+
+    #[test]
+    fn ink_of_the_lines_above_and_below_does_not_pull_the_box_sideways() {
+        let mut px = blank();
+        ink(&mut px, 10, 11, 28, 14); // a descender of the line above, outside the middle band
+        ink(&mut px, 40, 14, 100, 26);
+        let b = text_box(38.0, 102.0);
+        assert_eq!(extend_over_ink(&px, W, H, &b, &[], background(&px, W, H)).x0, 37.0);
+    }
+
+    #[test]
+    fn a_box_that_already_fits_only_gains_the_one_pixel_margin() {
+        let mut px = blank();
+        ink(&mut px, 40, 14, 100, 26);
+        let b = text_box(38.0, 102.0);
+        let g = extend_over_ink(&px, W, H, &b, &[], background(&px, W, H));
+        assert_eq!((g.x0, g.x1), (37.0, 103.0));
+    }
+
+    #[test]
+    fn a_box_at_the_image_edge_stays_inside_the_image() {
+        let mut px = blank();
+        ink(&mut px, 0, 14, 60, 26);
+        let g = extend_over_ink(&px, W, H, &text_box(0.0, 62.0), &[], background(&px, W, H));
+        assert!(g.x0 >= 0.0 && g.x1 <= W as f32, "{g:?}");
     }
 }

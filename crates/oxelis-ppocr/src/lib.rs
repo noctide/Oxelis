@@ -59,6 +59,8 @@ pub struct Config {
     pub gap_score: f32,
     /// Look for text the detector missed (lone braces and the like).
     pub fill_gaps: bool,
+    /// Grow detected boxes sideways over ink right next to them (a `///` the box left out).
+    pub extend_boxes: bool,
     /// Turn full-width punctuation into ASCII on lines without Chinese/Japanese/Korean letters.
     pub ascii_punctuation: bool,
     pub rec_height: usize,
@@ -73,7 +75,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
+        Self { det: det::DetParams::default(), text_score: 0.5, lone_symbol_score: 0.3, single_char_score: 0.95, gap_score: 0.6, fill_gaps: true, extend_boxes: true, ascii_punctuation: true, rec_height: 48, rec_min_width: 320, rec_batch: 1, threads, arena: false }
     }
 }
 
@@ -143,7 +145,17 @@ impl Engine {
             return Err(Error(format!("bad image: {w}x{h}, {} bytes", bgra.len())));
         }
         let t = std::time::Instant::now();
-        let boxes = self.detect(bgra, w, h)?;
+        let mut boxes = self.detect(bgra, w, h)?;
+        if self.cfg.extend_boxes && !boxes.is_empty() {
+            let bg = gaps::background(bgra, w, h);
+            let grown: Vec<det::DetBox> = (0..boxes.len())
+                .map(|i| {
+                    let others: Vec<det::DetBox> = boxes.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| *b).collect();
+                    gaps::extend_over_ink(bgra, w, h, &boxes[i], &others, bg)
+                })
+                .collect();
+            boxes = grown;
+        }
         let detect = t.elapsed().as_millis();
         let t = std::time::Instant::now();
         let mut out = self.read(bgra, w, h, &boxes)?;

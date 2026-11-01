@@ -1,3 +1,4 @@
+mod mem;
 mod ocr_win;
 mod overlay;
 mod ppocr;
@@ -89,7 +90,9 @@ pub fn run() -> i32 {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    match select_region(&args) {
+    let result = select_region(&args);
+    mem::report("at exit"); // peak values: independent of when the user pressed Esc
+    match result {
         Ok(msg) => {
             println!("{msg}");
             0
