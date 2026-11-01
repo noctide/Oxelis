@@ -1,6 +1,7 @@
 mod clip;
 mod http;
 mod manager;
+mod mcpcall;
 mod mem;
 mod ocr_win;
 mod overlay;
@@ -88,6 +89,9 @@ fn now_ms() -> u64 {
 
 pub fn run() -> i32 {
     secret::install();
+    if let Some(code) = mcpcall::dispatch() {
+        return code;
+    }
     // `oxelis-worker --plugins`: the plugin manager instead of the capture overlay
     if std::env::args().nth(1).as_deref() == Some("--plugins") {
         unsafe {

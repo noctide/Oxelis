@@ -1,0 +1,9 @@
+[package]
+name = "oxelis-host"
+description = "MCP bridge: lets AI assistants (Claude Desktop, Cursor, ...) use Oxelis over stdio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"

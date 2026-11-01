@@ -87,40 +87,48 @@ fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
     (plugins, offers)
 }
 
+/// Runs `f` with the translation engine the user has (a plugin's translator, or the development
+/// echo engine); the error says what to install when there is none.
+pub fn with_engine<R>(f: impl FnOnce(&mut dyn Engine) -> Result<R, oxelis_translate::Error>) -> Result<(String, R), String> {
+    let wanted = std::env::var("OXELIS_TRANSLATE_ENGINE").ok().map(|s| s.to_ascii_lowercase());
+    if wanted.as_deref() == Some("echo") {
+        // a development aid: marks the text instead of translating it, no plugin needed
+        return f(&mut EchoEngine).map(|out| ("echo".to_string(), out)).map_err(|e| e.to_string());
+    }
+    let root = plugins_root();
+    let (plugins, offers) = load_plugins(&root);
+    let pick = match &wanted {
+        Some(w) => offers.iter().find(|o| o.translator.eq_ignore_ascii_case(w) || o.label.to_ascii_lowercase().contains(w.as_str())),
+        None => offers.first(),
+    };
+    match pick {
+        None if offers.is_empty() => Err(format!(
+            "没有翻译插件。\nOxelis 本身不带翻译引擎，要翻译请安装翻译插件：\n1. 从 https://github.com/noctide/oxelis-meadow 下载官方插件\n2. 放进 {}\n（托盘菜单「插件…」可以启用和设置）",
+            root.join("official").display()
+        )),
+        None => Err(format!(
+            "找不到翻译器 \"{}\"。已安装：{}",
+            wanted.unwrap_or_default(),
+            offers.iter().map(|o| o.translator.as_str()).collect::<Vec<_>>().join("、")
+        )),
+        Some(offer) => {
+            let mut engine = PluginEngine { plugin: &plugins[offer.plugin], translator: offer.translator.clone() };
+            f(&mut engine as &mut dyn Engine).map(|out| (offer.label.clone(), out)).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Translates plain texts (no layout), for the MCP tools.
+pub fn translate_texts(texts: &[String], target: &str) -> Result<(String, Vec<String>), String> {
+    with_engine(|e| e.translate(texts, None, target))
+}
+
 /// Starts translating `lines` (the displayed original, icons blanked) in the background.
 pub fn spawn(hwnd: isize, lines: Vec<String>, max_cells: usize) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         let target = target_language();
-        let wanted = std::env::var("OXELIS_TRANSLATE_ENGINE").ok().map(|s| s.to_ascii_lowercase());
-        let result: Result<(String, Vec<String>), String> = if wanted.as_deref() == Some("echo") {
-            // a development aid: marks the text instead of translating it, no plugin needed
-            translate_lines(&lines, &target, &mut EchoEngine, max_cells).map(|out| ("echo".to_string(), out)).map_err(|e| e.to_string())
-        } else {
-            let root = plugins_root();
-            let (plugins, offers) = load_plugins(&root);
-            let pick = match &wanted {
-                Some(w) => offers.iter().find(|o| o.translator.eq_ignore_ascii_case(w) || o.label.to_ascii_lowercase().contains(w.as_str())),
-                None => offers.first(),
-            };
-            match pick {
-                None if offers.is_empty() => Err(format!(
-                    "没有翻译插件。\nOxelis 本身不带翻译引擎，要翻译请安装翻译插件：\n1. 从 https://github.com/noctide/oxelis-meadow 下载官方插件\n2. 放进 {}\n（托盘菜单「插件…」可以启用和设置）",
-                    root.join("official").display()
-                )),
-                None => Err(format!(
-                    "找不到翻译器 \"{}\"。已安装：{}",
-                    wanted.unwrap_or_default(),
-                    offers.iter().map(|o| o.translator.as_str()).collect::<Vec<_>>().join("、")
-                )),
-                Some(offer) => {
-                    let mut engine = PluginEngine { plugin: &plugins[offer.plugin], translator: offer.translator.clone() };
-                    translate_lines(&lines, &target, &mut engine as &mut dyn Engine, max_cells)
-                        .map(|out| (offer.label.clone(), out))
-                        .map_err(|e| e.to_string())
-                }
-            }
-        };
+        let result: Result<(String, Vec<String>), String> = with_engine(|e| translate_lines(&lines, &target, e, max_cells));
         println!(
             "translate (-> {target}, used {}) finished in {} ms: {}",
             result.as_ref().map(|(n, _)| n.as_str()).unwrap_or("-"),

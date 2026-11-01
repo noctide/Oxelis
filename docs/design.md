@@ -1264,6 +1264,15 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 - **重要**：现在编译进去的是**测试用公钥**，对应的私钥只在我这台临时机器上。正式使用前请自己 `keygen`，把公钥换进 `meadow.pub`，重新签名并推送 `index.json` 和 `dist/`。私钥务必自己保管；丢了就无法更新目录，泄露等于别人可以冒充官方。
 - 状态：目录签名、安装与攻击用例（篡改、路径逃逸、错的 id、zip 炸弹边界、不是 zip）在 Linux 上有测试；管理页的界面与真实下载没有在 Windows 上验证。
 
+### 30.14 MCP：`oxelis-host.exe`
+
+- **是什么**：AI 助手（Claude Desktop、Cursor 等）通过 MCP 使用外部工具时，是自己启动一条命令并经标准输入输出对话。常驻的托盘程序不能当这个角色，所以单独有 `oxelis-host.exe`：只做 MCP 的 JSON-RPC 协议（`initialize`、`ping`、`tools/list`、`tools/call`），不带模型、插件和屏幕数据。
+- **分工**：host 每次调用启动一次 `oxelis-worker.exe --mcp-tools` / `--mcp-call <工具>`（参数走 stdin，结果一行 JSON 走 stdout）。协议部分（`oxelis-host/src/lib.rs`）和工具定义、区域裁剪、缩图、base64（`worker/src/mcp.rs`）在 Linux 上有测试；截屏、OCR、翻译在 `win/mcpcall.rs`，复用已有的捕获、OCR 模型包和翻译插件。
+- **工具**：`read_screen_text`（区域 OCR，可选 `translate_to`）、`translate_text`、`screenshot`（PNG，最宽缩到 1280）。
+- **开关与隐私**：MCP 本身是插件 `mcp-server`（只有清单和设置，没有逻辑）。没装或没启用时，工具列表为空，调用返回"MCP 已关闭"。设置 `allowed_tools` 决定开放哪些工具，默认只有文字类，**截图默认关闭**，要用户自己加 `screenshot`。
+- **接入**：Claude Desktop 的 `claude_desktop_config.json`：`{"mcpServers":{"oxelis":{"command":"C:\\路径\\oxelis-host.exe"}}}`。
+- **限制**：每次调用单独启动 worker，加载 PP-OCR 约 1 秒；用 Windows OCR 时更快。AI 看到的是屏幕上此刻的内容，用户应只在需要时启用插件。Windows 上未实机验证，也没有拿真实的 AI 客户端试过。
+
 ## 31. 截屏编辑器的布局与功能（用户给定）
 
 ### 31.1 流程

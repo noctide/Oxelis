@@ -28,6 +28,8 @@ mod snap;
 mod toolbar;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod uiext;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mcp;
 
 #[cfg(windows)]
 mod win;

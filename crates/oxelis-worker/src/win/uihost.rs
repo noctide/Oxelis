@@ -83,7 +83,7 @@ impl UiHost {
         };
         for found in scan(root) {
             let Ok(manifest) = found.manifest.clone() else { continue };
-            if manifest.provides.is_empty() || state.activation(&manifest, found.trust) != Activation::Active {
+            if !manifest.provides.iter().any(|p| matches!(p.as_str(), "buttons" | "panels" | "theme" | "layout" | "events")) || state.activation(&manifest, found.trust) != Activation::Active {
                 continue;
             }
             let source = match found.read_source() {
