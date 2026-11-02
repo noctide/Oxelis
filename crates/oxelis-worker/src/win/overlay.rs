@@ -24,7 +24,7 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
+    CreatePen, CreateSolidBrush, DeleteDC, Polygon, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
     DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
@@ -199,13 +199,30 @@ struct Editing {
     hidden: bool,
 }
 
-const ACCENT: u32 = rgb(0x4C, 0x8D, 0xFF);
-const LABEL_BG: u32 = rgb(0x14, 0x1B, 0x34);
+const ACCENT: u32 = rgb(0x60, 0x78, 0xFE);
 const WHITE: u32 = rgb(0xFF, 0xFF, 0xFF);
 const MIN_SELECTION: i32 = 4;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16 // COLORREF is 0x00BBGGRR
+}
+
+/// 0xRRGGBB (the palette) as a GDI COLORREF.
+const fn cr(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+/// A box of Oxelis's own chrome: palette fill, one-pixel line, two corners cut.
+unsafe fn chrome_box(dc: HDC, st: &State, r: Rect) {
+    let brush = CreateSolidBrush(cr(st.pal.bg));
+    let pen = CreatePen(PS_SOLID, 1, cr(st.pal.line));
+    let (ob, op) = (SelectObject(dc, brush), SelectObject(dc, pen));
+    let pts = crate::chrome::cut_outline(r.x, r.y, r.right(), r.bottom(), 6).map(|(x, y)| POINT { x, y });
+    Polygon(dc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(brush);
+    DeleteObject(pen);
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -232,7 +249,8 @@ struct State {
     /// a different fallback font than its neighbours.
     cjk: HFONT,
     accent: HBRUSH,
-    label_bg: HBRUSH,
+    /// The colours of Oxelis's own chrome: paper or ink, by the brightness of the screen.
+    pal: crate::chrome::Palette,
     /// Guide-line colors: a dark band with a white center is visible on any background.
     dark: HBRUSH,
     white: HBRUSH,
@@ -404,6 +422,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
             face.as_ptr(),
         );
+        let pal = crate::chrome::for_luma(crate::chrome::mean_luma(std::slice::from_raw_parts(orig.bits, (w * h * 4) as usize), w, h));
         let state = State {
             width: w,
             height: h,
@@ -414,7 +433,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             mono,
             cjk,
             accent: CreateSolidBrush(ACCENT),
-            label_bg: CreateSolidBrush(LABEL_BG),
+            pal,
             dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
             white: CreateSolidBrush(WHITE),
             cursor: (0, 0),
@@ -472,7 +491,6 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
                 DeleteObject(st.mono);
                 DeleteObject(st.cjk);
                 DeleteObject(st.accent);
-                DeleteObject(st.label_bg);
                 DeleteObject(st.dark);
                 DeleteObject(st.white);
             }
@@ -2183,10 +2201,10 @@ fn apply_theme(st: &mut State, host: &super::uihost::UiHost) {
         if let Some((r, g, b)) = host.theme.accent {
             DeleteObject(st.accent);
             st.accent = CreateSolidBrush(rgb(r, g, b));
+            st.pal.active = (r as u32) << 16 | (g as u32) << 8 | b as u32;
         }
         if let Some((r, g, b)) = host.theme.bar {
-            DeleteObject(st.label_bg);
-            st.label_bg = CreateSolidBrush(rgb(r, g, b));
+            st.pal.bg = (r as u32) << 16 | (g as u32) << 8 | b as u32;
         }
     }
 }
@@ -2200,10 +2218,10 @@ unsafe fn draw_plugin_strip(dc: HDC, st: &State, panel: Rect) -> i32 {
     }
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, WHITE);
+    SetTextColor(dc, cr(st.pal.text));
     let (w, h, gap) = (toolbar::BUTTON, toolbar::BUTTON, toolbar::GAP);
     let y = (panel.bottom() + 6).min(st.height - h).max(0);
-    let active = CreateSolidBrush(ACTIVE);
+    let active = CreateSolidBrush(cr(st.pal.active));
     let mut x = panel.x;
     let mut rects = st.strip_rects.borrow_mut();
     for (id, glyph) in buttons {
@@ -2211,8 +2229,10 @@ unsafe fn draw_plugin_strip(dc: HDC, st: &State, panel: Rect) -> i32 {
             break;
         }
         let r = Rect { x, y, w, h };
-        FillRect(dc, &to_rect(r), if st.open_panels.contains(&id) { active } else { st.label_bg });
-        FrameRect(dc, &to_rect(r), st.accent);
+        chrome_box(dc, st, r);
+        if st.open_panels.contains(&id) {
+            FillRect(dc, &to_rect(r), active);
+        }
         let mut rc = to_rect(r);
         DrawTextW(dc, wide(&glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         rects.push((r, id));
@@ -2301,8 +2321,7 @@ unsafe fn draw_handles(dc: HDC, st: &State, ed: &Editing) {
     }
     let m = handles::handle_rect(ed.rect, Handle::Move);
     let mut r = to_rect(m);
-    FillRect(dc, &r, st.label_bg);
-    FrameRect(dc, &r, st.accent);
+    FillRect(dc, &r, st.accent);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, WHITE);
@@ -2310,19 +2329,15 @@ unsafe fn draw_handles(dc: HDC, st: &State, ed: &Editing) {
     SelectObject(dc, old);
 }
 
-const PURPLE: u32 = rgb(0x7B, 0x4B, 0xE0);
-const HOVER: u32 = rgb(0x2E, 0x3C, 0x6E);
-const ACTIVE: u32 = rgb(0x2F, 0x5B, 0xC4);
 
-/// Draws the icon `id` centred in `rc`, in `fg` on the button colour `bg`; false when there is none.
+/// Draws the icon `id` centred in `rc`, in `fg` on the button colour `bg` (both 0xRRGGBB); false when
+/// there is none.
 unsafe fn draw_icon(dc: HDC, id: &str, rc: RECT, fg: u32, bg: u32) -> bool {
     const SIZE: i32 = 20;
-    let swap = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-    let Some(px) = crate::icons::render(id, SIZE, swap(fg), swap(bg)) else { return false };
+    let Some(px) = crate::icons::render(id, SIZE, fg, bg) else { return false };
     blit(dc, (rc.left + rc.right - SIZE) / 2, (rc.top + rc.bottom - SIZE) / 2, SIZE, SIZE, &px);
     true
 }
-const DISABLED: u32 = rgb(0x6A, 0x72, 0x8C);
 
 /// The toolbar: five groups of buttons, a tooltip for the one under the mouse.
 unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
@@ -2331,29 +2346,30 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
     }
     let (origin, rects, bw, bh) = bar_geometry(ed, st.width, st.height);
     let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
-    FillRect(dc, &to_rect(bar), st.label_bg);
-    FrameRect(dc, &to_rect(bar), st.accent);
+    chrome_box(dc, st, bar);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (purple, hover, line) = (CreateSolidBrush(PURPLE), CreateSolidBrush(HOVER), CreateSolidBrush(rgb(0x3A, 0x46, 0x78)));
-    let active = CreateSolidBrush(ACTIVE);
+    let (purple, hover, line) = (CreateSolidBrush(cr(st.pal.active)), CreateSolidBrush(cr(st.pal.hover)), CreateSolidBrush(cr(st.pal.line)));
+    let active = CreateSolidBrush(cr(st.pal.active));
     for (i, (it, r)) in ed.items.iter().zip(&rects).enumerate() {
         let mut rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
         let enabled = item_enabled(st, it.id);
-        let mut bg = LABEL_BG;
+        let (mut bg, mut fg) = (st.pal.bg, st.pal.text);
         if it.primary {
             FillRect(dc, &rc, purple);
-            bg = PURPLE;
+            (bg, fg) = (st.pal.active, st.pal.on_active);
         } else if st.tool == Some(it.id) || st.open_panels.iter().any(|k| k == it.id) {
             FillRect(dc, &rc, active);
-            bg = ACTIVE;
+            (bg, fg) = (st.pal.active, st.pal.on_active);
         } else if ed.hover_item == Some(i) && enabled {
             FillRect(dc, &rc, hover);
-            bg = HOVER;
+            bg = st.pal.hover;
         }
-        let fg = if enabled { WHITE } else { DISABLED };
+        if !enabled {
+            fg = st.pal.dim;
+        }
         if !draw_icon(dc, it.id, rc, fg, bg) {
-            SetTextColor(dc, fg);
+            SetTextColor(dc, cr(fg));
             DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         // a thin line in the wide gap between two groups
@@ -2467,23 +2483,31 @@ fn help_card(st: &State) -> (Rect, Rect) {
 
 unsafe fn draw_help(dc: HDC, st: &State) {
     let (card, close) = help_card(st);
-    FillRect(dc, &to_rect(card), st.label_bg);
-    FrameRect(dc, &to_rect(card), st.accent);
+    chrome_box(dc, st, card);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, WHITE);
+    SetTextColor(dc, cr(st.pal.text));
     let mut head = RECT { left: card.x + 14, top: card.y + 8, right: close.x, bottom: card.y + 34 };
     DrawTextW(dc, wide(&oxelis_i18n::t("ov.help.title")).as_ptr(), -1, &mut head, DT_SINGLELINE | DT_NOPREFIX);
     // the button that hides the list
     let mut x = to_rect(close);
     DrawTextW(dc, wide("✕").as_ptr(), -1, &mut x, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    FillRect(dc, &RECT { left: card.x + 8, top: card.y + 36, right: card.right() - 8, bottom: card.y + 37 }, st.accent);
+    let lineb = CreateSolidBrush(cr(st.pal.line));
+    FillRect(dc, &RECT { left: card.x + 8, top: card.y + 36, right: card.right() - 8, bottom: card.y + 37 }, lineb);
+    DeleteObject(lineb);
     for (i, (keys, what)) in help_lines(st).iter().enumerate() {
         let y = card.y + 42 + i as i32 * HELP_ROW;
-        SetTextColor(dc, rgb(0x9D, 0xB8, 0xFF));
+        if keys.is_empty() {
+            // a heading: the kind of input the rows below belong to
+            SetTextColor(dc, cr(st.pal.dim));
+            let mut rh = RECT { left: card.x + 14, top: y + 2, right: card.right() - 10, bottom: y + HELP_ROW + 2 };
+            DrawTextW(dc, wide(what).as_ptr(), -1, &mut rh, DT_SINGLELINE | DT_NOPREFIX);
+            continue;
+        }
+        SetTextColor(dc, cr(st.pal.active));
         let mut rk = RECT { left: card.x + 14, top: y, right: card.x + 190, bottom: y + HELP_ROW };
         DrawTextW(dc, wide(keys).as_ptr(), -1, &mut rk, DT_SINGLELINE | DT_NOPREFIX);
-        SetTextColor(dc, WHITE);
+        SetTextColor(dc, cr(st.pal.text));
         let mut rd = RECT { left: card.x + 196, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
         DrawTextW(dc, wide(what).as_ptr(), -1, &mut rd, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
@@ -2506,8 +2530,7 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
     let rows = pick::Format::ALL.len() as i32;
     let (frame, _, h) = loupe_frame(st, (cx, cy));
     let (x, y) = (frame.x + 3, frame.y + 3);
-    FillRect(dc, &to_rect(frame), st.label_bg);
-    FrameRect(dc, &to_rect(frame), st.accent);
+    chrome_box(dc, st, frame);
     blit(dc, x, y, side, side, &pick::loupe(all, st.width, st.height, cx, cy, CELLS, CELL));
     // under the loupe: the colour itself and where it was taken
     let b = CreateSolidBrush(colorref(color));
@@ -2522,28 +2545,28 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
         pick::Sample::Avg3 => oxelis_i18n::t("ov.pick.sample3"),
         pick::Sample::Avg5 => oxelis_i18n::t("ov.pick.sample5"),
     };
-    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    SetTextColor(dc, cr(st.pal.dim));
     let mut r2 = RECT { left: x, top: y + side + 32, right: x + side, bottom: y + side + 52 };
     DrawTextW(dc, wide(&format!("({cx}, {cy})")).as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_NOPREFIX);
     // the formats: the one a click copies has a bar in front of it; the keys 1 to 6 copy a given one
     let lx = x + side + 14;
-    let active = CreateSolidBrush(ACTIVE);
+    let active = CreateSolidBrush(cr(st.pal.active));
     for (i, f) in pick::Format::ALL.iter().enumerate() {
         let ry = y + i as i32 * ROW;
         if *f == st.pick.format {
             FillRect(dc, &RECT { left: lx - 4, top: ry, right: lx + list_w, bottom: ry + ROW - 2 }, active);
         }
-        SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+        SetTextColor(dc, cr(st.pal.dim));
         let mut rl = RECT { left: lx, top: ry + 1, right: lx + 50, bottom: ry + ROW };
         DrawTextW(dc, wide(&format!("{} {}", i + 1, f.label())).as_ptr(), -1, &mut rl, DT_SINGLELINE | DT_NOPREFIX);
-        SetTextColor(dc, WHITE);
+        SetTextColor(dc, cr(st.pal.text));
         let mut rv = RECT { left: lx + 54, top: ry + 1, right: lx + list_w, bottom: ry + ROW };
         DrawTextW(dc, wide(&pick::format(color, *f)).as_ptr(), -1, &mut rv, DT_SINGLELINE | DT_NOPREFIX);
     }
     DeleteObject(active);
     // feedback after a copy, or the hint
     let line = st.pick.copied.as_ref().map_or_else(|| format!("{sample}   {}", oxelis_i18n::t("ov.pick.hint")), |c| oxelis_i18n::tf("ov.pick.copied", &[&c]));
-    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    SetTextColor(dc, cr(st.pal.dim));
     let mut rh = RECT { left: lx, top: y + rows * ROW + 6, right: lx + list_w, bottom: y + h - 4 };
     DrawTextW(dc, wide(&line).as_ptr(), -1, &mut rh, DT_NOPREFIX | DT_WORDBREAK);
     SelectObject(dc, old);
@@ -2553,12 +2576,11 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
 unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     let Some((origin, items, rects, bw, bh)) = options_geometry(st) else { return };
     let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
-    FillRect(dc, &to_rect(bar), st.label_bg);
-    FrameRect(dc, &to_rect(bar), st.accent);
+    chrome_box(dc, st, bar);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (hover, active) = (CreateSolidBrush(HOVER), CreateSolidBrush(ACTIVE));
-    let swatch_frame = CreateSolidBrush(rgb(0xB8, 0xC2, 0xE0));
+    let (hover, active) = (CreateSolidBrush(cr(st.pal.hover)), CreateSolidBrush(cr(st.pal.active)));
+    let swatch_frame = CreateSolidBrush(cr(st.pal.dim));
     for (i, (it, r)) in items.iter().zip(&rects).enumerate() {
         let mut rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
         let on = match it.id {
@@ -2583,7 +2605,7 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
         } else if ed.hover_item == Some(1000 + i) {
             FillRect(dc, &rc, hover);
         }
-        SetTextColor(dc, WHITE);
+        SetTextColor(dc, cr(st.pal.text));
         match it.id {
             "color" => {
                 // the colour itself, in a frame
@@ -2620,8 +2642,8 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
                     "dash" if st.opts.dashed => "dash:dashed",
                     other => other,
                 };
-                let bg = if on { ACTIVE } else if ed.hover_item == Some(1000 + i) { HOVER } else { LABEL_BG };
-                if !draw_icon(dc, id, rc, WHITE, bg) {
+                let (fg, bg) = if on { (st.pal.on_active, st.pal.active) } else if ed.hover_item == Some(1000 + i) { (st.pal.text, st.pal.hover) } else { (st.pal.text, st.pal.bg) };
+                if !draw_icon(dc, id, rc, fg, bg) {
                     DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
             }
@@ -2670,8 +2692,7 @@ fn colorref(c: u32) -> u32 {
 /// The colour square, hue bar and ready-made colours; or a slider with a live preview.
 unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
     let frame = pop.frame();
-    FillRect(dc, &to_rect(frame), st.label_bg);
-    FrameRect(dc, &to_rect(frame), st.accent);
+    chrome_box(dc, st, frame);
     match &pop.kind {
         PopupKind::Color(l) => {
             let (hue, s, v) = st.opts.hsv;
@@ -2697,7 +2718,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             let t = layout.track;
             let (min, max, value) = if *which == "size" { size_spec(st) } else { (0.0, 1.0, st.opts.corner) };
             let knob = picker::slider_knob(t, value, min, max);
-            let groove = CreateSolidBrush(rgb(0x3A, 0x46, 0x78));
+            let groove = CreateSolidBrush(cr(st.pal.line));
             let mid = t.y + t.h / 2;
             FillRect(dc, &RECT { left: t.x, top: mid - 2, right: t.right(), bottom: mid + 2 }, groove);
             FillRect(dc, &RECT { left: t.x, top: mid - 2, right: knob, bottom: mid + 2 }, st.accent);
@@ -2708,7 +2729,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             let (pw, ph) = (layout.preview.w, layout.preview.h);
             let mut buf = vec![0u8; (pw * ph * 4) as usize];
             for px in buf.chunks_exact_mut(4) {
-                px.copy_from_slice(&[0x34, 0x1B, 0x14, 255]); // the panel colour, as BGRA
+                px.copy_from_slice(&[st.pal.bg as u8, (st.pal.bg >> 8) as u8, (st.pal.bg >> 16) as u8, 255]); // the panel colour, as BGRA
             }
             let mut surface = Surface { data: &mut buf, w: pw, h: ph };
             let a = if *which == "size" && matches!(st.tool, Some("text") | Some("number") | Some("eraser") | Some("local")) && st.opts.local != "marker" {
@@ -2741,7 +2762,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             // the value
             let old = SelectObject(dc, st.font);
             SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, WHITE);
+            SetTextColor(dc, cr(st.pal.text));
             let label = if *which == "size" { format!("{}", value as i32) } else { format!("{}%", (st.opts.corner * 100.0).round() as i32) };
             let mut lr = RECT { left: layout.frame.x, top: layout.preview.y, right: layout.frame.right() - 12, bottom: layout.preview.bottom() };
             DrawTextW(dc, wide(&label).as_ptr(), -1, &mut lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2914,13 +2935,12 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
         (st.height - ph - 10).max(10) // no room on either side: overlay the selection
     };
     let panel = Rect { x, y, w: pw, h: ph };
-    FillRect(dc, &to_rect(panel), st.label_bg);
-    FrameRect(dc, &to_rect(panel), st.accent);
+    chrome_box(dc, st, panel);
 
     let top = y + 8 + hint_h + 8;
     if st.grid && !body.is_empty() {
         // one cell per character (a CJK character spans two): the layout's own grid made visible
-        let gb = CreateSolidBrush(rgb(0x26, 0x31, 0x5A));
+        let gb = CreateSolidBrush(cr(st.pal.grid));
         let (gx, cols) = (x + 14, body_w / cell_w);
         for c in 0..=cols {
             let r = RECT { left: gx + c * cell_w, top, right: gx + c * cell_w + 1, bottom: top + body.len() as i32 * line_h };
@@ -2936,7 +2956,7 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     // stretches the engine was unsure about get a tinted cell background: amber for "check this",
     // red for "probably wrong"
     if st.source == Some(Source::Accurate) || !st.marks.is_empty() {
-        let (amber, red) = (CreateSolidBrush(rgb(0x5C, 0x46, 0x10)), CreateSolidBrush(rgb(0x6E, 0x22, 0x2A)));
+        let (amber, red) = (CreateSolidBrush(cr(st.pal.amber)), CreateSolidBrush(cr(st.pal.red)));
         for (i, _) in body.iter().enumerate() {
             let Some(marks) = st.marks.get(start + i) else { continue };
             for &(c0, c1, score) in marks {
@@ -2954,13 +2974,13 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     }
 
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    SetTextColor(dc, cr(st.pal.dim));
     let wh = wide(&hint);
     let mut hr = RECT { left: x + 14, top: y + 8, right: x + pw - 14, bottom: y + 8 + hint_h };
     DrawTextW(dc, wh.as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(dc, st.mono);
-    SetTextColor(dc, WHITE);
+    SetTextColor(dc, cr(st.pal.text));
     for (i, line) in body.iter().enumerate() {
         draw_grid_line(dc, line, (x + 14, top + i as i32 * line_h), (cell_w, line_h), (st.mono, st.cjk));
     }
@@ -3015,11 +3035,10 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) -> Option<Rect> 
         (original.x, (st.height - th - 10).max(10))
     };
     let panel = Rect { x, y, w: tw, h: th };
-    FillRect(dc, &to_rect(panel), st.label_bg);
-    FrameRect(dc, &to_rect(panel), st.accent);
+    chrome_box(dc, st, panel);
     let top = y + 8 + title_h + 8;
     if st.grid && !body.is_empty() {
-        let gb = CreateSolidBrush(rgb(0x26, 0x31, 0x5A));
+        let gb = CreateSolidBrush(cr(st.pal.grid));
         let (gx, cols) = (x + 14, body_w / cell_w);
         for c in 0..=cols {
             FillRect(dc, &RECT { left: gx + c * cell_w, top, right: gx + c * cell_w + 1, bottom: top + body.len() as i32 * line_h }, gb);
@@ -3031,12 +3050,12 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) -> Option<Rect> 
     }
     SetBkMode(dc, TRANSPARENT as i32);
     SelectObject(dc, st.font);
-    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    SetTextColor(dc, cr(st.pal.dim));
     let wt = wide(&title);
     let mut tr = RECT { left: x + 14, top: y + 8, right: x + tw - 14, bottom: y + 8 + title_h };
     DrawTextW(dc, wt.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, st.mono);
-    SetTextColor(dc, WHITE);
+    SetTextColor(dc, cr(st.pal.text));
     for (i, line) in body.iter().enumerate() {
         draw_grid_line(dc, line, (x + 14, top + i as i32 * line_h), (cell_w, line_h), (st.mono, st.cjk));
     }
@@ -3061,9 +3080,9 @@ unsafe fn measure_label(dc: HDC, st: &State, text: &str, max: (i32, i32)) -> (Ve
 
 unsafe fn paint_label(dc: HDC, st: &State, wtext: &[u16], x: i32, y: i32, lw: i32, lh: i32) {
     let old_font = SelectObject(dc, st.font);
-    FillRect(dc, &RECT { left: x, top: y, right: x + lw, bottom: y + lh }, st.label_bg);
+    chrome_box(dc, st, Rect { x, y, w: lw, h: lh });
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, WHITE);
+    SetTextColor(dc, cr(st.pal.text));
     let mut r = RECT { left: x + 10, top: y + 5, right: x + lw - 10, bottom: y + lh - 5 };
     DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, old_font);

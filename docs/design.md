@@ -1495,3 +1495,10 @@ Windows 上以上各项都需要重测（清单见 `docs/verification-checklist.
 - `icons.rs`：一套 24 单位网格的线性图标（线宽 1.75、圆头圆角、一个粗细），由标注用的同一个描边器（`raster`）绘制，4 倍超采样后平均，不用位图、不用字体，不占常驻内存；每次重绘时按需渲染 20 px 图标。
 - 主工具条 18 个按钮与第二行的形状/线型/局部/边框/虚实/圆角全部换成图标；插件自带的文字按钮保持原样。工具条因此不再出现英文文字被裁切。
 - 预览：`OXELIS_BAR_PREVIEW=out.png cargo test -p oxelis-worker toolbar_preview`，`OXELIS_ICON_SHEET=out.png cargo test -p oxelis-worker contact_sheet`。
+
+### 30.25 界面改版第 2 步：切角面板与明暗自适应
+
+- `chrome.rs`：两套配色（浅色“纸” #F1F3F6 / 线 #C7CED6，深色“墨” #1C2229 / 线 #2F3842）、唯一强调色 #6078FE（选中的工具、翻译主按钮、列表高亮），以及“左上和右下切角”的外框。工具条、第二行、弹窗、提示、快捷键卡片、取色面板、结果与译文面板、插件按钮全部走同一个 `chrome_box`。选区框与贴图仍是纯矩形。
+- 明暗跟随屏幕：截屏时对整张图取约 400 个点的平均亮度，亮 → 纸，暗 → 墨，每次截屏一次，没有计时器、没有常驻开销。插件主题的 `bar`/`accent` 覆盖面板底色/强调色。手动覆盖（浅/深/自动）放到第 4 步的设置里。
+- 快捷键列表按输入类型分组：按键 / 组合键 / 鼠标（取色时为“取色器”），标题行没有制表符。
+- 预览：`OXELIS_BAR_PREVIEW=out.png cargo test -p oxelis-worker toolbar_preview`。

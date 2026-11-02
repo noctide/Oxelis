@@ -327,7 +327,8 @@ mod tests {
                 let text = Catalog::parse(if code == "en" { include_str!("../locales/en.lang") } else { include_str!("../locales/zh-CN.lang") }).get(key).unwrap().to_string();
                 let rows: Vec<&str> = text.lines().collect();
                 assert!(rows.len() >= 4, "{key} {code}: {rows:?}");
-                assert!(rows.iter().all(|r| r.contains('\t')), "{key} {code}: {rows:?}");
+                // a row without a tab is a heading; the first row is always one
+                assert!(!rows[0].contains('\t') && rows.iter().filter(|r| r.contains('\t')).count() >= 3, "{key} {code}: {rows:?}");
             }
         }
     }

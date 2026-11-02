@@ -280,34 +280,45 @@ mod tests {
         std::fs::write(path, crate::png::encode_bgra(w as u32, h as u32, &sheet)).unwrap();
     }
 
-    /// The toolbar as it will look (OXELIS_BAR_PREVIEW=path.png): all buttons, hover, active, primary.
+    /// The toolbar as it will look (OXELIS_BAR_PREVIEW=path.png): dark and light, cut corners.
     #[test]
     fn toolbar_preview() {
         let Ok(path) = std::env::var("OXELIS_BAR_PREVIEW") else { return };
-        use crate::toolbar::{layout, items};
+        use crate::chrome::{cut_outline, DARK, LIGHT};
+        use crate::toolbar::{items, layout};
         let it = items();
         let (rects, bw, bh) = layout(&it);
-        let (w, h) = (bw + 16, bh + 16);
+        let (w, h) = (bw + 24, 2 * (bh + 24));
         let mut img = vec![0u8; (w * h * 4) as usize];
+        let px = |c: u32| [(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, 255];
         let fill = |img: &mut Vec<u8>, x0: i32, y0: i32, x1: i32, y1: i32, c: u32| {
             for y in y0..y1 {
                 for x in x0..x1 {
                     let o = ((y * w + x) * 4) as usize;
-                    img[o..o + 4].copy_from_slice(&[(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, 255]);
+                    img[o..o + 4].copy_from_slice(&px(c));
                 }
             }
         };
-        fill(&mut img, 0, 0, w, h, 0x7A8696);
-        fill(&mut img, 8, 8, 8 + bw, 8 + bh, 0x1C2229);
-        for (i, (item, r)) in it.iter().zip(&rects).enumerate() {
-            let bg = if item.primary { 0x6078FE } else if item.id == "shape" { 0x2F5BC4 } else if i == 2 { 0x2E3C6E } else { 0x1C2229 };
-            fill(&mut img, 8 + r.x, 8 + r.y, 8 + r.right(), 8 + r.bottom(), bg);
-            let icon = render(item.id, 20, 0xE8ECF2, bg).unwrap();
-            for y in 0..20 {
-                for x in 0..20 {
-                    let (px, py) = (8 + r.x + 6 + x, 8 + r.y + 6 + y);
-                    let (o, s) = (((py * w + px) * 4) as usize, ((y * 20 + x) * 4) as usize);
-                    img[o..o + 4].copy_from_slice(&icon[s..s + 4]);
+        for (row, (pal, ground)) in [(DARK, 0x2B3340u32), (LIGHT, 0xB9C2CE)].into_iter().enumerate() {
+            let oy = row as i32 * (bh + 24);
+            fill(&mut img, 0, oy, w, oy + bh + 24, ground);
+            let (ox, oy) = (12, oy + 12);
+            let outline: Vec<(f32, f32)> = cut_outline(ox, oy, ox + bw, oy + bh, 6).iter().map(|&(x, y)| (x as f32, y as f32)).collect();
+            {
+                let mut s = crate::raster::Surface { data: &mut img, w, h };
+                crate::raster::fill(&mut s, &outline, pal.bg);
+                crate::raster::stroke(&mut s, &outline, true, 1.0, pal.line, None);
+            }
+            for (i, (item, r)) in it.iter().zip(&rects).enumerate() {
+                let (fg, bg) = if item.primary || item.id == "shape" { (pal.on_active, pal.active) } else if i == 2 { (pal.text, pal.hover) } else if item.id == "undo" { (pal.dim, pal.bg) } else { (pal.text, pal.bg) };
+                fill(&mut img, ox + r.x, oy + r.y, ox + r.right(), oy + r.bottom(), bg);
+                let icon = render(item.id, 20, fg, bg).unwrap();
+                for y in 0..20 {
+                    for x in 0..20 {
+                        let (qx, qy) = (ox + r.x + 6 + x, oy + r.y + 6 + y);
+                        let (o, s2) = (((qy * w + qx) * 4) as usize, ((y * 20 + x) * 4) as usize);
+                        img[o..o + 4].copy_from_slice(&icon[s2..s2 + 4]);
+                    }
                 }
             }
         }
