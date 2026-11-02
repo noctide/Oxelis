@@ -2512,28 +2512,12 @@ unsafe fn draw_run(dc: HDC, text: &str, x: i32, y: i32, line_h: i32) {
 /// character is placed on its own, two cells wide, because the fallback font a CJK glyph comes from
 /// has no relation to the width of a Latin character and would shift everything after it.
 unsafe fn draw_grid_line(dc: HDC, line: &str, (x, y): (i32, i32), (cell_w, line_h): (i32, i32), (latin, cjk): (HFONT, HFONT)) {
-    let (mut col, mut run, mut run_col) = (0i32, String::new(), 0i32);
-    for ch in line.chars() {
-        if crate::ocr::is_cjk(ch) {
-            if !run.is_empty() {
-                draw_run(dc, &run, x + run_col * cell_w, y, line_h);
-                run.clear();
-            }
-            SelectObject(dc, cjk);
-            draw_run(dc, &ch.to_string(), x + col * cell_w, y, line_h);
-            SelectObject(dc, latin);
-            col += 2;
-        } else {
-            if run.is_empty() {
-                run_col = col;
-            }
-            run.push(ch);
-            col += 1;
-        }
+    // every piece sits at its own cell column; spaces are not drawn, so indentation cannot collapse
+    for run in crate::ocr::grid_runs(line) {
+        SelectObject(dc, if run.wide { cjk } else { latin });
+        draw_run(dc, &run.text, x + run.col * cell_w, y, line_h);
     }
-    if !run.is_empty() {
-        draw_run(dc, &run, x + run_col * cell_w, y, line_h);
-    }
+    SelectObject(dc, latin);
 }
 
 unsafe fn text_size(dc: HDC, text: &str) -> (i32, i32) {

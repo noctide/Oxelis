@@ -133,7 +133,7 @@ pub struct Engine {
     /// Timings of the most recent `recognize` call.
     pub last: Timings,
     // kept alive for as long as the sessions use it
-    _env: ort::environment::Environment,
+    _env: std::sync::Arc<ort::environment::Environment>,
     det: Session,
     rec: Session,
     /// More recognizer sessions on the same model, for running batches at the same time.
@@ -146,14 +146,10 @@ pub struct Engine {
 impl Engine {
     /// `ort_lib` is the path of the ONNX Runtime library (onnxruntime.dll / libonnxruntime.so).
     pub fn new(models: &ModelPaths, ort_lib: &Path, cfg: Config) -> Result<Self, Error> {
-        let env = ort::init_from(ort_lib)
-            .map_err(err("cannot load ONNX Runtime"))?
-            .with_name("oxelis")
-            .build()
-            .map_err(err("cannot start ONNX Runtime"))?;
+        let env = oxelis_ort::environment(ort_lib).map_err(Error)?;
         let load = |path: &Path, threads: usize| -> Result<Session, Error> {
             let ctx = |e: String| Error(format!("cannot load model {}: {e}", path.display()));
-            let mut builder = Session::builder(&env).map_err(|e| ctx(e.to_string()))?;
+            let mut builder = Session::builder(&*env).map_err(|e| ctx(e.to_string()))?;
             builder = builder.with_intra_threads(threads).map_err(|e| ctx(e.to_string()))?;
             // the input size changes with every image: planning memory for one fixed shape only costs time
             builder = builder.with_memory_pattern(false).map_err(|e| ctx(e.to_string()))?;

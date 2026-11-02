@@ -160,10 +160,12 @@ impl UiHost {
     pub fn click(&self, item_id: &str, ctx: &Context) -> Vec<(String, Request)> {
         let Some((_, Target::Button { plugin, id })) = self.targets.iter().find(|(k, _)| k == item_id) else { return Vec::new() };
         let p = &self.plugins[*plugin];
+        let mut out = Vec::new();
         if let Err(e) = p.set_context(&ctx.value()).and_then(|_| p.call("button", id, &ctx.args())) {
-            eprintln!("{e}");
+            out.push(self.failure(*plugin, &e));
         }
-        self.requests_of(*plugin)
+        out.extend(self.requests_of(*plugin));
+        out
     }
 
     /// The lines of a panel (empty and logged when the plugin fails).
@@ -192,7 +194,7 @@ impl UiHost {
                         cur = Some(new);
                     }
                 }
-                Err(e) => eprintln!("{e}"),
+                Err(e) => requests.push(self.failure(i, &e)),
             }
             requests.extend(self.requests_of(i));
         }
@@ -204,11 +206,20 @@ impl UiHost {
         let mut requests = Vec::new();
         for (i, p) in self.plugins.iter().enumerate() {
             if let Err(e) = p.set_context(&ctx.value()).and_then(|_| p.call("event", event, payload)) {
-                eprintln!("{e}");
+                requests.push(self.failure(i, &e));
             }
             requests.extend(self.requests_of(i));
         }
         requests
+    }
+
+    /// A plugin call failed: the user sees it as a notice (and it goes to the console), so a click
+    /// is never silent.
+    fn failure(&self, index: usize, error: &str) -> (String, Request) {
+        let p = &self.plugins[index];
+        eprintln!("{error}");
+        let short: String = error.lines().next().unwrap_or("").chars().take(160).collect();
+        (p.manifest.id.clone(), Request::Notify(format!("{}: {short}", p.manifest.name)))
     }
 
     /// What plugin `index` asked for, minus what it has no permission for.

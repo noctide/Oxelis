@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct Ort {
-    env: ort::environment::Environment,
+    env: std::sync::Arc<ort::environment::Environment>,
     sessions: Mutex<Vec<Session>>,
 }
 
 impl Ort {
     /// `lib` is `onnxruntime.dll` / `libonnxruntime.so`.
     pub fn new(lib: &Path) -> Result<Ort, String> {
-        let env = ort::init_from(lib).map_err(|e| format!("cannot load ONNX Runtime {}: {e}", lib.display()))?.with_name("oxelis-ml").build().map_err(|e| format!("cannot start ONNX Runtime: {e}"))?;
+        let env = oxelis_ort::environment(lib)?;
         Ok(Ort { env, sessions: Mutex::new(Vec::new()) })
     }
 }
@@ -105,7 +105,7 @@ fn from_ort(v: &DynValue) -> Result<Tensor, String> {
 impl Ml for Ort {
     fn load(&self, path: &Path) -> Result<ModelInfo, String> {
         let ctx = |e: String| format!("cannot load model {}: {e}", path.display());
-        let session = Session::builder(&self.env).map_err(|e| ctx(e.to_string()))?.commit_from_file(path).map_err(|e| ctx(e.to_string()))?;
+        let session = Session::builder(&*self.env).map_err(|e| ctx(e.to_string()))?.commit_from_file(path).map_err(|e| ctx(e.to_string()))?;
         let inputs = session.inputs().iter().map(|i| i.name().to_string()).collect();
         let outputs = session.outputs().iter().map(|o| o.name().to_string()).collect();
         let mut all = self.sessions.lock().map_err(|_| "poisoned")?;
@@ -161,6 +161,20 @@ mod tests {
         assert!(ort.run(i.id, &[("nope".into(), Tensor { dtype: "int64".into(), shape: vec![1], data: vec![1.0] })], &[]).is_err());
         assert!(ort.load(&data("missing.onnx")).is_err());
         assert!(ort.run(99, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn two_engines_in_one_process_share_the_environment() {
+        // the OCR engine and the plugin engine both start ONNX Runtime; the second used to fail with
+        // "only one environment is allowed per process"
+        let Some(lib) = lib() else { return };
+        let a = Ort::new(&lib).unwrap();
+        let b = Ort::new(&lib).unwrap();
+        let ma = a.load(&data("double_f32.onnx")).unwrap();
+        let mb = b.load(&data("double_i64.onnx")).unwrap();
+        let x = |d: &str, v: f64| [("x".to_string(), Tensor { dtype: d.into(), shape: vec![1], data: vec![v] })];
+        assert_eq!(a.run(ma.id, &x("float32", 2.0), &[]).unwrap()[0].1.data, vec![4.0]);
+        assert_eq!(b.run(mb.id, &x("int64", 5.0), &[]).unwrap()[0].1.data, vec![10.0]);
     }
 
     #[test]

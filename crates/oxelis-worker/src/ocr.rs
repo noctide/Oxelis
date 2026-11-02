@@ -37,6 +37,49 @@ pub const ICON: char = '\u{25A2}';
 
 /// The line as it is displayed or copied: the icon placeholder either shown or blanked out
 /// (two spaces, so every other character stays in its column).
+/// One piece of a grid line to draw: where it starts (in cells) and what it is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GridRun {
+    pub col: i32,
+    pub text: String,
+    /// A wide character (two cells), drawn with the CJK font.
+    pub wide: bool,
+}
+
+/// Cuts a grid line into pieces that are each positioned by their own cell column: words (runs of
+/// narrow characters without spaces) and single wide characters. Spaces are not drawn at all, so
+/// indentation and gaps are exact whatever the font does with a space (a line that starts with eight
+/// spaces and one that starts with four must differ by four cells).
+pub fn grid_runs(line: &str) -> Vec<GridRun> {
+    let mut out: Vec<GridRun> = Vec::new();
+    let mut col = 0i32;
+    let mut word: Option<(i32, String)> = None;
+    for ch in line.chars() {
+        if is_cjk(ch) {
+            if let Some((c, t)) = word.take() {
+                out.push(GridRun { col: c, text: t, wide: false });
+            }
+            out.push(GridRun { col, text: ch.to_string(), wide: true });
+            col += 2;
+        } else if ch == ' ' || ch == '\t' {
+            if let Some((c, t)) = word.take() {
+                out.push(GridRun { col: c, text: t, wide: false });
+            }
+            col += 1;
+        } else {
+            match word.as_mut() {
+                Some((_, t)) => t.push(ch),
+                None => word = Some((col, ch.to_string())),
+            }
+            col += 1;
+        }
+    }
+    if let Some((c, t)) = word {
+        out.push(GridRun { col: c, text: t, wide: false });
+    }
+    out
+}
+
 pub fn show_icons(line: &str, show: bool) -> String {
     if show {
         line.to_string()
@@ -820,6 +863,20 @@ mod tests {
         let out = layout(&w, LayoutMode::Lines);
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(out[0].find("second").unwrap() < out[0].find("Cast").unwrap(), "{out:?}");
+    }
+
+    #[test]
+    fn grid_runs_keep_the_indentation_and_never_draw_spaces() {
+        let r = grid_runs("        device.Resize(w, h);");
+        assert_eq!(r.iter().map(|g| (g.col, g.text.as_str())).collect::<Vec<_>>(), vec![(8, "device.Resize(w,"), (25, "h);")]);
+        let four = grid_runs("    return;");
+        assert_eq!(four[0].col, 4, "four spaces are four cells, eight are eight");
+        let mixed = grid_runs("a 释放b  c");
+        assert_eq!(mixed.iter().map(|g| (g.col, g.text.as_str(), g.wide)).collect::<Vec<_>>(), vec![(0, "a", false), (2, "释", true), (4, "放", true), (6, "b", false), (9, "c", false)]);
+        assert!(grid_runs("   ").is_empty() && grid_runs("").is_empty());
+        // the columns agree with the cell count of the whole line
+        let line = "  x 你好  y";
+        assert_eq!(grid_runs(line).last().map(|g| g.col + 1), Some(cells(line) as i32));
     }
 
     #[test]
