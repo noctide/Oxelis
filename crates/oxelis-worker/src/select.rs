@@ -27,6 +27,34 @@ impl Rect {
     }
 }
 
+/// Where to put a `w x h` panel beside `cursor`: the first of right-below, left-below, right-above,
+/// left-above that is on the screen and touches none of `avoid` (the toolbars); when none is free,
+/// the one that covers the least of them. `gap` is the distance from the cursor.
+pub fn place_beside(cursor: (i32, i32), w: i32, h: i32, gap: i32, screen: (i32, i32), avoid: &[Rect]) -> (i32, i32) {
+    let overlap = |r: &Rect| -> i64 {
+        avoid
+            .iter()
+            .map(|a| {
+                let (x0, y0, x1, y1) = (r.x.max(a.x), r.y.max(a.y), r.right().min(a.right()), r.bottom().min(a.bottom()));
+                if x1 > x0 && y1 > y0 { (x1 - x0) as i64 * (y1 - y0) as i64 } else { 0 }
+            })
+            .sum()
+    };
+    let (cx, cy) = cursor;
+    let candidates = [(cx + gap, cy + gap), (cx - gap - w, cy + gap), (cx + gap, cy - gap - h), (cx - gap - w, cy - gap - h)];
+    let on_screen = |p: &(i32, i32)| p.0 >= 0 && p.1 >= 0 && p.0 + w <= screen.0 && p.1 + h <= screen.1;
+    let rect = |p: &(i32, i32)| Rect { x: p.0, y: p.1, w, h };
+    if let Some(p) = candidates.iter().find(|p| on_screen(p) && overlap(&rect(p)) == 0) {
+        return *p;
+    }
+    // none is free: clamp each to the screen and take the one that hides the least
+    candidates
+        .iter()
+        .map(|p| ((p.0.clamp(0, (screen.0 - w).max(0))), (p.1.clamp(0, (screen.1 - h).max(0)))))
+        .min_by_key(|p| overlap(&rect(p)))
+        .unwrap_or((0, 0))
+}
+
 /// Rectangle spanned by two corner points, whichever direction the user dragged.
 pub fn normalize(a: (i32, i32), b: (i32, i32)) -> Rect {
     Rect { x: a.0.min(b.0), y: a.1.min(b.1), w: (a.0 - b.0).abs(), h: (a.1 - b.1).abs() }
@@ -141,6 +169,26 @@ pub fn arms_rect(cursor: (i32, i32)) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picker_panel_goes_where_there_is_room_and_no_toolbar() {
+        let screen = (1920, 1080);
+        let bar = Rect { x: 100, y: 500, w: 600, h: 44 };
+        // plain room: to the right and below
+        assert_eq!(place_beside((1000, 300), 400, 200, 24, screen, &[bar]), (1024, 324));
+        // near the right edge: to the left
+        assert_eq!(place_beside((1800, 300), 400, 200, 24, screen, &[bar]), (1800 - 24 - 400, 324));
+        // near the bottom: above
+        assert_eq!(place_beside((1000, 1000), 400, 200, 24, screen, &[bar]), (1024, 1000 - 24 - 200));
+        // the right-below spot would cover the toolbar: it takes another one
+        let p = place_beside((250, 400), 400, 200, 24, screen, &[bar]);
+        let r = Rect { x: p.0, y: p.1, w: 400, h: 200 };
+        assert!(r.bottom() <= bar.y || r.y >= bar.bottom() || r.right() <= bar.x || r.x >= bar.right(), "{p:?} covers the bar");
+        // no free place at all: still on the screen
+        let wide = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let p = place_beside((960, 540), 400, 200, 24, screen, &[wide]);
+        assert!(p.0 >= 0 && p.1 >= 0 && p.0 + 400 <= 1920 && p.1 + 200 <= 1080);
+    }
 
     #[test]
     fn normalize_handles_every_drag_direction() {

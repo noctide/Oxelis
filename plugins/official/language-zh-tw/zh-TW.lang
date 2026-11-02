@@ -67,6 +67,7 @@ ov.notice.copied = 已複製到剪貼簿
 ov.pick.sample1 = 1 畫素
 ov.pick.sample3 = 3×3 平均
 ov.pick.sample5 = 5×5 平均
+ov.pick.hint = 點擊或按 1–6 複製對應格式；Shift 切換點擊時複製的格式
 ov.pick.copied = 已複製 {0}
 ov.text_sample = Aa 文字
 ov.panel.recognizing = 辨識中…

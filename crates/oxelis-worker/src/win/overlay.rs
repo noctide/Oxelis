@@ -27,7 +27,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
-    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
     SRCCOPY, SetDIBitsToDevice, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -1240,6 +1240,21 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
         }
         // the colour picker: Shift changes the format, the arrow keys move by one pixel
         let picking = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.tool == Some("pick") && st.phase == Phase::Editing));
+        // 1 to 6: copy the colour under the cursor in that format
+        if picking && (0x31..=0x36).contains(&key) {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.pick.format = pick::Format::ALL[(key - 0x31) as usize];
+                    let all = std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize);
+                    let color = pick::sample(all, st.width, st.height, st.cursor.0, st.cursor.1, st.pick.sample);
+                    let text = pick::format(color, st.pick.format);
+                    st.pick.copied = Some(text.clone());
+                    clip::copy_text(hwnd, &text);
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
         if picking && (key == VK_SHIFT || matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)) {
             if key == VK_SHIFT {
                 STATE.with(|s| {
@@ -2224,6 +2239,7 @@ unsafe fn draw_extras(dc: HDC, st: &State, ed: &Editing) {
 unsafe fn draw_loupe(dc: HDC, st: &State) {
     const CELLS: i32 = 11;
     const CELL: i32 = 12;
+    const ROW: i32 = 22;
     let (cx, cy) = st.cursor;
     if cx < 0 || cy < 0 || cx >= st.width || cy >= st.height {
         return;
@@ -2231,33 +2247,62 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
     let all = std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize);
     let color = pick::sample(all, st.width, st.height, cx, cy, st.pick.sample);
     let side = CELLS * CELL;
-    // beside the cursor, on the side where there is room
-    let x = if cx + 24 + side + 4 > st.width { cx - 24 - side } else { cx + 24 };
-    let y = if cy + 24 + side + 56 > st.height { (cy - 24 - side - 56).max(0) } else { cy + 24 };
-    let frame = Rect { x: x - 3, y: y - 3, w: side + 6, h: side + 6 + 56 };
+    // the loupe on the left, every format of the colour on the right, one per row
+    let rows = pick::Format::ALL.len() as i32;
+    let list_w = 262;
+    let (w, h) = (side + 14 + list_w + 12, (side + 6 + 44).max(rows * ROW + 12 + 46));
+    // beside the cursor, away from the toolbars
+    let mut avoid = Vec::new();
+    if let Some(ed) = &st.editing {
+        let (o, _, bw, bh) = bar_geometry(ed, st.width, st.height);
+        avoid.push(Rect { x: o.0, y: o.1, w: bw, h: bh }.inflate(4));
+        if let Some((o2, _, _, w2, h2)) = options_geometry(st) {
+            avoid.push(Rect { x: o2.0, y: o2.1, w: w2, h: h2 }.inflate(4));
+        }
+    }
+    let (px, py) = select::place_beside((cx, cy), w + 6, h + 6, 22, (st.width, st.height), &avoid);
+    let (x, y) = (px + 3, py + 3);
+    let frame = Rect { x: x - 3, y: y - 3, w: w + 6, h: h + 6 };
     FillRect(dc, &to_rect(frame), st.label_bg);
     FrameRect(dc, &to_rect(frame), st.accent);
     blit(dc, x, y, side, side, &pick::loupe(all, st.width, st.height, cx, cy, CELLS, CELL));
-    // the colour: a swatch and its text
-    let swatch = RECT { left: x, top: y + side + 6, right: x + 44, bottom: y + side + 50 };
+    // under the loupe: the colour itself and where it was taken
     let b = CreateSolidBrush(colorref(color));
+    let swatch = RECT { left: x, top: y + side + 6, right: x + side, bottom: y + side + 30 };
     FillRect(dc, &swatch, b);
     FrameRect(dc, &swatch, st.white);
     DeleteObject(b);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, WHITE);
     let sample = match st.pick.sample {
         pick::Sample::One => oxelis_i18n::t("ov.pick.sample1"),
         pick::Sample::Avg3 => oxelis_i18n::t("ov.pick.sample3"),
         pick::Sample::Avg5 => oxelis_i18n::t("ov.pick.sample5"),
     };
-    let line1 = st.pick.copied.as_ref().map_or_else(|| pick::format(color, st.pick.format), |c| oxelis_i18n::tf("ov.pick.copied", &[&c]));
-    let mut r1 = RECT { left: x + 52, top: y + side + 6, right: x + side, bottom: y + side + 28 };
-    DrawTextW(dc, wide(&line1).as_ptr(), -1, &mut r1, DT_SINGLELINE | DT_NOPREFIX);
-    let mut r2 = RECT { left: x + 52, top: y + side + 28, right: x + side, bottom: y + side + 50 };
     SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    let mut r2 = RECT { left: x, top: y + side + 32, right: x + side, bottom: y + side + 52 };
     DrawTextW(dc, wide(&format!("({cx}, {cy})  {sample}")).as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_NOPREFIX);
+    // the formats: the one a click copies has a bar in front of it; the keys 1 to 6 copy a given one
+    let lx = x + side + 14;
+    let active = CreateSolidBrush(rgb(0x2F, 0x5B, 0xC4));
+    for (i, f) in pick::Format::ALL.iter().enumerate() {
+        let ry = y + i as i32 * ROW;
+        if *f == st.pick.format {
+            FillRect(dc, &RECT { left: lx - 4, top: ry, right: lx + list_w, bottom: ry + ROW - 2 }, active);
+        }
+        SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+        let mut rl = RECT { left: lx, top: ry + 1, right: lx + 50, bottom: ry + ROW };
+        DrawTextW(dc, wide(&format!("{} {}", i + 1, f.label())).as_ptr(), -1, &mut rl, DT_SINGLELINE | DT_NOPREFIX);
+        SetTextColor(dc, WHITE);
+        let mut rv = RECT { left: lx + 54, top: ry + 1, right: lx + list_w, bottom: ry + ROW };
+        DrawTextW(dc, wide(&pick::format(color, *f)).as_ptr(), -1, &mut rv, DT_SINGLELINE | DT_NOPREFIX);
+    }
+    DeleteObject(active);
+    // feedback after a copy, or the hint
+    let line = st.pick.copied.as_ref().map_or_else(|| oxelis_i18n::t("ov.pick.hint"), |c| oxelis_i18n::tf("ov.pick.copied", &[&c]));
+    SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
+    let mut rh = RECT { left: lx, top: y + rows * ROW + 6, right: lx + list_w, bottom: y + h - 4 };
+    DrawTextW(dc, wide(&line).as_ptr(), -1, &mut rh, DT_NOPREFIX | DT_WORDBREAK);
     SelectObject(dc, old);
 }
 
@@ -2306,12 +2351,7 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
             }
             "pick:format" | "pick:sample" => {
                 let text = if it.id == "pick:format" {
-                    match st.pick.format {
-                        pick::Format::Hex => "HEX",
-                        pick::Format::Rgb => "RGB",
-                        pick::Format::Hsl => "HSL",
-                        pick::Format::Hsv => "HSV",
-                    }
+                    st.pick.format.label()
                 } else {
                     match st.pick.sample {
                         pick::Sample::One => "1px",

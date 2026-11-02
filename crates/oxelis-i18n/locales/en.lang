@@ -67,6 +67,7 @@ ov.notice.copied = Copied to the clipboard
 ov.pick.sample1 = 1 pixel
 ov.pick.sample3 = 3×3 average
 ov.pick.sample5 = 5×5 average
+ov.pick.hint = Click or 1–6 copies a format; Shift changes the one a click copies
 ov.pick.copied = Copied {0}
 ov.text_sample = Aa Text
 ov.panel.recognizing = Recognizing…
