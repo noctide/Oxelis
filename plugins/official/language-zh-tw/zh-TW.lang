@@ -50,6 +50,7 @@ opt.pick_sample = 取樣：1 個畫素 / 3×3 平均 / 5×5 平均
 opt.dash = 實線 / 虛線
 opt.width = 粗細（在畫面上滾輪也能調）
 ov.select_hint = 拖動滑鼠選擇區域   ·   Esc 或右鍵取消
+ov.bar_hidden = 工具列已隱藏，按 Tab（或 H）再顯示
 ov.notice.accurate_failed = 精準辨識失敗，保留了快速結果
 ov.notice.accurate_updated = 已更新為精準結果
 ov.notice.translation_ready = 譯文已生成

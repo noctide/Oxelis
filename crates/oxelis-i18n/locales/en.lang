@@ -50,6 +50,7 @@ opt.pick_sample = Sampling: 1 pixel / 3×3 average / 5×5 average
 opt.dash = Solid / dashed
 opt.width = Width (the mouse wheel also adjusts it)
 ov.select_hint = Drag to select a region   ·   Esc or right-click to cancel
+ov.bar_hidden = Toolbars hidden. Press Tab (or H) to show them again
 ov.notice.accurate_failed = Accurate recognition failed; the quick result is kept
 ov.notice.accurate_updated = Updated to the accurate result
 ov.notice.translation_ready = Translation ready

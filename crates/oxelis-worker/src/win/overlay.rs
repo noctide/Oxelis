@@ -193,6 +193,8 @@ struct Editing {
     /// The toolbar button the mouse went down on (it acts when the mouse comes up on it too).
     pressed: Option<usize>,
     items: Vec<toolbar::Item>,
+    /// The toolbars are hidden (Tab): only the selection and its handles stay.
+    hidden: bool,
 }
 
 const ACCENT: u32 = rgb(0x4C, 0x8D, 0xFF);
@@ -765,6 +767,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 drag: None,
                                 hover_handle: None,
                                 hover_item: None,
+                                hidden: false,
                                 pressed: None,
                                 items,
                             });
@@ -1278,6 +1281,19 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
         }
         if key == VK_ESCAPE {
             cancel(hwnd);
+        } else if (key == VK_TAB || key == b'H' as u16) && !ctrl && editing() {
+            // one key hides the toolbars (to see and work on the whole picture) and brings them back
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    let now = st.editing.as_ref().is_some_and(|e| !e.hidden);
+                    if let Some(ed) = st.editing.as_mut() {
+                        ed.hidden = now;
+                    }
+                    st.popup = None;
+                    st.plugin_notice = now.then(|| oxelis_i18n::t("ov.bar_hidden"));
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
         } else if key == VK_TAB {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
@@ -1478,6 +1494,9 @@ type OptionsRow = ((i32, i32), Vec<toolbar::Item>, Vec<Rect>, i32, i32);
 /// The second row (options of the active tool), under the first bar or above it.
 fn options_geometry(st: &State) -> Option<OptionsRow> {
     let ed = st.editing.as_ref()?;
+    if ed.hidden {
+        return None;
+    }
     let tool = st.tool?;
     let sub = match tool {
         "shape" if !st.opts.free && st.opts.shape == ShapeKind::Rect => "rect",
@@ -1764,12 +1783,19 @@ unsafe fn draw_content(dc: HDC, st: &State, r: Rect) {
 
 /// Toolbar position and button rectangles (relative to the bar) for the selection being edited.
 fn bar_geometry(ed: &Editing, width: i32, height: i32) -> ((i32, i32), Vec<Rect>, i32, i32) {
+    if ed.hidden {
+        // nothing to hit and nothing to draw: no buttons, a bar of no size far off the screen
+        return ((-100_000, -100_000), Vec::new(), 0, 0);
+    }
     let (rects, w, h) = toolbar::layout(&ed.items);
     (toolbar::place(ed.rect, w, h, width, height), rects, w, h)
 }
 
 /// Everything painted for the selection being edited: handles, size label, toolbar, tooltip.
 fn edit_area(ed: &Editing, width: i32, height: i32) -> Rect {
+    if ed.hidden {
+        return handles::paint_area(ed.rect).union(&select::dirty_rect(ed.rect, width));
+    }
     let (origin, _, w, h) = bar_geometry(ed, width, height);
     // the bar with room for its tooltip above or below it
     let bar = Rect { x: origin.0 - 4, y: origin.1 - 56, w: w + 8, h: h + 8 + 112 };
@@ -2163,6 +2189,9 @@ const DISABLED: u32 = rgb(0x6A, 0x72, 0x8C);
 
 /// The toolbar: five groups of buttons, a tooltip for the one under the mouse.
 unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
+    if ed.hidden {
+        return;
+    }
     let (origin, rects, bw, bh) = bar_geometry(ed, st.width, st.height);
     let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
     FillRect(dc, &to_rect(bar), st.label_bg);
@@ -2558,7 +2587,7 @@ unsafe fn paint(hwnd: HWND) {
                         draw_handles(mem, st, ed);
                         draw_toolbar(mem, st, ed);
                         let (origin, _, _, bar_h) = bar_geometry(ed, st.width, st.height);
-                        let below = origin.1 + bar_h + options_geometry(st).map_or(0, |o| o.4 + 2);
+                        let below = if ed.hidden { ed.rect.bottom() } else { origin.1 + bar_h + options_geometry(st).map_or(0, |o| o.4 + 2) };
                         st.panel_rects.borrow_mut().clear();
                         draw_plugin_panels(mem, st, ed.rect, below);
                     }

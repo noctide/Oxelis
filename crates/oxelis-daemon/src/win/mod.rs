@@ -95,6 +95,27 @@ unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
     None
 }
 
+/// A daemon that is already running (an older build that was never quit) would keep the hotkey and
+/// start its own, older, worker, so the new files would never be used. The newest daemon wins: the
+/// old one is asked to close, and the new one waits (up to three seconds) until it is gone.
+unsafe fn replace_running_daemon(class: &[u16]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    let mut asked = false;
+    for _ in 0..30 {
+        let old = FindWindowW(class.as_ptr(), null());
+        if old.is_null() {
+            return;
+        }
+        if !asked {
+            eprintln!("note: another oxelis-daemon is running; asking it to quit so that this build takes over");
+            PostMessageW(old, WM_CLOSE, 0, 0);
+            asked = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("note: the other oxelis-daemon did not quit; end it in the task manager");
+}
+
 pub fn run() -> i32 {
     unsafe {
         // Physical pixels everywhere, so frame coordinates match what is really on screen.
@@ -102,6 +123,7 @@ pub fn run() -> i32 {
 
         let hinst = GetModuleHandleW(null());
         let class_name = wide("OxelisDaemonWindow");
+        replace_running_daemon(&class_name);
         let mut wc: WNDCLASSW = zeroed();
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinst;
@@ -337,8 +359,8 @@ unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION); // placeholder until the real icon exists
     let tip = match registered_hotkey() {
-        Some(spec) => format!("Oxelis  ({spec})"),
-        None => "Oxelis  (no hotkey)".to_string(),
+        Some(spec) => format!("Oxelis {}  ({spec})", env!("OXELIS_BUILD")),
+        None => format!("Oxelis {}  (no hotkey)", env!("OXELIS_BUILD")),
     };
     fill(&mut nid.szTip, &tip);
     nid

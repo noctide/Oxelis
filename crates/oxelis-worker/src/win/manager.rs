@@ -74,6 +74,11 @@ thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
 
+/// The window title, with the build that is running.
+fn window_title() -> String {
+    format!("{}  [{}]", oxelis_i18n::t("mgr.title"), env!("OXELIS_BUILD"))
+}
+
 fn trust_label(t: Trust) -> String {
     oxelis_i18n::t(match t {
         Trust::Official => "mgr.trust.official",
@@ -284,7 +289,7 @@ unsafe fn set_busy(busy: bool) {
 }
 
 unsafe fn index_arrived(parent: HWND, result: Result<Vec<Entry>, String>) {
-    set_text(parent, &oxelis_i18n::t("mgr.title"));
+    set_text(parent, &window_title());
     set_busy(false);
     match result {
         Ok(entries) => WINDOW.with(|w| {
@@ -301,7 +306,7 @@ unsafe fn index_arrived(parent: HWND, result: Result<Vec<Entry>, String>) {
 }
 
 unsafe fn install_arrived(parent: HWND, entry: Entry, outcome: Result<(), String>) {
-    set_text(parent, &oxelis_i18n::t("mgr.title"));
+    set_text(parent, &window_title());
     set_busy(false);
     match outcome {
         Ok(()) => WINDOW.with(|w| {
@@ -581,7 +586,7 @@ pub fn run() -> Result<(), String> {
         let main = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide(&oxelis_i18n::t("mgr.title")).as_ptr(),
+            wide(&window_title()).as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
