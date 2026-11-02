@@ -274,7 +274,6 @@ struct State {
     typing: Option<Typing>,
     pick: PickState,
     /// The eraser is down.
-    erasing: bool,
     /// Guide lines to draw while a shape is dragged.
     guides: Vec<snap::Guide>,
     /// Translate as soon as the recognition is done (the translate button of the toolbar).
@@ -435,7 +434,6 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             grab: None,
             typing: None,
             pick: PickState { format: pick::Format::Hex, sample: pick::Sample::One, copied: None },
-            erasing: false,
             guides: Vec::new(),
             translate_after_ocr: false,
             panel_rects: std::cell::RefCell::new(Vec::new()),
@@ -834,17 +832,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         Some("text") => {
                             // a click puts the text where it is clicked; what was typed before is kept
                             commit_typing(st);
-                            st.typing = Some(Typing { at, text: String::new(), high: None });
+                            // the click is where the caret stands: the left edge of the text at the click,
+                            // the middle of the first line at the click's height (the mask has a 2 px margin)
+                            let line_h = (textmask::render("Ag", st.opts.text_px as i32, false).h - 4) as f32;
+                            st.typing = Some(Typing { at: (at.0 - 2.0, at.1 - 2.0 - line_h / 2.0), text: String::new(), high: None });
                             return false;
                         }
                         Some("number") => {
                             add_number(st, at);
                             return false;
-                        }
-                        Some("eraser") => {
-                            st.erasing = true;
-                            let r = st.opts.erase_r;
-                            st.doc.erase_at(at, r, true);
                         }
                         Some("pick") => {
                             let color = {
@@ -900,19 +896,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     popup_drag(st, p);
                     return vec![Rect { x: 0, y: 0, w, h }];
                 }
-                // the eraser rubs out what it passes
-                if st.erasing {
-                    let r = st.opts.erase_r;
-                    let rect = st.editing.as_ref().map(|e| e.rect).unwrap_or(Rect { x: 0, y: 0, w, h });
-                    st.doc.erase_at((p.0 as f32, p.1 as f32), r, false);
-                    st.cursor = p;
-                    return vec![rect.inflate(r as i32 + 4)];
+                if st.tool == Some("eraser") {
+                    st.cursor = p; // the ring follows the mouse while the stroke grows
                 }
                 // drawing: the stroke grows with the mouse
                 if st.draft.is_some() {
                     let rect = st.editing.as_ref().map(|e| e.rect).unwrap_or(Rect { x: 0, y: 0, w, h });
                     let q = (p.0.clamp(rect.x, rect.right() - 1) as f32, p.1.clamp(rect.y, rect.bottom() - 1) as f32);
-                    let freehand = st.tool == Some("pen") || (st.tool == Some("shape") && st.opts.free) || (st.tool == Some("local") && st.opts.local == "marker");
+                    let freehand = st.tool == Some("pen") || st.tool == Some("eraser") || (st.tool == Some("shape") && st.opts.free) || (st.tool == Some("local") && st.opts.local == "marker");
                     let (xs, ys) = snap_targets(st);
                     let (q, guides) = if freehand || st.tool == Some("local") && st.opts.local == "lens" { (q, Vec::new()) } else { snap::snap(q, &xs, &ys, 6.0) };
                     st.guides = guides;
@@ -979,10 +970,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let st = b.as_mut()?;
                 let (w, h) = (st.width, st.height);
                 if st.grab.take().is_some() {
-                    return None;
-                }
-                if st.erasing {
-                    st.erasing = false;
                     return None;
                 }
                 // a stroke is finished: it becomes an annotation
@@ -1658,6 +1645,7 @@ fn draft_annotation(st: &State) -> Option<Annotation> {
         "shape" => plain(Kind::Shape(o.shape, first, last, if o.shape == ShapeKind::Rect { o.corner } else { 0.0 })),
         "line" => plain(Kind::Line { a: first, b: last, heads: o.heads }),
         "pen" => plain(Kind::Pen(pts.clone())),
+        "eraser" => Annotation { kind: Kind::Erase(pts.clone()), color: 0, width: o.erase_r * 2.0, dashed: false },
         "local" => match o.local {
             "mosaic" => plain(Kind::Mosaic { a: first, b: last, block: o.block as i32 }),
             "focus" => plain(Kind::Focus { a: first, b: last }),
@@ -1676,7 +1664,8 @@ fn commit_draft(st: &mut State) {
     let long_enough = st.draft.as_ref().is_some_and(|pts| {
         let (a, b) = (pts[0], *pts.last().unwrap_or(&pts[0]));
         (a.0 - b.0).abs() + (a.1 - b.1).abs() >= 3.0
-    }) || (st.tool == Some("local") && st.opts.local == "lens");
+    }) || (st.tool == Some("local") && st.opts.local == "lens")
+        || st.tool == Some("eraser"); // a click with the eraser is a dot
     if long_enough {
         if let Some(a) = draft_annotation(st) {
             st.doc.add(a);
@@ -1713,7 +1702,7 @@ fn add_number(st: &mut State, p: (f32, f32)) {
 
 /// Where a dragged corner may snap to: the edges and middles of the selection and of what is drawn.
 fn snap_targets(st: &State) -> (Vec<f32>, Vec<f32>) {
-    let mut boxes: Vec<(f32, f32, f32, f32)> = st.doc.items().iter().map(annot::bbox).collect();
+    let mut boxes: Vec<(f32, f32, f32, f32)> = st.doc.items().iter().filter(|a| !matches!(a.kind, Kind::Erase(_))).map(annot::bbox).collect();
     if let Some(ed) = &st.editing {
         boxes.push((ed.rect.x as f32, ed.rect.y as f32, ed.rect.right() as f32, ed.rect.bottom() as f32));
     }
@@ -1726,13 +1715,8 @@ fn compose(st: &State, r: Rect) -> Vec<u8> {
     let all = unsafe { std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize) };
     let mut buf = select::crop(all, st.width as usize * 4, r);
     let mut surface = Surface { data: &mut buf, w: r.w, h: r.h };
-    annot::draw_all(&mut surface, st.doc.items(), (r.x, r.y));
-    if let Some(a) = draft_annotation(st) {
-        annot::draw(&mut surface, &a, (r.x, r.y));
-    }
-    if let Some(a) = typing_annotation(st) {
-        annot::draw(&mut surface, &a, (r.x, r.y));
-    }
+    let extra: Vec<Annotation> = draft_annotation(st).into_iter().chain(typing_annotation(st)).collect();
+    annot::render(&mut surface, st.doc.items(), &extra, (r.x, r.y));
     buf
 }
 
