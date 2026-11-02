@@ -502,6 +502,9 @@ unsafe fn show(header: &FrameHeader, spawned_ms: u64) -> Outcome {
     if hwnd.is_null() {
         return Outcome::Failed("CreateWindowExW failed".into());
     }
+    // letters are shortcuts here (R, T, Y, I, G...): an input method must not take them. It is given
+    // back only while text is being typed (see `ime_follow`).
+    ime_off(hwnd);
     let mut pt = POINT { x: 0, y: 0 };
     if GetCursorPos(&mut pt) != 0 {
         STATE.with(|s| {
@@ -552,6 +555,32 @@ fn result_phase() -> bool {
 
 fn inside(r: Rect, p: (i32, i32)) -> bool {
     p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom()
+}
+
+thread_local! {
+    /// The window's own input-method context while it is taken away, and whether it is attached now.
+    static IME: Cell<(isize, isize, bool)> = const { Cell::new((0, 0, true)) };
+}
+
+/// Takes the input method away from the window, so that R, T, Y... reach it as plain keys.
+unsafe fn ime_off(hwnd: HWND) {
+    use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
+    let old = ImmAssociateContext(hwnd, null_mut());
+    if !old.is_null() {
+        IME.with(|c| c.set((hwnd as isize, old as isize, false)));
+    }
+}
+
+/// Attaches the input method while text is typed and takes it away again afterwards.
+unsafe fn ime_follow(typing: bool) {
+    use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
+    IME.with(|c| {
+        let (hwnd, himc, attached) = c.get();
+        if himc != 0 && attached != typing {
+            ImmAssociateContext(hwnd as HWND, if typing { himc as _ } else { null_mut() });
+            c.set((hwnd, himc, typing));
+        }
+    });
 }
 
 /// Back to choosing a region on the same frozen picture: whatever was recognized or translated
@@ -2063,11 +2092,39 @@ unsafe fn draw_plugin_panels(dc: HDC, st: &State, sel: Rect, below: i32) {
     }
 }
 
-/// `%USERPROFILE%\Pictures\Oxelis\Oxelis_YYYYMMDD_HHMMSS.png`
+/// The user's Pictures folder: asked of Windows (so a redirected folder is respected), with
+/// `%USERPROFILE%\Pictures` as the fallback.
+fn pictures_dir() -> Result<std::path::PathBuf, String> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath};
+    // SAFETY: the returned string is owned by the shell until CoTaskMemFree; it is copied first
+    let known = unsafe {
+        let mut raw: *mut u16 = null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Pictures, 0, null_mut(), &mut raw);
+        let path = if hr >= 0 && !raw.is_null() {
+            let mut n = 0;
+            while *raw.add(n) != 0 {
+                n += 1;
+            }
+            Some(std::path::PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(raw, n))))
+        } else {
+            None
+        };
+        if !raw.is_null() {
+            CoTaskMemFree(raw as _);
+        }
+        path
+    };
+    known.filter(|p| !p.as_os_str().is_empty()).map(Ok).unwrap_or_else(|| {
+        std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Pictures")).ok_or_else(|| "no Pictures folder".to_string())
+    })
+}
+
+/// `<Pictures>\Oxelis\Oxelis_YYYYMMDD_HHMMSS.png`, where <Pictures> is the user's Pictures folder as Windows
+/// knows it (it follows a OneDrive redirection).
 fn save_png(bgra: &[u8], w: i32, h: i32) -> Result<std::path::PathBuf, String> {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).ok_or("no USERPROFILE")?;
-    let dir = home.join("Pictures").join("Oxelis");
+    let dir = pictures_dir()?.join("Oxelis");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // SAFETY: fills a plain struct
     let t = unsafe {
@@ -2427,6 +2484,8 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
 }
 
 unsafe fn paint(hwnd: HWND) {
+    // the input method follows the text tool: attached while text is typed, away otherwise
+    ime_follow(STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some())));
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps); // may send WM_ERASEBKGND, so no state borrow is held yet
     let pr = ps.rcPaint;

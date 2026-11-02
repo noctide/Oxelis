@@ -593,7 +593,7 @@ pub fn run() -> Result<(), String> {
         }
         let list = control("LISTBOX", "", LBS_NOTIFY as u32 | WS_BORDER | WS_VSCROLL | WS_TABSTOP, (sc(12), sc(12), sc(300), sc(430)), main, ID_LIST, font);
         let info = control("EDIT", "", (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_BORDER | WS_VSCROLL, (sc(324), sc(12), sc(470), sc(210)), main, 105, font);
-        let toggle_btn = control("BUTTON", &oxelis_i18n::t("mgr.enable"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(324), sc(230), sc(190), sc(30)), main, ID_TOGGLE, font);
+        let toggle_btn = control("BUTTON", &oxelis_i18n::t("mgr.enable"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(324), sc(230), sc(310), sc(30)), main, ID_TOGGLE, font);
         let mut labels = [null_mut(); ROWS];
         let mut edits = [null_mut(); ROWS];
         for i in 0..ROWS {
@@ -601,12 +601,12 @@ pub fn run() -> Result<(), String> {
             labels[i] = control("STATIC", "", 0, (sc(324), y + sc(3), sc(170), sc(22)), main, 200 + 2 * i, font);
             edits[i] = control("EDIT", "", ES_AUTOHSCROLL as u32 | WS_BORDER | WS_TABSTOP, (sc(498), y, sc(296), sc(24)), main, 201 + 2 * i, font);
         }
-        let save = control("BUTTON", &oxelis_i18n::t("mgr.save_settings"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(324), sc(448), sc(120), sc(30)), main, ID_SAVE, font);
-        control("BUTTON", &oxelis_i18n::t("mgr.open_folder"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(12), sc(448), sc(150), sc(30)), main, ID_OPEN, font);
+        let save = control("BUTTON", &oxelis_i18n::t("mgr.save_settings"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(324), sc(448), sc(170), sc(30)), main, ID_SAVE, font);
+        control("BUTTON", &oxelis_i18n::t("mgr.open_folder"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(12), sc(448), sc(190), sc(30)), main, ID_OPEN, font);
         control("BUTTON", &oxelis_i18n::t("mgr.close"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(694), sc(448), sc(100), sc(30)), main, ID_CLOSE, font);
         control("STATIC", &oxelis_i18n::t("mgr.note"), 0, (sc(12), sc(490), sc(790), sc(22)), main, 300, font);
 
-        let browse = control("BUTTON", &oxelis_i18n::t("mgr.browse"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(170), sc(448), sc(142), sc(30)), main, ID_BROWSE, font);
+        let browse = control("BUTTON", &oxelis_i18n::t("mgr.browse"), BS_PUSHBUTTON as u32 | WS_TABSTOP, (sc(206), sc(448), sc(106), sc(30)), main, ID_BROWSE, font);
         let mut win = Window { root, main, list, info, toggle: toggle_btn, save, labels, edits, font, items: Vec::new(), online: None, browse };
         refresh(&mut win, None);
         WINDOW.with(|w| *w.borrow_mut() = Some(win));
