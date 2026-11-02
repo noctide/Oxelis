@@ -300,7 +300,6 @@ mod tests {
         let y = tip_y(top_bar, Some(row), 24, 1080);
         assert!(y >= row.bottom(), "{y}");
     }
-    }
 
     #[test]
     fn a_click_finds_its_button_and_misses_the_gaps() {
