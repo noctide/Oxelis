@@ -84,6 +84,14 @@ pub fn cut_outline(x: i32, y: i32, right: i32, bottom: i32, cut: i32) -> [(i32, 
     [(x + c, y), (r, y), (r, b - c), (r - c, b), (x, b), (x, y + c)]
 }
 
+/// A shortcut as keycaps: alternatives (separated by ", " or "、") each made of keys joined by "+".
+pub fn key_caps(keys: &str) -> Vec<Vec<String>> {
+    keys.split([',', '、'])
+        .map(|alt| alt.split('+').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect::<Vec<_>>())
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +105,14 @@ mod tests {
         assert!(mean_luma(&white, 100, 100) > 0.99);
         assert!(mean_luma(&black, 100, 100) < 0.01);
         assert_eq!(mean_luma(&[], 10, 10), 0.0);
+    }
+
+    #[test]
+    fn shortcuts_split_into_keycaps() {
+        assert_eq!(key_caps("Ctrl+Z, Ctrl+Y"), vec![vec!["Ctrl", "Z"], vec!["Ctrl", "Y"]]);
+        assert_eq!(key_caps("F1、?"), vec![vec!["F1"], vec!["?"]]);
+        assert_eq!(key_caps("1–6"), vec![vec!["1–6"]]);
+        assert_eq!(key_caps("Arrow keys"), vec![vec!["Arrow keys"]]);
     }
 
     #[test]

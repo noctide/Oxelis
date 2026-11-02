@@ -2471,8 +2471,9 @@ fn help_lines(st: &State) -> Vec<(String, String)> {
         .collect()
 }
 
-const HELP_W: i32 = 580;
-const HELP_ROW: i32 = 22;
+const HELP_W: i32 = 660;
+const HELP_ROW: i32 = 27;
+const HELP_KEYS_W: i32 = 236;
 
 /// The shortcut list's card (top right of the screen) and its close button.
 fn help_card(st: &State) -> (Rect, Rect) {
@@ -2504,11 +2505,35 @@ unsafe fn draw_help(dc: HDC, st: &State) {
             DrawTextW(dc, wide(what).as_ptr(), -1, &mut rh, DT_SINGLELINE | DT_NOPREFIX);
             continue;
         }
-        SetTextColor(dc, cr(st.pal.active));
-        let mut rk = RECT { left: card.x + 14, top: y, right: card.x + 190, bottom: y + HELP_ROW };
-        DrawTextW(dc, wide(keys).as_ptr(), -1, &mut rk, DT_SINGLELINE | DT_NOPREFIX);
+        // the keys as keycaps, one box per key; "+" between the keys of a combination
+        let mut kx = card.x + 14;
+        for (a, alt) in crate::chrome::key_caps(keys).iter().enumerate() {
+            if a > 0 {
+                kx += 8;
+            }
+            for (k, key) in alt.iter().enumerate() {
+                if k > 0 {
+                    SetTextColor(dc, cr(st.pal.dim));
+                    let mut rp = RECT { left: kx, top: y, right: kx + 12, bottom: y + HELP_ROW };
+                    DrawTextW(dc, wide("+").as_ptr(), -1, &mut rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    kx += 12;
+                }
+                let kw = (text_size(dc, key).0 + 16).max(24);
+                let cap = RECT { left: kx, top: y + 1, right: kx + kw, bottom: y + HELP_ROW - 2 };
+                let (face, edge) = (CreateSolidBrush(cr(st.pal.hover)), CreateSolidBrush(cr(st.pal.line)));
+                FillRect(dc, &cap, face);
+                FrameRect(dc, &cap, edge);
+                FillRect(dc, &RECT { left: cap.left, top: cap.bottom - 2, right: cap.right, bottom: cap.bottom }, edge);
+                DeleteObject(face);
+                DeleteObject(edge);
+                SetTextColor(dc, cr(st.pal.text));
+                let mut rt = RECT { left: cap.left, top: cap.top, right: cap.right, bottom: cap.bottom - 2 };
+                DrawTextW(dc, wide(key).as_ptr(), -1, &mut rt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                kx += kw;
+            }
+        }
         SetTextColor(dc, cr(st.pal.text));
-        let mut rd = RECT { left: card.x + 196, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
+        let mut rd = RECT { left: card.x + 14 + HELP_KEYS_W, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
         DrawTextW(dc, wide(what).as_ptr(), -1, &mut rd, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SelectObject(dc, old);
