@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_APP, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_APP, WM_TIMER, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -303,6 +303,8 @@ struct State {
     panel_lines: std::collections::HashMap<String, Vec<String>>,
     /// Feedback text from a plugin (`oxelis.app.notify`).
     plugin_notice: Option<String>,
+    /// The text caret is in its visible half of the blink.
+    caret_on: bool,
     /// Where the plugin buttons of the result screen were drawn last.
     strip_rects: std::cell::RefCell<Vec<(Rect, String)>>,
 }
@@ -450,6 +452,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             open_panels: Vec::new(),
             panel_lines: std::collections::HashMap::new(),
             plugin_notice: None,
+            caret_on: true,
             strip_rects: std::cell::RefCell::new(Vec::new()),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -555,6 +558,27 @@ fn result_phase() -> bool {
 
 fn inside(r: Rect, p: (i32, i32)) -> bool {
     p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom()
+}
+
+const TIMER_CARET: usize = 7;
+
+thread_local! {
+    static CARET_TIMER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The blink timer runs only while text is being typed: a window that is not typing has no timer, so
+/// an idle overlay costs nothing.
+unsafe fn caret_timer(hwnd: HWND, typing: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    CARET_TIMER.with(|on| {
+        if typing && !on.get() {
+            SetTimer(hwnd, TIMER_CARET, 530, None);
+            on.set(true);
+        } else if !typing && on.get() {
+            KillTimer(hwnd, TIMER_CARET);
+            on.set(false);
+        }
+    });
 }
 
 thread_local! {
@@ -839,6 +863,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             // the middle of the first line at the click's height (the mask has a 2 px margin)
                             let line_h = (textmask::render("Ag", st.opts.text_px as i32, false).h - 4) as f32;
                             st.typing = Some(Typing { at: (at.0 - 2.0, at.1 - 2.0 - line_h / 2.0), text: String::new(), high: None });
+                            st.caret_on = true;
                             return false;
                         }
                         Some("number") => {
@@ -922,10 +947,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 // the colour picker's loupe follows the mouse
                 let old_cursor = std::mem::replace(&mut st.cursor, p);
-                let loupe_area = (st.tool == Some("pick")).then(|| {
-                    let around = |c: (i32, i32)| Rect { x: c.0 - 20, y: c.1 - 20, w: 260, h: 260 };
-                    around(old_cursor).union(&around(p))
-                });
+                // wipe the panel where it was and draw it where it is now (no trail)
+                let loupe_area = (st.tool == Some("pick")).then(|| loupe_frame(st, old_cursor).0.inflate(8).union(&loupe_frame(st, p).0.inflate(8)));
                 let second = options_geometry(st);
                 let Some(ed) = st.editing.as_mut() else { return Vec::new() };
                 let before = edit_area(ed, w, h).union(&second.as_ref().map_or(ed.rect, |(o, _, _, bw, bh)| Rect { x: o.0 - 4, y: o.1 - 60, w: bw + 8, h: bh + 120 }));
@@ -1028,11 +1051,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_TIMER if wparam == TIMER_CARET => {
+            // blink: flip, and repaint only the caret's own rectangle
+            let area = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let st = b.as_mut()?;
+                st.caret_on = !st.caret_on;
+                caret_rect(st).map(|c| c.inflate(4))
+            });
+            if let Some(r) = area {
+                let rc = to_rect(r);
+                InvalidateRect(hwnd, &rc, 0);
+            }
+            0
+        }
         WM_CHAR => {
             // text typed with the text tool (an input method delivers its result here too)
             let c = wparam as u16;
             let changed = STATE.with(|s| {
                 let mut b = s.borrow_mut();
+                if let Some(st) = b.as_mut() {
+                    st.caret_on = true; // solid while typing
+                }
                 let Some(t) = b.as_mut().and_then(|st| st.typing.as_mut()) else { return false };
                 match c {
                     8 => {
@@ -1712,11 +1752,25 @@ fn commit_draft(st: &mut State) {
     st.guides.clear();
 }
 
-/// The text being typed, as an annotation (with a caret at its end).
+/// The text being typed, as an annotation. The caret is drawn separately (`caret_rect`), as a bar of
+/// its own that blinks, not as a character.
 fn typing_annotation(st: &State) -> Option<Annotation> {
     let t = st.typing.as_ref()?;
-    let mask = textmask::render(&format!("{}|", t.text), st.opts.text_px as i32, false);
+    let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
     Some(Annotation { kind: Kind::Text { at: t.at, mask }, color: st.opts.color, width: 1.0, dashed: false })
+}
+
+/// The caret: a bar after the last typed character, as tall as the line, on the click's height.
+fn caret_rect(st: &State) -> Option<Rect> {
+    let t = st.typing.as_ref()?;
+    let px = st.opts.text_px as i32;
+    let (end_x, line_h, lines) = textmask::caret_metrics(&t.text, px);
+    let top = t.at.1 + 2.0 + (lines as f32 - 1.0) * line_h as f32;
+    let bar = (px / 12).max(2);
+    let x = (t.at.0 + 2.0).round() as i32 + end_x;
+    let y0 = (top + line_h as f32 * 0.08).round() as i32;
+    let y1 = (top + line_h as f32 * 0.92).round() as i32;
+    Some(Rect { x, y: y0, w: bar, h: (y1 - y0).max(8) })
 }
 
 /// Makes the text typed so far a part of the picture.
@@ -2265,25 +2319,28 @@ unsafe fn draw_extras(dc: HDC, st: &State, ed: &Editing) {
     if st.tool == Some("pick") {
         draw_loupe(dc, st);
     }
+    // the blinking caret of the text being typed
+    if st.caret_on {
+        if let Some(c) = caret_rect(st) {
+            FillRect(dc, &to_rect(c.inflate(1)), st.dark);
+            let b = CreateSolidBrush(colorref(st.opts.color));
+            FillRect(dc, &to_rect(c), b);
+            DeleteObject(b);
+        }
+    }
 }
 
-/// The picker's loupe: the pixels around the cursor blown up, the colour under it in the chosen format.
-unsafe fn draw_loupe(dc: HDC, st: &State) {
-    const CELLS: i32 = 11;
-    const CELL: i32 = 12;
-    const ROW: i32 = 22;
-    let (cx, cy) = st.cursor;
-    if cx < 0 || cy < 0 || cx >= st.width || cy >= st.height {
-        return;
-    }
-    let all = std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize);
-    let color = pick::sample(all, st.width, st.height, cx, cy, st.pick.sample);
-    let side = CELLS * CELL;
-    // the loupe on the left, every format of the colour on the right, one per row
+const LOUPE_CELLS: i32 = 11;
+const LOUPE_CELL: i32 = 12;
+const LOUPE_ROW: i32 = 22;
+const LOUPE_LIST_W: i32 = 262;
+
+/// Where the picker's panel is for a cursor at `cursor`: its frame, and the size of its inside. One
+/// function for drawing and for repainting, so that the old panel is wiped exactly where it was.
+fn loupe_frame(st: &State, cursor: (i32, i32)) -> (Rect, i32, i32) {
+    let side = LOUPE_CELLS * LOUPE_CELL;
     let rows = pick::Format::ALL.len() as i32;
-    let list_w = 262;
-    let (w, h) = (side + 14 + list_w + 12, (side + 6 + 44).max(rows * ROW + 12 + 46));
-    // beside the cursor, away from the toolbars
+    let (w, h) = (side + 14 + LOUPE_LIST_W + 12, (side + 6 + 30).max(rows * LOUPE_ROW + 12 + 46));
     let mut avoid = Vec::new();
     if let Some(ed) = &st.editing {
         let (o, _, bw, bh) = bar_geometry(ed, st.width, st.height);
@@ -2292,9 +2349,26 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
             avoid.push(Rect { x: o2.0, y: o2.1, w: w2, h: h2 }.inflate(4));
         }
     }
-    let (px, py) = select::place_beside((cx, cy), w + 6, h + 6, 22, (st.width, st.height), &avoid);
-    let (x, y) = (px + 3, py + 3);
-    let frame = Rect { x: x - 3, y: y - 3, w: w + 6, h: h + 6 };
+    let (px, py) = select::place_beside(cursor, w + 6, h + 6, 22, (st.width, st.height), &avoid);
+    (Rect { x: px, y: py, w: w + 6, h: h + 6 }, w, h)
+}
+
+/// The picker's panel: the pixels around the cursor blown up, the colour under it in every format.
+unsafe fn draw_loupe(dc: HDC, st: &State) {
+    const CELLS: i32 = LOUPE_CELLS;
+    const CELL: i32 = LOUPE_CELL;
+    const ROW: i32 = LOUPE_ROW;
+    let list_w = LOUPE_LIST_W;
+    let (cx, cy) = st.cursor;
+    if cx < 0 || cy < 0 || cx >= st.width || cy >= st.height {
+        return;
+    }
+    let all = std::slice::from_raw_parts(st.orig.bits, st.width as usize * 4 * st.height as usize);
+    let color = pick::sample(all, st.width, st.height, cx, cy, st.pick.sample);
+    let side = CELLS * CELL;
+    let rows = pick::Format::ALL.len() as i32;
+    let (frame, _, h) = loupe_frame(st, (cx, cy));
+    let (x, y) = (frame.x + 3, frame.y + 3);
     FillRect(dc, &to_rect(frame), st.label_bg);
     FrameRect(dc, &to_rect(frame), st.accent);
     blit(dc, x, y, side, side, &pick::loupe(all, st.width, st.height, cx, cy, CELLS, CELL));
@@ -2313,7 +2387,7 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
     };
     SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
     let mut r2 = RECT { left: x, top: y + side + 32, right: x + side, bottom: y + side + 52 };
-    DrawTextW(dc, wide(&format!("({cx}, {cy})  {sample}")).as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(dc, wide(&format!("({cx}, {cy})")).as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_NOPREFIX);
     // the formats: the one a click copies has a bar in front of it; the keys 1 to 6 copy a given one
     let lx = x + side + 14;
     let active = CreateSolidBrush(rgb(0x2F, 0x5B, 0xC4));
@@ -2331,7 +2405,7 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
     }
     DeleteObject(active);
     // feedback after a copy, or the hint
-    let line = st.pick.copied.as_ref().map_or_else(|| oxelis_i18n::t("ov.pick.hint"), |c| oxelis_i18n::tf("ov.pick.copied", &[&c]));
+    let line = st.pick.copied.as_ref().map_or_else(|| format!("{sample}   {}", oxelis_i18n::t("ov.pick.hint")), |c| oxelis_i18n::tf("ov.pick.copied", &[&c]));
     SetTextColor(dc, rgb(0xB8, 0xC2, 0xE0));
     let mut rh = RECT { left: lx, top: y + rows * ROW + 6, right: lx + list_w, bottom: y + h - 4 };
     DrawTextW(dc, wide(&line).as_ptr(), -1, &mut rh, DT_NOPREFIX | DT_WORDBREAK);
@@ -2541,7 +2615,9 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
 
 unsafe fn paint(hwnd: HWND) {
     // the input method follows the text tool: attached while text is typed, away otherwise
-    ime_follow(STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some())));
+    let typing = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some()));
+    ime_follow(typing);
+    caret_timer(hwnd, typing);
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps); // may send WM_ERASEBKGND, so no state borrow is held yet
     let pr = ps.rcPaint;
