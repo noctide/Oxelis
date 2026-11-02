@@ -2203,7 +2203,7 @@ unsafe fn draw_plugin_strip(dc: HDC, st: &State, panel: Rect) -> i32 {
     SetTextColor(dc, WHITE);
     let (w, h, gap) = (toolbar::BUTTON, toolbar::BUTTON, toolbar::GAP);
     let y = (panel.bottom() + 6).min(st.height - h).max(0);
-    let active = CreateSolidBrush(rgb(0x2F, 0x5B, 0xC4));
+    let active = CreateSolidBrush(ACTIVE);
     let mut x = panel.x;
     let mut rects = st.strip_rects.borrow_mut();
     for (id, glyph) in buttons {
@@ -2312,6 +2312,16 @@ unsafe fn draw_handles(dc: HDC, st: &State, ed: &Editing) {
 
 const PURPLE: u32 = rgb(0x7B, 0x4B, 0xE0);
 const HOVER: u32 = rgb(0x2E, 0x3C, 0x6E);
+const ACTIVE: u32 = rgb(0x2F, 0x5B, 0xC4);
+
+/// Draws the icon `id` centred in `rc`, in `fg` on the button colour `bg`; false when there is none.
+unsafe fn draw_icon(dc: HDC, id: &str, rc: RECT, fg: u32, bg: u32) -> bool {
+    const SIZE: i32 = 20;
+    let swap = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+    let Some(px) = crate::icons::render(id, SIZE, swap(fg), swap(bg)) else { return false };
+    blit(dc, (rc.left + rc.right - SIZE) / 2, (rc.top + rc.bottom - SIZE) / 2, SIZE, SIZE, &px);
+    true
+}
 const DISABLED: u32 = rgb(0x6A, 0x72, 0x8C);
 
 /// The toolbar: five groups of buttons, a tooltip for the one under the mouse.
@@ -2326,19 +2336,26 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
     let (purple, hover, line) = (CreateSolidBrush(PURPLE), CreateSolidBrush(HOVER), CreateSolidBrush(rgb(0x3A, 0x46, 0x78)));
-    let active = CreateSolidBrush(rgb(0x2F, 0x5B, 0xC4));
+    let active = CreateSolidBrush(ACTIVE);
     for (i, (it, r)) in ed.items.iter().zip(&rects).enumerate() {
         let mut rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
         let enabled = item_enabled(st, it.id);
+        let mut bg = LABEL_BG;
         if it.primary {
             FillRect(dc, &rc, purple);
+            bg = PURPLE;
         } else if st.tool == Some(it.id) || st.open_panels.iter().any(|k| k == it.id) {
             FillRect(dc, &rc, active);
+            bg = ACTIVE;
         } else if ed.hover_item == Some(i) && enabled {
             FillRect(dc, &rc, hover);
+            bg = HOVER;
         }
-        SetTextColor(dc, if enabled { WHITE } else { DISABLED });
-        DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        let fg = if enabled { WHITE } else { DISABLED };
+        if !draw_icon(dc, it.id, rc, fg, bg) {
+            SetTextColor(dc, fg);
+            DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
         // a thin line in the wide gap between two groups
         if let (Some(next_item), Some(next)) = (ed.items.get(i + 1), rects.get(i + 1)) {
             if next_item.group != it.group {
@@ -2510,7 +2527,7 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
     DrawTextW(dc, wide(&format!("({cx}, {cy})")).as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_NOPREFIX);
     // the formats: the one a click copies has a bar in front of it; the keys 1 to 6 copy a given one
     let lx = x + side + 14;
-    let active = CreateSolidBrush(rgb(0x2F, 0x5B, 0xC4));
+    let active = CreateSolidBrush(ACTIVE);
     for (i, f) in pick::Format::ALL.iter().enumerate() {
         let ry = y + i as i32 * ROW;
         if *f == st.pick.format {
@@ -2540,7 +2557,7 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     FrameRect(dc, &to_rect(bar), st.accent);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (hover, active) = (CreateSolidBrush(HOVER), CreateSolidBrush(rgb(0x2F, 0x5B, 0xC4)));
+    let (hover, active) = (CreateSolidBrush(HOVER), CreateSolidBrush(ACTIVE));
     let swatch_frame = CreateSolidBrush(rgb(0xB8, 0xC2, 0xE0));
     for (i, (it, r)) in items.iter().zip(&rects).enumerate() {
         let mut rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
@@ -2597,17 +2614,16 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
                 let mut tr = RECT { left: rc.left + 17, top: rc.top, right: rc.right, bottom: rc.bottom };
                 DrawTextW(dc, wide(&format!("{}", size as i32)).as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
-            "corner" => {
-                // a small corner: the more it is rounded, the rounder the glyph
-                let glyph = if st.opts.corner > 0.01 { "◜" } else { "⌜" };
-                DrawTextW(dc, wide(glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
-            "dash" => {
-                let glyph = if st.opts.dashed { "┅" } else { "—" };
-                DrawTextW(dc, wide(glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
             _ => {
-                DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let id = match it.id {
+                    "corner" if st.opts.corner > 0.01 => "corner:round",
+                    "dash" if st.opts.dashed => "dash:dashed",
+                    other => other,
+                };
+                let bg = if on { ACTIVE } else if ed.hover_item == Some(1000 + i) { HOVER } else { LABEL_BG };
+                if !draw_icon(dc, id, rc, WHITE, bg) {
+                    DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
             }
         }
     }

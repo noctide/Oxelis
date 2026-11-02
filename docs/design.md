@@ -1489,3 +1489,9 @@ Windows 上以上各项都需要重测（清单见 `docs/verification-checklist.
 | 擦除等的"对象"限制 | 橡皮擦的是整个标注，不是局部像素 | 已知限制 |
 | 插件扩展工具条（第 30 节） | 还没做 | 未做 |
 
+
+### 30.24 界面改版第 1 步：统一图标
+
+- `icons.rs`：一套 24 单位网格的线性图标（线宽 1.75、圆头圆角、一个粗细），由标注用的同一个描边器（`raster`）绘制，4 倍超采样后平均，不用位图、不用字体，不占常驻内存；每次重绘时按需渲染 20 px 图标。
+- 主工具条 18 个按钮与第二行的形状/线型/局部/边框/虚实/圆角全部换成图标；插件自带的文字按钮保持原样。工具条因此不再出现英文文字被裁切。
+- 预览：`OXELIS_BAR_PREVIEW=out.png cargo test -p oxelis-worker toolbar_preview`，`OXELIS_ICON_SHEET=out.png cargo test -p oxelis-worker contact_sheet`。
