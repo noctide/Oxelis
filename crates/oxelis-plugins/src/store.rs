@@ -13,6 +13,35 @@ pub struct Found {
 }
 
 impl Found {
+    /// The plugin's own texts for `language` (what `oxelis.t` serves): `locales/en.lang` first, then
+    /// the catalog of the best matching language on top of it. Files are limited to 256 KB; a plugin
+    /// without a `locales` folder has no texts.
+    pub fn strings(&self, language: &str) -> std::collections::HashMap<String, String> {
+        let dir = self.dir.join("locales");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return Default::default() };
+        let mut codes: Vec<String> = entries.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".lang")).map(str::to_string)).collect();
+        codes.sort();
+        let read = |code: &str| -> oxelis_i18n::Catalog {
+            std::fs::read(dir.join(format!("{code}.lang"))).ok().filter(|b| b.len() <= 256 * 1024).and_then(|b| String::from_utf8(b).ok()).map(|t| oxelis_i18n::Catalog::parse(&t)).unwrap_or_default()
+        };
+        let mut out = std::collections::HashMap::new();
+        let mut put = |c: &oxelis_i18n::Catalog| {
+            for k in c.keys() {
+                if let Some(v) = c.get(k) {
+                    out.insert(k.to_string(), v.to_string());
+                }
+            }
+        };
+        if codes.iter().any(|c| c == "en") {
+            put(&read("en"));
+        }
+        let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+        if let Some(code) = oxelis_i18n::choose(language, &refs).filter(|c| c != "en") {
+            put(&read(&code));
+        }
+        out
+    }
+
     /// The script of the plugin.
     pub fn read_source(&self) -> Result<String, String> {
         let m = self.manifest.as_ref().map_err(|e| e.clone())?;
@@ -173,6 +202,28 @@ mod tests {
         assert_eq!(packs.iter().map(|p| p.plugin.as_str()).collect::<Vec<_>>(), ["ocr-full"]);
         assert_eq!(packs[0].runtime, Some(root.join("official/ocr-full/ort.dll")));
         assert_eq!(scan(&root)[0].read_source().unwrap(), "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_plugin_gets_its_texts_in_the_users_language_with_english_underneath() {
+        let root = temp("strings");
+        let dir = root.join("official/p-one");
+        std::fs::create_dir_all(dir.join("locales")).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"id":"p-one","version":"1.0.0"}"#).unwrap();
+        std::fs::write(dir.join("locales/en.lang"), "a = English A\nb = English B\n").unwrap();
+        std::fs::write(dir.join("locales/zh-CN.lang"), "a = 中文 A\n").unwrap();
+        let found = &scan(&root)[0];
+        let zh = found.strings("zh-CN");
+        assert_eq!((zh["a"].as_str(), zh["b"].as_str()), ("中文 A", "English B"), "a missing key falls back to English");
+        assert_eq!(found.strings("en-GB")["a"], "English A");
+        assert_eq!(found.strings("fr")["a"], "English A", "an unknown language gets English");
+        assert!(found.strings("zh-TW").get("a").is_some_and(|v| v == "English A"), "traditional Chinese is not served by the simplified catalog");
+        // no locales folder: no texts
+        let bare = root.join("official/p-two");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("manifest.json"), r#"{"id":"p-two","version":"1.0.0"}"#).unwrap();
+        assert!(scan(&root)[1].strings("en").is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

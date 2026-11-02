@@ -70,6 +70,14 @@ const SHIM: &str = r#"
     },
     // fetchAll([{url, ...}, ...]): the requests run at the same time (up to four); the answers come back in order
     // and a failed one is { error } instead of throwing, so one failure does not lose the others
+    // t('key', ...args): the plugin's own text in the user's language (from locales/<code>.lang), English when
+    // the language has no such key, the key itself when there is none; {0} {1} are replaced by the arguments
+    t(key, ...args) {
+      const s = __host.string(String(key));
+      let out = s === undefined ? String(key) : s;
+      args.forEach((a, i) => { out = out.split('{' + i + '}').join(String(a)); });
+      return out;
+    },
     ml: {
       // load('model.onnx') -> { inputs, outputs, run(feeds, wanted?) }; needs permissions.ml in the manifest.
       // A tensor is { dtype: 'float32'|'int64'|'int32'|'uint8'|'bool', shape: [...], data: [flat numbers] }.
@@ -275,6 +283,22 @@ impl Plugin {
         limits: Limits,
         ml: Option<(std::path::PathBuf, Arc<dyn Ml>)>,
     ) -> Result<Plugin, String> {
+        Self::load_full(manifest, trust, source, http, settings, limits, ml, HashMap::new())
+    }
+
+    /// `load_with_ml`, with the plugin's own texts for the user's language (`oxelis.t`), see
+    /// `Found::strings`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_full(
+        manifest: Manifest,
+        trust: Trust,
+        source: &str,
+        http: Arc<dyn Http + Send + Sync>,
+        settings: HashMap<String, String>,
+        limits: Limits,
+        ml: Option<(std::path::PathBuf, Arc<dyn Ml>)>,
+        strings: HashMap<String, String>,
+    ) -> Result<Plugin, String> {
         let rt = Runtime::new().map_err(|e| format!("runtime: {e}"))?;
         rt.set_memory_limit(limits.memory_bytes);
         rt.set_max_stack_size(1024 * 1024);
@@ -313,6 +337,11 @@ impl Plugin {
             let log_id = id.clone();
             host.set("log", Function::new(ctx.clone(), move |line: String| eprintln!("[plugin {log_id}] {line}")).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+            host.set(
+                "string",
+                Function::new(ctx.clone(), move |key: String| -> Option<String> { strings.get(&key).cloned() }).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
             host.set(
                 "setting",
                 Function::new(ctx.clone(), move |key: String| -> Option<String> { values.get(&key).cloned() }).map_err(|e| e.to_string())?,

@@ -105,7 +105,7 @@ fn from_ort(v: &DynValue) -> Result<Tensor, String> {
 impl Ml for Ort {
     fn load(&self, path: &Path) -> Result<ModelInfo, String> {
         let ctx = |e: String| format!("cannot load model {}: {e}", path.display());
-        let session = Session::builder(&*self.env).map_err(|e| ctx(e.to_string()))?.commit_from_file(path).map_err(|e| ctx(e.to_string()))?;
+        let session = Session::builder(&self.env).map_err(|e| ctx(e.to_string()))?.commit_from_file(path).map_err(|e| ctx(e.to_string()))?;
         let inputs = session.inputs().iter().map(|i| i.name().to_string()).collect();
         let outputs = session.outputs().iter().map(|o| o.name().to_string()).collect();
         let mut all = self.sessions.lock().map_err(|_| "poisoned")?;

@@ -149,7 +149,7 @@ impl Engine {
         let env = oxelis_ort::environment(ort_lib).map_err(Error)?;
         let load = |path: &Path, threads: usize| -> Result<Session, Error> {
             let ctx = |e: String| Error(format!("cannot load model {}: {e}", path.display()));
-            let mut builder = Session::builder(&*env).map_err(|e| ctx(e.to_string()))?;
+            let mut builder = Session::builder(&env).map_err(|e| ctx(e.to_string()))?;
             builder = builder.with_intra_threads(threads).map_err(|e| ctx(e.to_string()))?;
             // the input size changes with every image: planning memory for one fixed shape only costs time
             builder = builder.with_memory_pattern(false).map_err(|e| ctx(e.to_string()))?;
