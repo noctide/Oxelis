@@ -461,7 +461,18 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
             face.as_ptr(),
         );
-        let pal = crate::chrome::for_luma(crate::chrome::mean_luma(std::slice::from_raw_parts(orig.bits, (w * h * 4) as usize), w, h));
+        let config = oxelis_plugins::appconfig::load(&super::translate::plugins_root());
+        let luma = crate::chrome::mean_luma(std::slice::from_raw_parts(orig.bits, (w * h * 4) as usize), w, h);
+        let pal = match config.theme.as_str() {
+            "light" => crate::chrome::LIGHT,
+            "dark" => crate::chrome::DARK,
+            _ => crate::chrome::for_luma(luma),
+        };
+        let calm = match config.motion.as_str() {
+            "reduce" => true,
+            "full" => false,
+            _ => reduced_motion(),
+        };
         let state = State {
             width: w,
             height: h,
@@ -475,7 +486,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             pal,
             scan: 0,
             slide: 0,
-            calm: reduced_motion(),
+            calm,
             dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
             white: CreateSolidBrush(WHITE),
             cursor: (0, 0),

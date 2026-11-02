@@ -21,6 +21,8 @@ mod chrome;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod icons;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod mgr;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod raster;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod select;

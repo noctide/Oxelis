@@ -314,7 +314,7 @@ impl Plugin {
         let ctx = Context::full(&rt).map_err(|e| format!("context: {e}"))?;
         let registered: Rc<RefCell<Vec<Registration>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let mut values: HashMap<String, String> = manifest.settings.iter().map(|s| (s.key.clone(), s.default.clone())).collect();
+        let mut values: HashMap<String, String> = manifest.settings.iter().filter(|s| s.kind.stores()).map(|s| (s.key.clone(), s.default.clone())).collect();
         values.extend(settings);
         let id = manifest.id.clone();
         let mut perms = manifest.permissions.clone();

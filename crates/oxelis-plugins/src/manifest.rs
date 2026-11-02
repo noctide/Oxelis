@@ -40,13 +40,85 @@ impl Permissions {
     }
 }
 
+/// What a setting is edited with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingKind {
+    /// One line of text.
+    Text,
+    /// One line of text shown as dots, stored encrypted.
+    Secret,
+    /// Several lines of text.
+    Textarea,
+    /// A switch; the value is `true` or `false`.
+    Toggle,
+    /// One of a list (`options`).
+    Select,
+    /// A number between `min` and `max`, dragged.
+    Slider,
+    /// A number typed in.
+    Number,
+    /// A colour, `#RRGGBB`.
+    Color,
+    /// A button that does something to the plugin's own settings (`action`: `reset`).
+    Button,
+    /// A heading that starts a group of settings; holds no value.
+    Heading,
+    /// A paragraph of explanation; holds no value.
+    Note,
+}
+
+impl SettingKind {
+    fn parse(name: &str) -> Option<SettingKind> {
+        Some(match name {
+            "text" => SettingKind::Text,
+            "secret" => SettingKind::Secret,
+            "textarea" => SettingKind::Textarea,
+            "toggle" => SettingKind::Toggle,
+            "select" => SettingKind::Select,
+            "slider" => SettingKind::Slider,
+            "number" => SettingKind::Number,
+            "color" => SettingKind::Color,
+            "button" => SettingKind::Button,
+            "heading" => SettingKind::Heading,
+            "note" => SettingKind::Note,
+            _ => return None,
+        })
+    }
+
+    /// Does the setting hold a value that is stored?
+    pub fn stores(self) -> bool {
+        !matches!(self, SettingKind::Button | SettingKind::Heading | SettingKind::Note)
+    }
+}
+
 /// A setting the plugin shows on its settings page; the host stores the value (secrets protected).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingDef {
     pub key: String,
+    pub kind: SettingKind,
     pub label: String,
+    /// A line of explanation under the label.
+    pub desc: String,
+    pub placeholder: String,
     pub secret: bool,
     pub default: String,
+    /// For a select: (value, label).
+    pub options: Vec<(String, String)>,
+    /// For a slider or a number.
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    /// Shown only while another setting has this value: (key, value).
+    pub show_if: Option<(String, String)>,
+    /// For a button.
+    pub action: String,
+}
+
+impl SettingDef {
+    /// The value to use for `key`'s setting when the user has not set one.
+    pub fn effective(&self, stored: Option<&String>) -> String {
+        stored.cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| self.default.clone())
+    }
 }
 
 /// An interface language a plugin brings (a language pack): its code, its own name and the
@@ -88,7 +160,7 @@ pub struct OcrPack {
     pub runtime: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
@@ -125,6 +197,25 @@ fn inside_folder(p: &str) -> bool {
 
 fn text(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// A text the plugin may give per language: `"Name"`, or `{"en": "Name", "zh-CN": "名称"}`. The
+/// interface language wins, then its base language (`zh`), then English, then whatever is there.
+fn loc(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(map) => {
+            let lang = oxelis_i18n::current();
+            let base = lang.split('-').next().unwrap_or("").to_string();
+            let pick = |k: &str| map.get(k).and_then(Value::as_str).map(str::to_string);
+            pick(&lang).or_else(|| map.iter().find(|(k, _)| k.split('-').next() == Some(base.as_str())).and_then(|(_, v)| v.as_str().map(str::to_string))).or_else(|| pick("en")).or_else(|| map.values().find_map(|v| v.as_str().map(str::to_string)))
+        }
+        _ => None,
+    }
+}
+
+fn loc_text(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(loc)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -175,14 +266,69 @@ impl Manifest {
             permissions.clipboard = p.get("clipboard").and_then(Value::as_bool).unwrap_or(false);
             permissions.ml = p.get("ml").and_then(Value::as_bool).unwrap_or(false);
         }
-        let mut settings = Vec::new();
+        let mut settings: Vec<SettingDef> = Vec::new();
         if let Some(list) = v.get("settings").and_then(Value::as_array) {
-            for s in list {
-                let key = text(s, "key").ok_or("manifest.json: a setting has no \"key\"")?;
+            for (n, s) in list.iter().enumerate() {
+                let secret = s.get("secret").and_then(Value::as_bool).unwrap_or(false);
+                let kind = match text(s, "type") {
+                    Some(name) => SettingKind::parse(&name).ok_or_else(|| format!("manifest.json: setting {n} has an unknown type {name:?}"))?,
+                    None if secret => SettingKind::Secret,
+                    None => SettingKind::Text,
+                };
+                let key = match (text(s, "key"), kind.stores() || kind == SettingKind::Button) {
+                    (Some(k), _) => k,
+                    (None, false) => format!("_{n}"),
+                    (None, true) => return Err("manifest.json: a setting has no \"key\"".into()),
+                };
+                if settings.iter().any(|d| d.key == key) {
+                    return Err(format!("manifest.json: the setting {key:?} is declared twice"));
+                }
+                let num = |k: &str, d: f64| s.get(k).and_then(Value::as_f64).unwrap_or(d);
+                let (min, max) = (num("min", 0.0), num("max", 100.0));
+                if matches!(kind, SettingKind::Slider | SettingKind::Number) && min >= max {
+                    return Err(format!("manifest.json: setting {key:?}: min must be less than max"));
+                }
+                let mut options = Vec::new();
+                if let Some(list) = s.get("options").and_then(Value::as_array) {
+                    for o in list {
+                        match o {
+                            Value::String(v) => options.push((v.clone(), v.clone())),
+                            _ => {
+                                let value = text(o, "value").ok_or_else(|| format!("manifest.json: setting {key:?}: an option has no \"value\""))?;
+                                options.push((value.clone(), loc_text(o, "label").unwrap_or(value)));
+                            }
+                        }
+                    }
+                }
+                if kind == SettingKind::Select && options.is_empty() {
+                    return Err(format!("manifest.json: the select setting {key:?} has no options"));
+                }
+                let default = match s.get("default") {
+                    Some(Value::String(d)) => d.clone(),
+                    Some(Value::Bool(b)) => b.to_string(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ if kind == SettingKind::Toggle => "false".to_string(),
+                    _ if kind == SettingKind::Select => options[0].0.clone(),
+                    _ => String::new(),
+                };
+                let show_if = s.get("showIf").and_then(|c| Some((text(c, "key")?, match c.get("value")? {
+                    Value::String(v) => v.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    other => other.to_string(),
+                })));
                 settings.push(SettingDef {
-                    label: text(s, "label").unwrap_or_else(|| key.clone()),
-                    secret: s.get("secret").and_then(Value::as_bool).unwrap_or(false),
-                    default: text(s, "default").unwrap_or_default(),
+                    label: loc_text(s, "label").unwrap_or_else(|| key.clone()),
+                    desc: loc_text(s, "desc").unwrap_or_default(),
+                    placeholder: loc_text(s, "placeholder").unwrap_or_default(),
+                    secret: secret || kind == SettingKind::Secret,
+                    default,
+                    options,
+                    min,
+                    max,
+                    step: num("step", 1.0),
+                    show_if,
+                    action: text(s, "action").unwrap_or_default(),
+                    kind,
                     key,
                 });
             }
@@ -230,12 +376,12 @@ impl Manifest {
             language,
             credits,
             ocr,
-            name: text(&v, "name").unwrap_or_else(|| id.clone()),
+            name: loc_text(&v, "name").unwrap_or_else(|| id.clone()),
             id,
             version,
             min_app_version: text(&v, "minAppVersion"),
             author: text(&v, "author").unwrap_or_default(),
-            description: text(&v, "description").unwrap_or_default(),
+            description: loc_text(&v, "description").unwrap_or_default(),
             main,
             permissions,
             settings,
@@ -319,5 +465,45 @@ mod tests {
         let m = Manifest::parse(r#"{"id":"ok","version":"1.0.0","settings":[{"key":"api_key","label":"API key","secret":true},{"key":"model","default":"gpt"}]}"#).unwrap();
         assert!(m.settings[0].secret && m.settings[0].label == "API key");
         assert_eq!((m.settings[1].label.as_str(), m.settings[1].default.as_str()), ("model", "gpt"));
+    }
+
+    #[test]
+    fn rich_settings_are_read_with_their_kinds_and_defaults() {
+        let m = Manifest::parse(
+            r##"{"id":"rich","version":"1.0.0","settings":[
+                {"type":"heading","label":"General"},
+                {"key":"on","type":"toggle","label":"On","desc":"Does it","default":true},
+                {"key":"mode","type":"select","label":"Mode","options":[{"value":"a","label":"A"},"b"]},
+                {"key":"level","type":"slider","min":1,"max":5,"step":1,"default":3},
+                {"key":"tint","type":"color","default":"#6078FE","showIf":{"key":"on","value":true}},
+                {"key":"reset","type":"button","action":"reset","label":"Reset"}
+            ]}"##,
+        )
+        .unwrap();
+        let k: Vec<SettingKind> = m.settings.iter().map(|s| s.kind).collect();
+        assert_eq!(k, [SettingKind::Heading, SettingKind::Toggle, SettingKind::Select, SettingKind::Slider, SettingKind::Color, SettingKind::Button]);
+        assert_eq!(m.settings[1].default, "true");
+        assert_eq!(m.settings[2].default, "a", "a select starts at its first option");
+        assert_eq!(m.settings[2].options, vec![("a".into(), "A".into()), ("b".into(), "b".into())]);
+        assert_eq!(m.settings[3].default, "3");
+        assert_eq!(m.settings[4].show_if, Some(("on".into(), "true".into())));
+        assert!(!SettingKind::Heading.stores() && SettingKind::Toggle.stores());
+    }
+
+    #[test]
+    fn bad_settings_are_refused_with_the_reason() {
+        let bad = |s: &str| Manifest::parse(&format!(r#"{{"id":"bad","version":"1.0.0","settings":[{s}]}}"#)).unwrap_err();
+        assert!(bad(r#"{"key":"a","type":"dial"}"#).contains("unknown type"));
+        assert!(bad(r#"{"key":"a","type":"select"}"#).contains("no options"));
+        assert!(bad(r#"{"key":"a","type":"slider","min":5,"max":1}"#).contains("min must be less"));
+        assert!(bad(r#"{"key":"a"},{"key":"a"}"#).contains("twice"));
+    }
+
+    #[test]
+    fn texts_may_be_given_per_language() {
+        let v: Value = serde_json::from_str(r#"{"en":"Mode","zh-CN":"模式"}"#).unwrap();
+        // the test process has no interface language set: English
+        assert_eq!(loc(&v).as_deref(), Some("Mode"));
+        assert_eq!(loc(&Value::String("x".into())).as_deref(), Some("x"));
     }
 }

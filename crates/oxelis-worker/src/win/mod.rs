@@ -90,7 +90,8 @@ fn now_ms() -> u64 {
 /// Chooses the interface language: `OXELIS_LANG`, else the Windows language, among the built-in
 /// languages and the installed language packs.
 fn init_language() {
-    let requested = std::env::var("OXELIS_LANG").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(oxelis_i18n::system_language);
+    let configured = Some(oxelis_plugins::appconfig::load(&translate::plugins_root()).language).filter(|l| l != "auto" && !l.is_empty());
+    let requested = std::env::var("OXELIS_LANG").ok().filter(|v| !v.trim().is_empty()).or(configured).unwrap_or_else(oxelis_i18n::system_language);
     let packs: Vec<oxelis_i18n::Pack> = oxelis_plugins::language_packs(&translate::plugins_root())
         .into_iter()
         .filter_map(|p| {
@@ -113,7 +114,9 @@ pub fn run() -> i32 {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
-        return match manager::run() {
+        let args: Vec<String> = std::env::args().collect();
+        let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "installed".into());
+        return match manager::run(&page) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("oxelis-worker: {e}");

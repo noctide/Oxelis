@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW,
@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
     TranslateMessage, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -42,23 +42,53 @@ const CMD_DELAYED: usize = 1001;
 const CMD_AUTOSTART: usize = 1002;
 const CMD_QUIT: usize = 1003;
 const CMD_PLUGINS: usize = 1004;
+const CMD_SETTINGS: usize = 1005;
 
 const DELAY_MS: u64 = 3000;
 
 static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-static HOTKEY_SPEC: OnceLock<String> = OnceLock::new();
+static HOTKEY_SPEC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// The manager changed the settings: read the hotkey again.
+const WM_RELOAD: u32 = WM_APP + 5;
 /// Options the daemon forwards to every worker it starts (OCR language, OCR off).
 static WORKER_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// The hotkey that actually registered ("" = none). Used for the tray tooltip and autostart.
-fn registered_hotkey() -> Option<&'static str> {
-    HOTKEY_SPEC.get().map(String::as_str).filter(|s| !s.is_empty())
+fn registered_hotkey() -> Option<String> {
+    HOTKEY_SPEC.lock().ok().map(|s| s.clone()).filter(|s| !s.is_empty())
+}
+
+/// The folder the plugins and the settings file are in (the same choice the worker makes).
+fn settings_root() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("OXELIS_PLUGINS") {
+        return p.into();
+    }
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("plugins"))).filter(|d| d.is_dir()) {
+        return d;
+    }
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Oxelis").join("plugins")).unwrap_or_else(|| "plugins".into())
+}
+
+/// One text value of the settings file (`oxelis-config.json`), read without a JSON library: the
+/// resident process stays small, and the file is flat, written by the manager.
+fn config_value(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(settings_root().join("oxelis-config.json")).ok()?;
+    let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Tells the manager which hotkey is really registered (it shows it, and warns when it differs
+/// from the one that was asked for).
+fn write_active_hotkey(spec: &str) {
+    let _ = std::fs::write(settings_root().join("hotkey-active.txt"), spec);
 }
 
 /// Registers the first candidate that works. A failure is reported on the console and never
 /// blocks start-up: the tray menu stays usable.
-unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
+unsafe fn register_hotkey(hwnd: HWND, reload: bool) -> Option<String> {
     let mut explicit = None;
     let mut allow_alt = false;
     let mut worker_args: Vec<String> = Vec::new();
@@ -79,6 +109,12 @@ unsafe fn register_hotkey(hwnd: HWND) -> Option<String> {
         }
     }
     WORKER_ARGS.set(worker_args).ok();
+    if reload {
+        explicit = None; // the command line was for the start; the settings file is the latest word
+    }
+    if explicit.is_none() {
+        explicit = config_value("hotkey");
+    }
     let plan = hotkey::plan(explicit.as_deref(), allow_alt);
     for note in &plan.notes {
         eprintln!("note: {note}");
@@ -148,8 +184,11 @@ pub fn run() -> i32 {
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
 
-        let registered = register_hotkey(hwnd);
-        HOTKEY_SPEC.set(registered.clone().unwrap_or_default()).ok();
+        let registered = register_hotkey(hwnd, false);
+        if let Ok(mut spec) = HOTKEY_SPEC.lock() {
+            *spec = registered.clone().unwrap_or_default();
+        }
+        write_active_hotkey(registered.as_deref().unwrap_or(""));
         add_tray_icon(hwnd);
         match &registered {
             Some(spec) => println!("oxelis-daemon ready. Hotkey: {spec}  (tray icon: right-click for menu)"),
@@ -182,9 +221,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_TRAY => {
-            if (lparam as u32) == WM_RBUTTONUP {
-                show_menu(hwnd);
+            match lparam as u32 {
+                WM_RBUTTONUP => show_menu(hwnd),
+                WM_LBUTTONDBLCLK => open_manager("general"),
+                _ => {}
             }
+            0
+        }
+        WM_RELOAD => {
+            UnregisterHotKey(hwnd, HOTKEY_CAPTURE);
+            let registered = register_hotkey(hwnd, true);
+            if let Ok(mut spec) = HOTKEY_SPEC.lock() {
+                *spec = registered.clone().unwrap_or_default();
+            }
+            write_active_hotkey(registered.as_deref().unwrap_or(""));
+            // the tooltip shows the hotkey
+            let nid = tray_data(hwnd);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
             0
         }
         WM_COMMAND => {
@@ -197,21 +250,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         capture_and_dispatch();
                     });
                 }
-                CMD_PLUGINS => {
-                    // the plugin manager is a window of the worker program: the resident process
-                    // stays as small as it is
-                    match std::env::current_exe().map(|p| p.with_file_name("oxelis-worker.exe")) {
-                        Ok(worker) => {
-                            if let Err(e) = std::process::Command::new(&worker).arg("--plugins").spawn() {
-                                eprintln!("cannot start {}: {e}", worker.display());
-                            }
-                        }
-                        Err(e) => eprintln!("cannot locate the worker: {e}"),
-                    }
-                }
+                CMD_PLUGINS => open_manager("installed"),
+                CMD_SETTINGS => open_manager("general"),
                 CMD_AUTOSTART => {
                     let want = !autostart::is_enabled();
-                    if let Err(e) = autostart::set_enabled(want, registered_hotkey()) {
+                    if let Err(e) = autostart::set_enabled(want, registered_hotkey().as_deref()) {
                         eprintln!("autostart: {e}");
                     }
                 }
@@ -233,6 +276,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// The manager is a window of the worker program: the resident process stays as small as it is.
+fn open_manager(page: &str) {
+    match std::env::current_exe().map(|p| p.with_file_name("oxelis-worker.exe")) {
+        Ok(worker) => {
+            if let Err(e) = std::process::Command::new(&worker).arg("--plugins").arg("--page").arg(page).spawn() {
+                eprintln!("cannot start {}: {e}", worker.display());
+            }
+        }
+        Err(e) => eprintln!("cannot locate the worker: {e}"),
     }
 }
 
@@ -387,6 +442,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let auto_flag = if autostart::is_enabled() { MF_CHECKED } else { MF_UNCHECKED };
     AppendMenuW(menu, MF_STRING | auto_flag, CMD_AUTOSTART, wide(&oxelis_i18n::t("tray.autostart")).as_ptr());
     AppendMenuW(menu, MF_STRING, CMD_PLUGINS, wide(&oxelis_i18n::t("tray.plugins")).as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_SETTINGS, wide(&oxelis_i18n::t("tray.settings")).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_QUIT, wide(&oxelis_i18n::t("tray.quit")).as_ptr());
 
