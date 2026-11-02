@@ -285,6 +285,8 @@ struct State {
     pal: crate::chrome::Palette,
     /// Frame count of the scan line, and whether the system wants no motion.
     scan: i32,
+    /// Frames left of the toolbars' short slide into place.
+    slide: i32,
     calm: bool,
     /// Guide-line colors: a dark band with a white center is visible on any background.
     dark: HBRUSH,
@@ -362,6 +364,8 @@ struct State {
     caret_on: bool,
     /// The list of shortcut keys is shown (F1 or ?).
     help: bool,
+    /// The mouse is on the shortcut card (it gets its grey frame then).
+    help_hover: bool,
     /// Where the plugin buttons of the result screen were drawn last.
     strip_rects: std::cell::RefCell<Vec<(Rect, String)>>,
 }
@@ -470,6 +474,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             accent: CreateSolidBrush(ACCENT),
             pal,
             scan: 0,
+            slide: 0,
             calm: reduced_motion(),
             dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
             white: CreateSolidBrush(WHITE),
@@ -514,6 +519,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             plugin_notice: None,
             caret_on: true,
             help: false,
+            help_hover: false,
             strip_rects: std::cell::RefCell::new(Vec::new()),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -622,6 +628,7 @@ fn inside(r: Rect, p: (i32, i32)) -> bool {
 
 const TIMER_CARET: usize = 7;
 const TIMER_SCAN: usize = 8;
+const TIMER_SLIDE: usize = 9;
 
 thread_local! {
     static CARET_TIMER: Cell<bool> = const { Cell::new(false) };
@@ -643,6 +650,7 @@ unsafe fn caret_timer(hwnd: HWND, typing: bool) {
 }
 
 thread_local! {
+    static SLIDE_TIMER: Cell<bool> = const { Cell::new(false) };
     static SCAN_TIMER: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -653,6 +661,27 @@ fn reduced_motion() -> bool {
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL
     let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut c_void, 0) };
     ok != 0 && on == 0
+}
+
+/// The 16 ms timer of the toolbars' slide exists for the six frames it takes.
+unsafe fn slide_timer(hwnd: HWND, sliding: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    SLIDE_TIMER.with(|on| {
+        if sliding && !on.get() {
+            SetTimer(hwnd, TIMER_SLIDE, 16, None);
+            on.set(true);
+        } else if !sliding && on.get() {
+            KillTimer(hwnd, TIMER_SLIDE);
+            on.set(false);
+        }
+    });
+}
+
+/// How far the toolbars are still off their place, in pixels: they glide in from the side of the
+/// selection they are on, slowing down.
+fn slide_offset(st: &State, below: bool) -> i32 {
+    let d = st.slide * st.slide / 2;
+    if below { d } else { -d }
 }
 
 /// The scan line runs only while something is being recognized: a 40 ms timer that exists for those
@@ -744,7 +773,29 @@ fn outcome_now(st: &mut State) -> Outcome {
     }
 }
 
+/// The shortcut card has no background until the mouse is on it: then a grey frame appears, so that
+/// the list can be read, and goes again when the mouse leaves.
+unsafe fn help_hover(hwnd: HWND, p: (i32, i32)) {
+    let area = STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let st = b.as_mut()?;
+        if !st.help {
+            return None;
+        }
+        let card = help_card(st).0;
+        let now = inside(card, p);
+        (std::mem::replace(&mut st.help_hover, now) != now).then_some(card.inflate(2))
+    });
+    if let Some(r) = area {
+        let rc = to_rect(r);
+        InvalidateRect(hwnd, &rc, 0);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_MOUSEMOVE {
+        help_hover(hwnd, lparam_xy(lparam));
+    }
     match msg {
         WM_ERASEBKGND => 1, // we paint every pixel ourselves
         WM_PAINT => {
@@ -876,6 +927,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let items = host.toolbar(toolbar::items());
                             apply_theme(st, &host);
                             st.ui = (!host.is_empty()).then_some(host);
+                            st.slide = if st.calm { 0 } else { 6 };
                             st.editing = Some(Editing {
                                 rect: r,
                                 drag: None,
@@ -1174,6 +1226,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_TIMER if wparam == TIMER_SLIDE => {
+            let area = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let st = b.as_mut()?;
+                st.slide = (st.slide - 1).max(0);
+                let ed = st.editing.as_ref()?;
+                let (o, _, bw, bh) = bar_geometry(ed, st.width, st.height);
+                let mut r = Rect { x: o.0, y: o.1, w: bw, h: bh };
+                if let Some((o2, _, _, w2, h2)) = options_geometry(st) {
+                    let r2 = Rect { x: o2.0, y: o2.1, w: w2, h: h2 };
+                    let (x0, y0) = (r.x.min(r2.x), r.y.min(r2.y));
+                    r = Rect { x: x0, y: y0, w: r.right().max(r2.right()) - x0, h: r.bottom().max(r2.bottom()) - y0 };
+                }
+                Some(r.inflate(60))
+            });
+            if let Some(r) = area {
+                let rc = to_rect(r);
+                InvalidateRect(hwnd, &rc, 0);
+            }
+            0
+        }
         WM_TIMER if wparam == TIMER_SCAN => {
             let area = STATE.with(|s| {
                 let mut b = s.borrow_mut();
@@ -1456,6 +1529,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                     if let Some(ed) = st.editing.as_mut() {
                         ed.hidden = false;
                     }
+                    st.slide = if st.calm { 0 } else { 6 };
                     st.plugin_notice = None;
                     return true;
                 }
@@ -1482,6 +1556,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                     if let Some(ed) = st.editing.as_mut() {
                         ed.hidden = now;
                     }
+                    st.slide = if st.calm || now { 0 } else { 6 };
                     st.popup = None;
                     st.plugin_notice = now.then(|| oxelis_i18n::t("ov.bar_hidden"));
                 }
@@ -2425,6 +2500,7 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
         return;
     }
     let (origin, rects, bw, bh) = bar_geometry(ed, st.width, st.height);
+    let origin = (origin.0, origin.1 + slide_offset(st, origin.1 > ed.rect.y));
     let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
     chrome_box(dc, st, bar);
     let old = SelectObject(dc, st.font);
@@ -2578,27 +2654,46 @@ fn help_card(st: &State) -> (Rect, Rect) {
     (card, Rect { x: card.right() - 36, y: card.y + 4, w: 32, h: 28 })
 }
 
+/// Text with a one-pixel shadow in the panel colour, so that it can be read on any screen without a
+/// background behind it.
+unsafe fn shadow_text(dc: HDC, st: &State, text: &str, r: RECT, flags: u32, color: u32, shadow: bool) {
+    let w = wide(text);
+    if shadow {
+        SetTextColor(dc, cr(st.pal.bg));
+        for (dx, dy) in [(1, 1), (-1, 1), (1, -1), (-1, -1)] {
+            let mut rs = RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
+            DrawTextW(dc, w.as_ptr(), -1, &mut rs, flags);
+        }
+    }
+    SetTextColor(dc, cr(color));
+    let mut rr = r;
+    DrawTextW(dc, w.as_ptr(), -1, &mut rr, flags);
+}
+
 unsafe fn draw_help(dc: HDC, st: &State) {
     let (card, close) = help_card(st);
-    chrome_glass(dc, st, card, 0xA0);
+    // no background; the grey frame only while the mouse is on the card
+    let framed = st.help_hover;
+    if framed {
+        chrome_glass(dc, st, card, 0xD0);
+    }
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, cr(st.pal.text));
-    let mut head = RECT { left: card.x + 14, top: card.y + 8, right: close.x, bottom: card.y + 34 };
-    DrawTextW(dc, wide(&oxelis_i18n::t("ov.help.title")).as_ptr(), -1, &mut head, DT_SINGLELINE | DT_NOPREFIX);
+    let sh = !framed;
+    let one = DT_SINGLELINE | DT_NOPREFIX;
+    let head = RECT { left: card.x + 14, top: card.y + 8, right: close.x, bottom: card.y + 34 };
+    shadow_text(dc, st, &oxelis_i18n::t("ov.help.title"), head, one, st.pal.text, sh);
     // the button that hides the list
-    let mut x = to_rect(close);
-    DrawTextW(dc, wide("✕").as_ptr(), -1, &mut x, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    let lineb = CreateSolidBrush(cr(st.pal.line));
+    shadow_text(dc, st, "✕", to_rect(close), one | DT_CENTER | DT_VCENTER, st.pal.text, sh);
+    let lineb = CreateSolidBrush(cr(st.pal.dim));
     FillRect(dc, &RECT { left: card.x + 8, top: card.y + 36, right: card.right() - 8, bottom: card.y + 37 }, lineb);
     DeleteObject(lineb);
     for (i, (keys, what)) in help_lines(st).iter().enumerate() {
         let y = card.y + 42 + i as i32 * HELP_ROW;
         if keys.is_empty() {
             // a heading: the kind of input the rows below belong to
-            SetTextColor(dc, cr(st.pal.dim));
-            let mut rh = RECT { left: card.x + 14, top: y + 2, right: card.right() - 10, bottom: y + HELP_ROW + 2 };
-            DrawTextW(dc, wide(what).as_ptr(), -1, &mut rh, DT_SINGLELINE | DT_NOPREFIX);
+            let rh = RECT { left: card.x + 14, top: y + 2, right: card.right() - 10, bottom: y + HELP_ROW + 2 };
+            shadow_text(dc, st, what, rh, one, st.pal.dim, sh);
             continue;
         }
         // the keys as keycaps, one box per key; "+" between the keys of a combination
@@ -2609,28 +2704,28 @@ unsafe fn draw_help(dc: HDC, st: &State) {
             }
             for (k, key) in alt.iter().enumerate() {
                 if k > 0 {
-                    SetTextColor(dc, cr(st.pal.dim));
-                    let mut rp = RECT { left: kx, top: y, right: kx + 12, bottom: y + HELP_ROW };
-                    DrawTextW(dc, wide("+").as_ptr(), -1, &mut rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    let rp = RECT { left: kx, top: y, right: kx + 12, bottom: y + HELP_ROW };
+                    shadow_text(dc, st, "+", rp, one | DT_CENTER | DT_VCENTER, st.pal.dim, sh);
                     kx += 12;
                 }
                 let kw = (text_size(dc, key).0 + 16).max(24);
                 let cap = RECT { left: kx, top: y + 1, right: kx + kw, bottom: y + HELP_ROW - 2 };
-                let (face, edge) = (CreateSolidBrush(cr(st.pal.hover)), CreateSolidBrush(cr(st.pal.line)));
-                FillRect(dc, &cap, face);
+                let edge = CreateSolidBrush(cr(if framed { st.pal.line } else { st.pal.dim }));
+                if framed {
+                    let face = CreateSolidBrush(cr(st.pal.hover));
+                    FillRect(dc, &cap, face);
+                    DeleteObject(face);
+                }
                 FrameRect(dc, &cap, edge);
                 FillRect(dc, &RECT { left: cap.left, top: cap.bottom - 2, right: cap.right, bottom: cap.bottom }, edge);
-                DeleteObject(face);
                 DeleteObject(edge);
-                SetTextColor(dc, cr(st.pal.text));
-                let mut rt = RECT { left: cap.left, top: cap.top, right: cap.right, bottom: cap.bottom - 2 };
-                DrawTextW(dc, wide(key).as_ptr(), -1, &mut rt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let rt = RECT { left: cap.left, top: cap.top, right: cap.right, bottom: cap.bottom - 2 };
+                shadow_text(dc, st, key, rt, one | DT_CENTER | DT_VCENTER, st.pal.text, sh);
                 kx += kw;
             }
         }
-        SetTextColor(dc, cr(st.pal.text));
-        let mut rd = RECT { left: card.x + 14 + HELP_KEYS_W, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
-        DrawTextW(dc, wide(what).as_ptr(), -1, &mut rd, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        let rd = RECT { left: card.x + 14 + HELP_KEYS_W, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
+        shadow_text(dc, st, what, rd, one | DT_END_ELLIPSIS, st.pal.text, sh);
     }
     SelectObject(dc, old);
 }
@@ -2696,6 +2791,7 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
 /// The second row: the options of the active tool, and the popup under the colour or width cell.
 unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     let Some((origin, items, rects, bw, bh)) = options_geometry(st) else { return };
+    let origin = (origin.0, origin.1 + slide_offset(st, ed.rect.y < origin.1));
     let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
     chrome_box(dc, st, bar);
     let old = SelectObject(dc, st.font);
@@ -2899,6 +2995,8 @@ unsafe fn paint(hwnd: HWND) {
     caret_timer(hwnd, typing);
     let scanning = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| !st.calm && st.chosen.is_some() && (st.phase == Phase::Recognizing || st.accurate_pending)));
     scan_timer(hwnd, scanning);
+    let sliding = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.slide > 0));
+    slide_timer(hwnd, sliding);
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps); // may send WM_ERASEBKGND, so no state borrow is held yet
     let pr = ps.rcPaint;
