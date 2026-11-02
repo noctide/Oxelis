@@ -195,6 +195,24 @@ fn write_settings_with(
     write_atomically(&path, &serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default())
 }
 
+/// The declared `keys` whose entered value did not come back when the settings were read again
+/// (an empty entry means "no value" and is not expected back). Used to avoid telling the user
+/// that something was saved when it was not.
+pub fn unsaved_keys(keys: &[String], entered: &std::collections::HashMap<String, String>, read_back: &std::collections::HashMap<String, String>) -> Vec<String> {
+    keys.iter()
+        .filter(|k| {
+            let want = entered.get(*k).map(|v| v.trim()).unwrap_or("");
+            match (want.is_empty(), read_back.get(*k)) {
+                (true, None) => false,
+                (true, Some(_)) => true,
+                (false, Some(got)) => got != want,
+                (false, None) => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +231,18 @@ mod tests {
 
     fn xor_protector() -> Protector {
         Protector { protect: |b| Some(b.iter().map(|x| x ^ 0x5a).collect()), unprotect: |b| Some(b.iter().map(|x| x ^ 0x5a).collect()) }
+    }
+
+    #[test]
+    fn a_setting_that_did_not_come_back_is_reported() {
+        let keys = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let entered = HashMap::from([("a".to_string(), " 1 ".to_string()), ("b".to_string(), "2".to_string()), ("c".to_string(), "".to_string())]);
+        let ok = HashMap::from([("a".to_string(), "1".to_string()), ("b".to_string(), "2".to_string())]);
+        assert!(unsaved_keys(&keys, &entered, &ok).is_empty());
+        let lost = HashMap::from([("a".to_string(), "1".to_string())]);
+        assert_eq!(unsaved_keys(&keys, &entered, &lost), vec!["b"]);
+        let stale = HashMap::from([("a".to_string(), "1".to_string()), ("b".to_string(), "2".to_string()), ("c".to_string(), "old".to_string())]);
+        assert_eq!(unsaved_keys(&keys, &entered, &stale), vec!["c"], "an emptied value must be gone");
     }
 
     #[test]

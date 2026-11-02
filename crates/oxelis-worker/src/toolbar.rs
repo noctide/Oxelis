@@ -158,6 +158,38 @@ pub fn place_with(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32, ab
     (x, y)
 }
 
+/// Where the tooltip of a bar goes: on the side of `bar` that the other bar is not on; if that side
+/// has no room, beyond the other bar.
+pub fn tip_y(bar: Rect, other: Option<Rect>, lh: i32, height: i32) -> i32 {
+    let above = bar.y - 6 - lh;
+    let below = bar.bottom() + 6;
+    match other {
+        None => {
+            if below + lh <= height {
+                below
+            } else {
+                above.max(0)
+            }
+        }
+        Some(o) if o.y >= bar.y => {
+            // the other bar is below: prefer above, else under the other bar
+            if above >= 0 {
+                above
+            } else {
+                (o.bottom() + 6).min((height - lh).max(0))
+            }
+        }
+        Some(o) => {
+            // the other bar is above: prefer below, else over the other bar
+            if below + lh <= height {
+                below
+            } else {
+                (o.y - 6 - lh).max(0)
+            }
+        }
+    }
+}
+
 /// The item under `p` (frame coordinates), given the bar's top-left corner.
 pub fn hit(rects: &[Rect], origin: (i32, i32), p: (i32, i32)) -> Option<usize> {
     rects.iter().position(|r| {
@@ -248,6 +280,26 @@ mod tests {
         assert_eq!(options("pick", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["pick:format", "pick:sample"]);
         // nothing of the first row is left grey
         assert!(items().iter().all(|i| i.enabled), "{:?}", items().iter().filter(|i| !i.enabled).map(|i| i.id).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_tooltip_never_lands_on_the_other_bar() {
+        let bar = Rect { x: 100, y: 400, w: 500, h: 44 };
+        let below_row = Rect { x: 100, y: 446, w: 400, h: 44 };
+        let above_row = Rect { x: 100, y: 354, w: 400, h: 44 };
+        // the options row is under the bar: the tip goes above it
+        assert_eq!(tip_y(bar, Some(below_row), 24, 1080), 400 - 6 - 24);
+        // the options row is above the bar: the tip goes below it
+        assert_eq!(tip_y(bar, Some(above_row), 24, 1080), 444 + 6);
+        // no options row: below, or above when there is no room below
+        assert_eq!(tip_y(bar, None, 24, 1080), 450);
+        assert_eq!(tip_y(Rect { x: 0, y: 1040, w: 500, h: 44 }, None, 24, 1080), 1040 - 6 - 24);
+        // no room above the bar: beyond the options row, not on it
+        let top_bar = Rect { x: 0, y: 10, w: 500, h: 44 };
+        let row = Rect { x: 0, y: 56, w: 400, h: 44 };
+        let y = tip_y(top_bar, Some(row), 24, 1080);
+        assert!(y >= row.bottom(), "{y}");
+    }
     }
 
     #[test]

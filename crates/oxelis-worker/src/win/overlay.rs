@@ -2142,8 +2142,9 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
         let tip = if item_enabled(st, ed.items[i].id) { oxelis_i18n::t(ed.items[i].tip) } else { oxelis_i18n::tf("tb.not_ready", &[&oxelis_i18n::t(ed.items[i].tip)]) };
         let (wtext, lw, lh) = measure_label(dc, st, &tip, (select::LABEL_MAX_W, select::LABEL_MAX_H));
         let x = (origin.0 + rects[i].x).min(st.width - lw).max(0);
-        let below = bar.bottom() + 6;
-        let y = if below + lh <= st.height { below } else { (bar.y - 6 - lh).max(0) };
+        // on the side away from the options row, so that no tip hides a button
+        let second = options_geometry(st).map(|(o, _, _, w, h)| Rect { x: o.0, y: o.1, w, h });
+        let y = toolbar::tip_y(bar, second, lh, st.height);
         paint_label(dc, st, &wtext, x, y, lw, lh);
     }
 }
@@ -2309,8 +2310,9 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     if let Some(k) = ed.hover_item.and_then(|i| i.checked_sub(1000)).filter(|&k| k < items.len()) {
         let (wtext, lw, lh) = measure_label(dc, st, &oxelis_i18n::t(items[k].tip), (select::LABEL_MAX_W, select::LABEL_MAX_H));
         let x = (origin.0 + rects[k].x).min(st.width - lw).max(0);
-        let below = bar.bottom() + 6;
-        let y = if below + lh <= st.height { below } else { (bar.y - 6 - lh).max(0) };
+        let (main_origin, _, main_w, main_h) = bar_geometry(ed, st.width, st.height);
+        let main_bar = Rect { x: main_origin.0, y: main_origin.1, w: main_w, h: main_h };
+        let y = toolbar::tip_y(bar, Some(main_bar), lh, st.height);
         paint_label(dc, st, &wtext, x, y, lw, lh);
     }
     if let Some(pop) = &st.popup {

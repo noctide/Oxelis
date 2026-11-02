@@ -5,7 +5,7 @@
 
 use super::translate::plugins_root;
 use oxelis_plugins::catalog::{self, Entry, Tier};
-use oxelis_plugins::{scan, write_settings, read_settings, Activation, Found, Manifest, State, Trust};
+use oxelis_plugins::{scan, unsaved_keys, write_settings, read_settings, Activation, Found, Manifest, State, Trust};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -454,18 +454,45 @@ unsafe fn toggle(parent: HWND) {
     });
 }
 
+/// Finishes an input-method composition in the box: text that is still being composed is not in
+/// the box yet, so reading the box would find it empty.
+unsafe fn commit_ime(edit: HWND) {
+    use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_COMPLETE, NI_COMPOSITIONSTR};
+    let himc = ImmGetContext(edit);
+    if !himc.is_null() {
+        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+        ImmReleaseContext(edit, himc);
+    }
+}
+
 unsafe fn save_settings(parent: HWND) {
-    let outcome = WINDOW.with(|w| -> Option<Result<(), String>> {
+    // what is in the boxes now, wherever the keyboard focus is
+    WINDOW.with(|w| {
+        if let Some(win) = w.borrow().as_ref() {
+            for e in win.edits {
+                commit_ime(e);
+            }
+        }
+    });
+    let outcome = WINDOW.with(|w| -> Option<Result<usize, String>> {
         let b = w.borrow();
         let win = b.as_ref()?;
         let m = win.items[selected(win)?].manifest()?.clone();
         let keys: Vec<String> = m.settings.iter().take(ROWS).map(|s| s.key.clone()).collect();
         let values: HashMap<String, String> = keys.iter().enumerate().map(|(i, k)| (k.clone(), get_text(win.edits[i]))).collect();
         let secret: Vec<String> = m.settings.iter().filter(|s| s.secret).map(|s| s.key.clone()).collect();
-        Some(write_settings(&win.root, &m.id, &keys, &secret, &values))
+        Some(write_settings(&win.root, &m.id, &keys, &secret, &values).and_then(|_| {
+            // read the file again: the window says "saved" only when the values are really there
+            let lost = unsaved_keys(&keys, &values, &read_settings(&win.root, &m.id));
+            if lost.is_empty() {
+                Ok(values.values().filter(|v| !v.trim().is_empty()).count())
+            } else {
+                Err(oxelis_i18n::tf("mgr.save_mismatch", &[&lost.join(", ")]))
+            }
+        }))
     });
     match outcome {
-        Some(Ok(())) => set_text(parent, &oxelis_i18n::t("mgr.title_saved")),
+        Some(Ok(n)) => set_text(parent, &oxelis_i18n::tf("mgr.title_saved_n", &[&n])),
         Some(Err(e)) => {
             MessageBoxW(parent, wide(&oxelis_i18n::tf("mgr.save_failed", &[&e])).as_ptr(), wide(&oxelis_i18n::t("mgr.title")).as_ptr(), 0);
         }
