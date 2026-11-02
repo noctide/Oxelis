@@ -124,6 +124,8 @@ struct ToolOptions {
     local: &'static str,
     /// Sizes: text height, numbered disc radius, eraser radius, mosaic block, lens radius, marker width.
     text_px: f32,
+    /// A rectangle round typed text (off by default).
+    text_border: bool,
     number_r: f32,
     erase_r: f32,
     block: f32,
@@ -134,7 +136,7 @@ struct ToolOptions {
 impl Default for ToolOptions {
     fn default() -> Self {
         let color = toolbar::PALETTE[0];
-        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, corner: 0.0, local: "mosaic", text_px: 24.0, number_r: 14.0, erase_r: 16.0, block: 10.0, lens_r: 70.0, marker_w: 18.0 }
+        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, corner: 0.0, local: "mosaic", text_px: 24.0, text_border: false, number_r: 14.0, erase_r: 16.0, block: 10.0, lens_r: 70.0, marker_w: 18.0 }
     }
 }
 
@@ -305,6 +307,8 @@ struct State {
     plugin_notice: Option<String>,
     /// The text caret is in its visible half of the blink.
     caret_on: bool,
+    /// The list of shortcut keys is shown (F1 or ?).
+    help: bool,
     /// Where the plugin buttons of the result screen were drawn last.
     strip_rects: std::cell::RefCell<Vec<(Rect, String)>>,
 }
@@ -453,6 +457,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             panel_lines: std::collections::HashMap::new(),
             plugin_notice: None,
             caret_on: true,
+            help: false,
             strip_rects: std::cell::RefCell::new(Vec::new()),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -832,6 +837,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return false };
                 let (w, h) = (st.width, st.height);
+                // the button that hides the shortcut list
+                if st.help && inside(help_card(st).1, p) {
+                    st.help = false;
+                    return false;
+                }
                 // an open popup takes the click first; the mouse stays with it while dragging
                 if st.popup.is_some() {
                     popup_press(st, p);
@@ -1027,6 +1037,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONDOWN if result_phase() => {
             // a click outside the selection and its panels: choose another region
             let p = lparam_xy(lparam);
+            let close_help = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                match b.as_mut() {
+                    Some(st) if st.help && inside(help_card(st).1, p) => {
+                        st.help = false;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if close_help {
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             // a plugin's button under the result panel
             let clicked = STATE.with(|s| s.borrow().as_ref().and_then(|st| st.strip_rects.borrow().iter().find(|(r, _)| inside(*r, p)).map(|(_, id)| id.clone())));
             if let Some(id) = clicked {
@@ -1320,7 +1344,38 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
             return;
         }
         if key == VK_ESCAPE {
-            cancel(hwnd);
+            // Esc closes the shortcut list first, then leaves the colour picker, and only then the overlay
+            let handled = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let Some(st) = b.as_mut() else { return false };
+                if st.help {
+                    st.help = false;
+                    return true;
+                }
+                if st.tool == Some("pick") && st.phase == Phase::Editing {
+                    st.tool = None;
+                    st.pick.copied = None;
+                    if let Some(ed) = st.editing.as_mut() {
+                        ed.hidden = false;
+                    }
+                    st.plugin_notice = None;
+                    return true;
+                }
+                false
+            });
+            if handled {
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                cancel(hwnd);
+            }
+        } else if key == 0x70 || (key == 0xBF && GetKeyState(VK_SHIFT as i32) < 0) {
+            // F1 or ?: the list of shortcut keys
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.help = !st.help;
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
         } else if (key == VK_TAB || key == b'H' as u16) && !ctrl && editing() {
             // one key hides the toolbars (to see and work on the whole picture) and brings them back
             STATE.with(|s| {
@@ -1608,6 +1663,7 @@ fn apply_option(st: &mut State, id: &str) {
         "line:arrow" => st.opts.heads = 1,
         "line:double" => st.opts.heads = 2,
         "dash" => st.opts.dashed = !st.opts.dashed,
+        "border" => st.opts.text_border = !st.opts.text_border,
         "local:mosaic" | "local:lens" | "local:focus" | "local:marker" => {
             st.opts.local = match id {
                 "local:lens" => "lens",
@@ -1757,7 +1813,12 @@ fn commit_draft(st: &mut State) {
 fn typing_annotation(st: &State) -> Option<Annotation> {
     let t = st.typing.as_ref()?;
     let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
-    Some(Annotation { kind: Kind::Text { at: t.at, mask }, color: st.opts.color, width: 1.0, dashed: false })
+    Some(Annotation { kind: Kind::Text { at: t.at, mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false })
+}
+
+/// How thick the border of typed text is: a thin line that grows with the letters.
+fn text_border_width(st: &State) -> f32 {
+    (st.opts.text_px / 14.0).max(1.5)
 }
 
 /// The caret: a bar after the last typed character, as tall as the line, on the click's height.
@@ -1778,7 +1839,7 @@ fn commit_typing(st: &mut State) {
     if let Some(t) = st.typing.take() {
         if !t.text.trim().is_empty() {
             let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
-            st.doc.add(Annotation { kind: Kind::Text { at: t.at, mask }, color: st.opts.color, width: 1.0, dashed: false });
+            st.doc.add(Annotation { kind: Kind::Text { at: t.at, mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false });
         }
     }
 }
@@ -1967,9 +2028,21 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
                 st.tool = if st.tool == Some(tool) { None } else { Some(tool) };
                 st.popup = None;
                 st.pick.copied = None;
+                // picking a colour needs the whole screen: the toolbars step aside (Tab brings them back,
+                // Esc leaves the picker)
+                let picking = st.tool == Some("pick");
+                if let Some(ed) = st.editing.as_mut() {
+                    ed.hidden = picking;
+                }
+                st.plugin_notice = picking.then(|| oxelis_i18n::t("ov.pick_mode"));
             }
         }),
         "pin" => pin_selection(hwnd),
+        "help" => STATE.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                st.help = !st.help;
+            }
+        }),
         "undo" | "redo" | "clear" => STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 match id {
@@ -2316,9 +2389,6 @@ unsafe fn draw_extras(dc: HDC, st: &State, ed: &Editing) {
         SelectObject(dc, old_pen);
         DeleteObject(pen);
     }
-    if st.tool == Some("pick") {
-        draw_loupe(dc, st);
-    }
     // the blinking caret of the text being typed
     if st.caret_on {
         if let Some(c) = caret_rect(st) {
@@ -2351,6 +2421,56 @@ fn loupe_frame(st: &State, cursor: (i32, i32)) -> (Rect, i32, i32) {
     }
     let (px, py) = select::place_beside(cursor, w + 6, h + 6, 22, (st.width, st.height), &avoid);
     (Rect { x: px, y: py, w: w + 6, h: h + 6 }, w, h)
+}
+
+/// The shortcut keys that apply now, as (keys, what they do).
+fn help_lines(st: &State) -> Vec<(String, String)> {
+    let mut text = oxelis_i18n::t(if st.phase == Phase::Editing { "ov.help.edit" } else { "ov.help.result" });
+    if st.phase == Phase::Editing && st.tool == Some("pick") {
+        text = format!("{}\n{text}", oxelis_i18n::t("ov.help.pick"));
+    }
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| match l.split_once('\t') {
+            Some((k, d)) => (k.trim().to_string(), d.trim().to_string()),
+            None => (String::new(), l.trim().to_string()),
+        })
+        .collect()
+}
+
+const HELP_W: i32 = 500;
+const HELP_ROW: i32 = 22;
+
+/// The shortcut list's card (top right of the screen) and its close button.
+fn help_card(st: &State) -> (Rect, Rect) {
+    let rows = help_lines(st).len() as i32;
+    let card = Rect { x: (st.width - HELP_W - 16).max(0), y: 16, w: HELP_W, h: 40 + rows * HELP_ROW + 12 };
+    (card, Rect { x: card.right() - 36, y: card.y + 4, w: 32, h: 28 })
+}
+
+unsafe fn draw_help(dc: HDC, st: &State) {
+    let (card, close) = help_card(st);
+    FillRect(dc, &to_rect(card), st.label_bg);
+    FrameRect(dc, &to_rect(card), st.accent);
+    let old = SelectObject(dc, st.font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, WHITE);
+    let mut head = RECT { left: card.x + 14, top: card.y + 8, right: close.x, bottom: card.y + 34 };
+    DrawTextW(dc, wide(&oxelis_i18n::t("ov.help.title")).as_ptr(), -1, &mut head, DT_SINGLELINE | DT_NOPREFIX);
+    // the button that hides the list
+    let mut x = to_rect(close);
+    DrawTextW(dc, wide("✕").as_ptr(), -1, &mut x, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    FillRect(dc, &RECT { left: card.x + 8, top: card.y + 36, right: card.right() - 8, bottom: card.y + 37 }, st.accent);
+    for (i, (keys, what)) in help_lines(st).iter().enumerate() {
+        let y = card.y + 42 + i as i32 * HELP_ROW;
+        SetTextColor(dc, rgb(0x9D, 0xB8, 0xFF));
+        let mut rk = RECT { left: card.x + 14, top: y, right: card.x + 190, bottom: y + HELP_ROW };
+        DrawTextW(dc, wide(keys).as_ptr(), -1, &mut rk, DT_SINGLELINE | DT_NOPREFIX);
+        SetTextColor(dc, WHITE);
+        let mut rd = RECT { left: card.x + 196, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
+        DrawTextW(dc, wide(what).as_ptr(), -1, &mut rd, DT_SINGLELINE | DT_NOPREFIX);
+    }
+    SelectObject(dc, old);
 }
 
 /// The picker's panel: the pixels around the cursor blown up, the colour under it in every format.
@@ -2434,6 +2554,7 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
             "line:arrow" => st.opts.heads == 1,
             "line:double" => st.opts.heads == 2,
             "dash" => st.opts.dashed,
+            "border" => st.opts.text_border,
             "local:mosaic" => st.opts.local == "mosaic",
             "local:lens" => st.opts.local == "lens",
             "local:focus" => st.opts.local == "focus",
@@ -2578,7 +2699,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
                 // not a line: a disc as big as the size says, or the text itself
                 if st.tool == Some("text") {
                     let mask = textmask::render(&oxelis_i18n::t("ov.text_sample"), (st.opts.text_px as i32).min(ph - 6), false);
-                    Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), mask }, color: st.opts.color, width: 1.0, dashed: false }
+                    Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), mask, border: false }, color: st.opts.color, width: 1.0, dashed: false }
                 } else {
                     let r = (value / 2.0).clamp(2.0, ph as f32 / 2.0 - 2.0);
                     let pts: Vec<(f32, f32)> = (0..40).map(|i| (pw as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).cos(), ph as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).sin())).collect();
@@ -2666,6 +2787,10 @@ unsafe fn paint(hwnd: HWND) {
                         let below = if ed.hidden { ed.rect.bottom() } else { origin.1 + bar_h + options_geometry(st).map_or(0, |o| o.4 + 2) };
                         st.panel_rects.borrow_mut().clear();
                         draw_plugin_panels(mem, st, ed.rect, below);
+                        // the picker's panel last: nothing may cover it
+                        if st.tool == Some("pick") {
+                            draw_loupe(mem, st);
+                        }
                     }
                 }
                 Phase::Recognizing | Phase::Result => {
@@ -2681,6 +2806,9 @@ unsafe fn paint(hwnd: HWND) {
                 }
             }
 
+            if st.help && st.phase != Phase::Selecting {
+                draw_help(mem, st);
+            }
             if let (Some(text), true) = (&st.plugin_notice, st.phase != Phase::Selecting) {
                 draw_label(mem, st, text, None);
             }

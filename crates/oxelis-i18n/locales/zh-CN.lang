@@ -50,6 +50,34 @@ opt.pick_sample = 取样：1 个像素 / 3×3 平均 / 5×5 平均
 opt.dash = 实线 / 虚线
 opt.width = 粗细（在画面上滚轮也能调）
 ov.select_hint = 拖动鼠标选择区域   ·   Esc 或右键取消
+opt.border = 文字边框（默认没有）
+tb.help = 快捷键（F1）
+ov.pick_mode = 正在取色。Esc 退出取色，Tab 显示工具条
+ov.help.title = 快捷键   （F1 或 ? 隐藏这个列表）
+ov.help.edit = R\t识别文字
+T\t翻译
+Enter、Ctrl+C\t复制图片并关闭
+Ctrl+S\t保存为 PNG
+Ctrl+Z、Ctrl+Y\t撤回、恢复
+Tab、H\t隐藏或显示工具条
+鼠标滚轮\t工具的大小（粗细、字号、橡皮擦…）
+缩放选区时按 Shift\t保持比例
+F1、?\t显示或隐藏这个列表
+Esc\t取消
+ov.help.pick = 1–6\t按对应格式复制颜色
+Shift\t切换点击时复制的格式
+方向键\t光标移动一个像素
+Esc\t退出取色
+ov.help.result = Ctrl+C\t复制文字
+Enter\t复制文字并关闭
+T\t翻译
+Y\t复制译文
+I\t显示或隐藏图标占位符
+G\t显示或隐藏网格
+Tab\t切换快速 / 精准结果
+鼠标滚轮\t滚动文字
+F1、?\t显示或隐藏这个列表
+Esc\t关闭
 ov.bar_hidden = 工具条已隐藏，按 Tab（或 H）再显示
 ov.notice.accurate_failed = 精准识别失败，保留了快速结果
 ov.notice.accurate_updated = 已更新为精准结果

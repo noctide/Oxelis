@@ -40,6 +40,7 @@ pub fn items() -> Vec<Item> {
         item("pick", "tb.pick", "⌖", 2, true, false),
         item("translate", "tb.translate", "tb.glyph.translate", 3, true, true),
         item("ocr", "tb.ocr", "tb.glyph.ocr", 3, true, false),
+        item("help", "tb.help", "?", 4, true, false),
         item("pin", "tb.pin", "tb.glyph.pin", 4, true, false),
         item("copy", "tb.copy", "⧉", 4, true, false),
         item("save", "tb.save", "tb.glyph.save", 4, true, false),
@@ -70,6 +71,7 @@ pub fn options(tool: &str, sub: &str) -> Vec<Item> {
             v.push(item("line:double", "opt.double", "⤢", 0, true, false));
         }
         "text" => {
+            v.push(item("border", "opt.border", "▭", 0, true, false));
             v.push(item("color", "opt.color", "", 1, true, false));
             v.push(item("size", "opt.font_size", "", 1, true, false));
             return v;
@@ -270,7 +272,7 @@ mod tests {
 
     #[test]
     fn every_tool_has_its_options_and_every_button_but_the_history_works() {
-        assert_eq!(options("text", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
+        assert_eq!(options("text", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["border", "color", "size"]);
         assert_eq!(options("number", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
         assert_eq!(options("eraser", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["size"]);
         let local = |sub: &str| options("local", sub).iter().map(|i| i.id).collect::<Vec<_>>();

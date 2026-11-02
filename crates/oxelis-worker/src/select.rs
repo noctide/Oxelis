@@ -27,9 +27,10 @@ impl Rect {
     }
 }
 
-/// Where to put a `w x h` panel beside `cursor`: the first of right-below, left-below, right-above,
-/// left-above that is on the screen and touches none of `avoid` (the toolbars); when none is free,
-/// the one that covers the least of them. `gap` is the distance from the cursor.
+/// Where to put a `w x h` panel beside `cursor`: among the four corners around the cursor and the
+/// places just above or below each of the `avoid` rectangles (the toolbars), the nearest one that is
+/// on the screen, covers none of `avoid` and does not cover the cursor. When none is free, the
+/// one that covers the least. `gap` is the distance from the cursor.
 pub fn place_beside(cursor: (i32, i32), w: i32, h: i32, gap: i32, screen: (i32, i32), avoid: &[Rect]) -> (i32, i32) {
     let overlap = |r: &Rect| -> i64 {
         avoid
@@ -41,18 +42,37 @@ pub fn place_beside(cursor: (i32, i32), w: i32, h: i32, gap: i32, screen: (i32, 
             .sum()
     };
     let (cx, cy) = cursor;
-    let candidates = [(cx + gap, cy + gap), (cx - gap - w, cy + gap), (cx + gap, cy - gap - h), (cx - gap - w, cy - gap - h)];
+    let max_x = (screen.0 - w).max(0);
+    let max_y = (screen.1 - h).max(0);
+    let mut candidates = vec![(cx + gap, cy + gap), (cx - gap - w, cy + gap), (cx + gap, cy - gap - h), (cx - gap - w, cy - gap - h)];
+    for a in avoid {
+        // slid along the toolbar: just above it and just below it, to either side of the cursor
+        for x in [cx + gap, cx - gap - w] {
+            for y in [a.y - h - 4, a.bottom() + 4] {
+                candidates.push((x.clamp(0, max_x), y));
+            }
+        }
+    }
     let on_screen = |p: &(i32, i32)| p.0 >= 0 && p.1 >= 0 && p.0 + w <= screen.0 && p.1 + h <= screen.1;
     let rect = |p: &(i32, i32)| Rect { x: p.0, y: p.1, w, h };
-    if let Some(p) = candidates.iter().find(|p| on_screen(p) && overlap(&rect(p)) == 0) {
+    let covers_cursor = |p: &(i32, i32)| cx >= p.0 - 6 && cx <= p.0 + w + 6 && cy >= p.1 - 6 && cy <= p.1 + h + 6;
+    let dist = |p: &(i32, i32)| {
+        let (dx, dy) = ((p.0 + w / 2 - cx) as i64, (p.1 + h / 2 - cy) as i64);
+        dx * dx + dy * dy
+    };
+    let usable = |p: &(i32, i32)| on_screen(p) && overlap(&rect(p)) == 0 && !covers_cursor(p);
+    // the four plain corners first, in order of preference
+    if let Some(p) = candidates[..4].iter().find(|p| usable(p)) {
+        return *p;
+    }
+    // then the nearest place along a toolbar
+    let mut free: Vec<(i64, usize, (i32, i32))> = candidates.iter().enumerate().skip(4).filter(|(_, p)| usable(p)).map(|(i, p)| (dist(p), i, *p)).collect();
+    free.sort();
+    if let Some((_, _, p)) = free.first() {
         return *p;
     }
     // none is free: clamp each to the screen and take the one that hides the least
-    candidates
-        .iter()
-        .map(|p| ((p.0.clamp(0, (screen.0 - w).max(0))), (p.1.clamp(0, (screen.1 - h).max(0)))))
-        .min_by_key(|p| overlap(&rect(p)))
-        .unwrap_or((0, 0))
+    candidates.iter().map(|p| (p.0.clamp(0, max_x), p.1.clamp(0, max_y))).min_by_key(|p| overlap(&rect(p))).unwrap_or((0, 0))
 }
 
 /// Rectangle spanned by two corner points, whichever direction the user dragged.
@@ -184,6 +204,12 @@ mod tests {
         let p = place_beside((250, 400), 400, 200, 24, screen, &[bar]);
         let r = Rect { x: p.0, y: p.1, w: 400, h: 200 };
         assert!(r.bottom() <= bar.y || r.y >= bar.bottom() || r.right() <= bar.x || r.x >= bar.right(), "{p:?} covers the bar");
+        // close to the toolbar the panel slides along it instead of being covered by it
+        let near = Rect { x: 100, y: 120, w: 600, h: 44 };
+        let p = place_beside((300, 100), 400, 200, 24, screen, &[near]);
+        let r = Rect { x: p.0, y: p.1, w: 400, h: 200 };
+        let clear = r.bottom() <= near.y || r.y >= near.bottom() || r.right() <= near.x || r.x >= near.right();
+        assert!(clear && !(300 >= r.x && 300 <= r.right() && 100 >= r.y && 100 <= r.bottom()), "{p:?}");
         // no free place at all: still on the screen
         let wide = Rect { x: 0, y: 0, w: 1920, h: 1080 };
         let p = place_beside((960, 540), 400, 200, 24, screen, &[wide]);

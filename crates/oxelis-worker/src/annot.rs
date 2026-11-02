@@ -17,8 +17,9 @@ pub enum Kind {
     Freeform(Vec<Pt>),
     /// A translucent marker stroke.
     Marker(Vec<Pt>),
-    /// Text, rendered to a coverage mask when it was typed; `at` is the top-left corner.
-    Text { at: Pt, mask: Mask },
+    /// Text, rendered to a coverage mask when it was typed; `at` is the top-left corner. With `border` a
+/// rectangle (as thick as the annotation's `width`) is drawn round it.
+    Text { at: Pt, mask: Mask, border: bool },
     /// A numbered disc: `at` is its centre, `mask` the digits (drawn white on the disc).
     Number { at: Pt, n: u32, radius: f32, mask: Mask },
     /// The picture under the box, blocked into squares of `block` pixels.
@@ -165,9 +166,14 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
         Kind::Pen(pts) => raster::stroke(s, &shift(pts, origin), false, a.width, a.color, dash),
         Kind::Freeform(pts) => raster::stroke(s, &shift(pts, origin), true, a.width, a.color, dash),
         Kind::Marker(pts) => raster::stroke_alpha(s, &shift(pts, origin), false, a.width, a.color, None, 0.4),
-        Kind::Text { at, mask } => {
+        Kind::Text { at, mask, border } => {
             let p = local(*at, origin);
             raster::blend_mask(s, p.0.round() as i32, p.1.round() as i32, mask, a.color);
+            if *border {
+                // a little room round the text: the mask already has a 2 px margin
+                let (l, t, r, b) = (p.0 - 3.0, p.1 - 1.0, p.0 + mask.w as f32 + 3.0, p.1 + mask.h as f32 + 1.0);
+                raster::stroke(s, &[(l, t), (r, t), (r, b), (l, b)], true, a.width, a.color, None);
+            }
         }
         Kind::Number { at, radius, mask, .. } => {
             let c = local(*at, origin);
@@ -248,7 +254,7 @@ pub fn bbox(a: &Annotation) -> (f32, f32, f32, f32) {
     match &a.kind {
         Kind::Shape(_, p, q, _) | Kind::Mosaic { a: p, b: q, .. } | Kind::Focus { a: p, b: q } | Kind::Line { a: p, b: q, .. } => shapes::bounds(*p, *q),
         Kind::Pen(v) | Kind::Freeform(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
-        Kind::Text { at, mask } => (at.0, at.1, at.0 + mask.w as f32, at.1 + mask.h as f32),
+        Kind::Text { at, mask, .. } => (at.0 - 3.0, at.1 - 1.0, at.0 + mask.w as f32 + 3.0, at.1 + mask.h as f32 + 1.0),
         Kind::Number { at, radius, .. } | Kind::Magnifier { at, radius, .. } => (at.0 - radius, at.1 - radius, at.0 + radius, at.1 + radius),
     }
 }
@@ -413,6 +419,19 @@ mod tests {
         let items = [line((5.0, 20.0), (95.0, 20.0)), eraser(vec![], 8.0), eraser(vec![(500.0, 500.0), (600.0, 600.0)], 8.0), eraser(vec![(-50.0, -50.0)], 8.0)];
         let buf = rendered(&items);
         assert!(px(&buf, 100, 50, 20) < 100);
+    }
+
+    #[test]
+    fn text_has_no_border_unless_asked_for() {
+        let mask = Mask { w: 20, h: 10, cov: vec![0; 200] }; // nothing to draw: only a border could change a pixel
+        let at = (20.0, 12.0);
+        let plain = Annotation { kind: Kind::Text { at, mask: mask.clone(), border: false }, color: 0, width: 2.0, dashed: false };
+        let boxed = Annotation { kind: Kind::Text { at, mask, border: true }, color: 0, width: 2.0, dashed: false };
+        assert!(rendered(&[plain]).chunks(4).all(|p| p[0] == 255), "no border: the picture is untouched");
+        let buf = rendered(&[boxed]);
+        assert!(px(&buf, 100, 20, 11) < 100 || px(&buf, 100, 19, 11) < 100, "the left edge of the border");
+        assert!(px(&buf, 100, 30, 11) < 100 || px(&buf, 100, 30, 12) < 100, "the top edge of the border");
+        assert_eq!(px(&buf, 100, 30, 17), 255, "inside the border stays clear");
     }
 
     #[test]

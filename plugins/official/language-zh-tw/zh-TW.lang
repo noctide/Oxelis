@@ -50,7 +50,35 @@ opt.pick_sample = 取樣：1 個畫素 / 3×3 平均 / 5×5 平均
 opt.dash = 實線 / 虛線
 opt.width = 粗細（在畫面上滾輪也能調）
 ov.select_hint = 拖動滑鼠選擇區域   ·   Esc 或右鍵取消
-ov.bar_hidden = 工具列已隱藏，按 Tab（或 H）再顯示
+opt.border = 文字邊框（預設沒有）
+tb.help = 快捷鍵（F1）
+ov.pick_mode = 正在取色。Esc 退出取色，Tab 顯示工具條
+ov.help.title = 快捷鍵   （F1 或 ? 隱藏這個列表）
+ov.help.edit = R\t辨識文字
+T\t翻译
+Enter、Ctrl+C\t复制图片并关闭
+Ctrl+S\t保存为 PNG
+Ctrl+Z、Ctrl+Y\t撤回、恢复
+Tab、H\t隐藏或显示工具条
+鼠标滚轮\t工具的大小（粗细、字号、橡皮擦…）
+缩放选区时按 Shift\t保持比例
+F1、?\t显示或隐藏这个列表
+Esc\t取消
+ov.help.pick = 1–6\t按對應格式複製顏色
+Shift\t切换点击时复制的格式
+方向键\t光标移动一个像素
+Esc\t退出取色
+ov.help.result = Ctrl+C\t複製文字
+Enter\t复制文字并关闭
+T\t翻译
+Y\t复制译文
+I\t显示或隐藏图标占位符
+G\t显示或隐藏网格
+Tab\t切换快速 / 精准结果
+鼠标滚轮\t滚动文字
+F1、?\t显示或隐藏这个列表
+Esc\t关闭
+ov.bar_hidden = 工具條已隱藏，按 Tab（或 H）再顯示
 ov.notice.accurate_failed = 精準辨識失敗，保留了快速結果
 ov.notice.accurate_updated = 已更新為精準結果
 ov.notice.translation_ready = 譯文已生成
@@ -68,7 +96,7 @@ ov.notice.copied = 已複製到剪貼簿
 ov.pick.sample1 = 1 畫素
 ov.pick.sample3 = 3×3 平均
 ov.pick.sample5 = 5×5 平均
-ov.pick.hint = 點擊或按 1–6 複製對應格式；Shift 切換點擊時複製的格式
+ov.pick.hint = 點選或按 1–6 複製對應格式；Shift 切換點選時複製的格式
 ov.pick.copied = 已複製 {0}
 ov.text_sample = Aa 文字
 ov.panel.recognizing = 辨識中…
@@ -85,7 +113,7 @@ ov.tr.title_engine = 譯文   {0}
 ov.tr.working = 翻譯中…
 ov.tr.nothing = （沒有需要翻譯的文字）
 ov.tr.failed = 翻譯失敗
-trn.no_plugin = 沒有翻譯外掛。\nOxelis 本身不帶翻譯引擎，要翻譯請安裝翻譯外掛：\n1. 開啟外掛管理（系統匣選單「外掛…」），選「線上瀏覽」，或從 https://github.com/noctide/oxelis-meadow 下載\n2. 也可以放進 {0}\n外掛管理裡可以啟用和設定外掛。
+trn.no_plugin = 沒有翻譯外掛。\nOxelis 本身不帶翻譯引擎，要翻譯請安裝翻譯外掛：\n1. 開啟外掛管理（系統匣選單「外掛…」），點「線上瀏覽」，或從 https://github.com/noctide/oxelis-meadow 下載\n2. 也可以放進 {0}\n外掛管理裡可以啟用和設定外掛。
 trn.no_translator = 找不到翻譯器 "{0}"。已安裝：{1}
 trn.list_sep = 、
 mgr.title = Oxelis 外掛
@@ -127,7 +155,7 @@ mgr.title_downloading = Oxelis 外掛 — 正在下載…
 mgr.title_saved_n = Oxelis 外掛 — 已儲存 {0} 項（下一次翻譯起生效）
 mgr.save_mismatch = 儲存後無法讀回這些設定的值：{0}
 mgr.title_saved = Oxelis 外掛 — 已儲存（下一次翻譯起生效）
-mgr.installed_msg = 已安裝「{0}」{1}。\n\n選「返回已安裝」檢視{2}
+mgr.installed_msg = 已安裝「{0}」{1}。\n\n點「返回已安裝」檢視{2}
 mgr.installed_official = ；官方外掛已啟用。
 mgr.installed_community = ，並確認權限後啟用。
 mgr.install_failed = 沒有安裝：{0}
