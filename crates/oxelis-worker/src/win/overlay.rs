@@ -1300,6 +1300,9 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
             run_action(hwnd, "ocr");
         } else if key == VK_RETURN && editing() {
             run_action(hwnd, "copy");
+        } else if key == b'C' as u16 && ctrl && editing() && GetKeyState(VK_SHIFT as i32) >= 0 {
+            // Ctrl+C is "copy" everywhere: here it copies the picture, as Enter does
+            run_action(hwnd, "copy");
         } else if key == b'Z' as u16 && ctrl && editing() {
             run_action(hwnd, "undo");
         } else if key == b'Y' as u16 && ctrl && editing() {

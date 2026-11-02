@@ -7,7 +7,7 @@
 use super::http::WinHttp;
 use super::translate::plugins_root;
 use crate::toolbar::Item;
-use crate::uiext::{self, Contribution, LayoutPrefs, Request, Theme};
+use crate::uiext::{self, Contribution, LayoutPrefs, Request, Theme, When};
 use oxelis_plugins::{read_settings, scan, Activation, Limits, Plugin, State};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -105,15 +105,16 @@ impl UiHost {
             for r in plugin.registrations() {
                 let key = format!("{}:{}", manifest.id, r.id);
                 let group = uiext::group_index(r.data.get("group").and_then(Value::as_str).unwrap_or("output"));
+                let when = When::parse(r.data.get("when").and_then(Value::as_str));
                 let glyph = r.data.get("icon").and_then(Value::as_str).unwrap_or("?").to_string();
                 match r.kind.as_str() {
                     "button" => {
                         let tip = r.data.get("tip").and_then(Value::as_str).unwrap_or(&r.name).to_string();
-                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{tip}（{}）", manifest.name), glyph, group });
+                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{tip} ({})", manifest.name), glyph, group, when });
                         host.targets.push((key, Target::Button { plugin: index, id: r.id.clone() }));
                     }
                     "panel" => {
-                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{}（{}）", r.name, manifest.name), glyph, group });
+                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{} ({})", r.name, manifest.name), glyph, group, when });
                         host.targets.push((key.clone(), Target::Panel));
                         host.panels.push(PanelDef {
                             key,
@@ -145,7 +146,7 @@ impl UiHost {
 
     /// The plugins' buttons and panel switches as (id, glyph), for the strip on the result screen.
     pub fn strip(&self) -> Vec<(String, String)> {
-        self.contributions.iter().map(|c| (c.id.clone(), c.glyph.clone())).collect()
+        self.contributions.iter().filter(|c| c.when.in_result()).map(|c| (c.id.clone(), c.glyph.clone())).collect()
     }
 
     pub fn is_panel(&self, item_id: &str) -> bool {

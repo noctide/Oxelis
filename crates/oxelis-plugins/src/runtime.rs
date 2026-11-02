@@ -110,17 +110,17 @@ const SHIM: &str = r#"
       reg.command[def.id] = def; __host.register('command', def.id, def.name || def.id);
     } },
     ui: {
-      // addButton({ id, group: 'draw'|'history'|'local'|'recognize'|'output', icon: 'text glyph', tip, toggle?, run(state) })
+      // addButton({ id, group: 'draw'|'history'|'local'|'recognize'|'output', icon: 'text glyph', tip, when?: 'editing'|'result'|'always', run(state) })
       addButton(def) {
         need(def && typeof def.id === 'string' && typeof def.run === 'function', 'ui.addButton needs {id, icon, tip, run()}');
         reg.button[def.id] = def;
-        __host.registerData('button', def.id, def.tip || def.id, JSON.stringify({ group: def.group || 'output', icon: String(def.icon || '?').slice(0, 2), tip: def.tip || def.id, toggle: !!def.toggle }));
+        __host.registerData('button', def.id, def.tip || def.id, JSON.stringify({ group: def.group || 'output', icon: String(def.icon || '?').slice(0, 2), tip: def.tip || def.id, toggle: !!def.toggle, when: ['editing', 'result'].includes(def.when) ? def.when : 'always' }));
       },
       // addPanel({ id, title, anchor: 'right'|'bottom', render(state) -> string[] }): a text panel next to the selection
       addPanel(def) {
         need(def && typeof def.id === 'string' && typeof def.render === 'function', 'ui.addPanel needs {id, title, render()}');
         reg.panel[def.id] = def;
-        __host.registerData('panel', def.id, def.title || def.id, JSON.stringify({ anchor: def.anchor === 'bottom' ? 'bottom' : 'right', toggle: def.toggle !== false, icon: String(def.icon || '▤').slice(0, 2), group: def.group || 'recognize' }));
+        __host.registerData('panel', def.id, def.title || def.id, JSON.stringify({ anchor: def.anchor === 'bottom' ? 'bottom' : 'right', toggle: def.toggle !== false, icon: String(def.icon || '▤').slice(0, 2), group: def.group || 'recognize', when: ['editing', 'result'].includes(def.when) ? def.when : 'always' }));
       },
       // hide(['eraser', 'star']): built-in buttons the user does not want
       hide(ids) { need(Array.isArray(ids), 'ui.hide needs a list of ids'); __host.registerData('hide', 'hide', 'hide', JSON.stringify(ids.map(String))); },
