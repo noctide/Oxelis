@@ -27,7 +27,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
-    DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
     SRCCOPY, SetDIBitsToDevice, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -2455,7 +2455,7 @@ fn help_lines(st: &State) -> Vec<(String, String)> {
         .collect()
 }
 
-const HELP_W: i32 = 500;
+const HELP_W: i32 = 580;
 const HELP_ROW: i32 = 22;
 
 /// The shortcut list's card (top right of the screen) and its close button.
@@ -2485,7 +2485,7 @@ unsafe fn draw_help(dc: HDC, st: &State) {
         DrawTextW(dc, wide(keys).as_ptr(), -1, &mut rk, DT_SINGLELINE | DT_NOPREFIX);
         SetTextColor(dc, WHITE);
         let mut rd = RECT { left: card.x + 196, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
-        DrawTextW(dc, wide(what).as_ptr(), -1, &mut rd, DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, wide(what).as_ptr(), -1, &mut rd, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SelectObject(dc, old);
 }
@@ -3048,8 +3048,9 @@ unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) -> Option<Rect> 
 unsafe fn measure_label(dc: HDC, st: &State, text: &str, max: (i32, i32)) -> (Vec<u16>, i32, i32) {
     let old_font = SelectObject(dc, st.font);
     let wtext = wide(text);
-    let mut measure = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    DrawTextW(dc, wtext.as_ptr(), -1, &mut measure, DT_CALCRECT);
+    // wrapped at the widest the label may be, so that a long line becomes two instead of being cut
+    let mut measure = RECT { left: 0, top: 0, right: (max.0 - 20).max(40), bottom: 0 };
+    DrawTextW(dc, wtext.as_ptr(), -1, &mut measure, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, old_font);
     // Never exceed the sizes the repaint areas assume, whatever the font measured: an oversize
     // label would leave a ghost behind when it moves (the text is clipped instead).
@@ -3064,7 +3065,7 @@ unsafe fn paint_label(dc: HDC, st: &State, wtext: &[u16], x: i32, y: i32, lw: i3
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, WHITE);
     let mut r = RECT { left: x + 10, top: y + 5, right: x + lw - 10, bottom: y + lh - 5 };
-    DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_CENTER);
+    DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, old_font);
 }
 

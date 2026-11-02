@@ -54,30 +54,9 @@ opt.border = Border round the text (off by default)
 tb.help = Shortcut keys (F1)
 ov.pick_mode = Picking colours. Esc leaves the picker, Tab shows the toolbar
 ov.help.title = Shortcut keys   (F1 or ? hides this list)
-ov.help.edit = R\tRecognize the text
-T\tTranslate
-Enter, Ctrl+C\tCopy the picture and close
-Ctrl+S\tSave as PNG
-Ctrl+Z, Ctrl+Y\tUndo, redo
-Tab, H\tHide or show the toolbars
-Mouse wheel\tSize of the tool (width, text, eraser...)
-Shift while resizing\tKeep the proportions
-F1, ?\tShow or hide this list
-Esc\tCancel
-ov.help.pick = 1–6\tCopy the colour in that format
-Shift\tNext format for a click
-Arrow keys\tMove the cursor by one pixel
-Esc\tLeave the picker
-ov.help.result = Ctrl+C\tCopy the text
-Enter\tCopy the text and close
-T\tTranslate
-Y\tCopy the translation
-I\tShow or hide icon placeholders
-G\tShow or hide the grid
-Tab\tSwitch between quick and accurate
-Mouse wheel\tScroll the text
-F1, ?\tShow or hide this list
-Esc\tClose
+ov.help.edit = R\tRecognize the text\nT\tTranslate\nEnter, Ctrl+C\tCopy the picture and close\nCtrl+S\tSave as PNG\nCtrl+Z, Ctrl+Y\tUndo, redo\nTab, H\tHide or show the toolbars\nMouse wheel\tSize of the tool (width, text, eraser...)\nShift while resizing\tKeep the proportions\nF1, ?\tShow or hide this list\nEsc\tCancel
+ov.help.pick = 1–6\tCopy the colour in that format\nShift\tNext format for a click\nArrow keys\tMove the cursor by one pixel\nEsc\tLeave the picker
+ov.help.result = Ctrl+C\tCopy the text\nEnter\tCopy the text and close\nT\tTranslate\nY\tCopy the translation\nI\tShow or hide icon placeholders\nG\tShow or hide the grid\nTab\tSwitch between quick and accurate\nMouse wheel\tScroll the text\nF1, ?\tShow or hide this list\nEsc\tClose
 ov.bar_hidden = Toolbars hidden. Press Tab (or H) to show them again
 ov.notice.accurate_failed = Accurate recognition failed; the quick result is kept
 ov.notice.accurate_updated = Updated to the accurate result

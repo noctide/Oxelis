@@ -121,6 +121,14 @@ pub const GAP: i32 = 2;
 pub const GROUP_GAP: i32 = 12;
 pub const PAD: i32 = 6;
 
+/// The width of a button: the cells that show a number or a short word are wider than an icon.
+pub fn width_of(id: &str) -> i32 {
+    match id {
+        "size" | "width" | "pick:format" | "pick:sample" => 52,
+        _ => BUTTON,
+    }
+}
+
 /// Where each item is, relative to the top-left corner of the bar, and the size of the bar.
 pub fn layout(items: &[Item]) -> (Vec<Rect>, i32, i32) {
     let mut x = PAD;
@@ -130,8 +138,9 @@ pub fn layout(items: &[Item]) -> (Vec<Rect>, i32, i32) {
         if let Some(g) = last_group {
             x += if g == it.group { GAP } else { GROUP_GAP };
         }
-        rects.push(Rect { x, y: PAD, w: BUTTON, h: BUTTON });
-        x += BUTTON;
+        let w = width_of(it.id);
+        rects.push(Rect { x, y: PAD, w, h: BUTTON });
+        x += w;
         last_group = Some(it.group);
     }
     (rects, x + PAD, BUTTON + 2 * PAD)
@@ -312,5 +321,14 @@ mod tests {
         assert_eq!(hit(&rects, origin, (origin.0 + r.x + 5, origin.1 + r.y + 5)), Some(3));
         assert_eq!(hit(&rects, origin, (origin.0 + r.right() + 1, origin.1 + r.y + 5)), None);
         assert_eq!(hit(&rects, origin, (origin.0 - 5, origin.1 + 10)), None);
+    }
+
+    #[test]
+    fn number_cells_are_wide_enough_for_two_digits() {
+        let row = options("pen", "");
+        let (rects, w, _) = layout(&row);
+        let size = row.iter().position(|i| i.id == "width").unwrap();
+        assert!(rects[size].w >= 48);
+        assert_eq!(w, rects.last().unwrap().right() + PAD);
     }
 }
