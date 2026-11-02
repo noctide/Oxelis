@@ -186,6 +186,23 @@ pub fn arms_rect(cursor: (i32, i32)) -> Rect {
     Rect { x: cursor.0 - ARM - 2, y: cursor.1 - ARM - 2, w: 2 * (ARM + 2) + 1, h: 2 * (ARM + 2) + 1 }
 }
 
+/// Which corner of the screen a card of `w` x `h` goes to so that it covers as little of `avoid` as
+/// possible: top right first, then top left, bottom right, bottom left. Covering nothing wins at once.
+pub fn place_corner(w: i32, h: i32, screen: (i32, i32), margin: i32, avoid: &[Rect]) -> (i32, i32) {
+    let (right, bottom) = ((screen.0 - w - margin).max(0), (screen.1 - h - margin).max(0));
+    let corners = [(right, margin), (margin, margin), (right, bottom), (margin, bottom)];
+    let covered = |(x, y): (i32, i32)| -> i64 {
+        avoid
+            .iter()
+            .map(|a| {
+                let (dx, dy) = ((x + w).min(a.right()) - x.max(a.x), (y + h).min(a.bottom()) - y.max(a.y));
+                if dx > 0 && dy > 0 { dx as i64 * dy as i64 } else { 0 }
+            })
+            .sum()
+    };
+    corners.into_iter().min_by_key(|&c| covered(c)).unwrap_or((margin, margin))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +399,16 @@ mod tests {
         let r = arms_rect((500, 400));
         assert!(contains(r, Rect { x: 500 - ARM - 1, y: 400 - 1, w: 2 * ARM + 3, h: 3 }));
         assert!(contains(r, Rect { x: 500 - 1, y: 400 - ARM - 1, w: 3, h: 2 * ARM + 3 }));
+    }
+
+    #[test]
+    fn a_card_takes_the_corner_that_hides_the_least() {
+        let sel = Rect { x: 1200, y: 20, w: 600, h: 300 };
+        assert_eq!(place_corner(500, 300, (1920, 1080), 16, &[]), (1404, 16));
+        // the selection is in the top right corner: the card goes to the top left
+        assert_eq!(place_corner(500, 300, (1920, 1080), 16, &[sel]), (16, 16));
+        // everything is covered somewhere: the least bad corner, not a panic
+        let all = [Rect { x: 0, y: 0, w: 1920, h: 1080 }];
+        let _ = place_corner(500, 300, (1920, 1080), 16, &all);
     }
 }

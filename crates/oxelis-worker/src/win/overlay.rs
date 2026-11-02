@@ -24,7 +24,7 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, Polygon, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
+    AlphaBlend, CreatePen, CreatePolygonRgn, CreateSolidBrush, DeleteDC, Polygon, SelectClipRgn, ALTERNATE, AC_SRC_OVER, BLENDFUNCTION, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
     DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
@@ -225,6 +225,38 @@ unsafe fn chrome_box(dc: HDC, st: &State, r: Rect) {
     DeleteObject(pen);
 }
 
+/// `color` (0xRRGGBB) at `alpha` (0..255) over the rectangle.
+unsafe fn blend_rect(dc: HDC, r: Rect, color: u32, alpha: u8) {
+    let src = CreateCompatibleDC(dc);
+    let bmp = CreateCompatibleBitmap(dc, 1, 1);
+    let old = SelectObject(src, bmp);
+    let brush = CreateSolidBrush(cr(color));
+    FillRect(src, &RECT { left: 0, top: 0, right: 1, bottom: 1 }, brush);
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
+    AlphaBlend(dc, r.x, r.y, r.w, r.h, src, 0, 0, 1, 1, blend);
+    SelectObject(src, old);
+    DeleteObject(bmp);
+    DeleteObject(brush);
+    DeleteDC(src);
+}
+
+/// Like `chrome_box`, but see-through: the palette colour at `alpha` (0..255) over what is behind, so
+/// that a list can be read without hiding the screen.
+unsafe fn chrome_glass(dc: HDC, st: &State, r: Rect, alpha: u8) {
+    let pts = crate::chrome::cut_outline(r.x, r.y, r.right(), r.bottom(), 6).map(|(x, y)| POINT { x, y });
+    let region = CreatePolygonRgn(pts.as_ptr(), pts.len() as i32, ALTERNATE);
+    SelectClipRgn(dc, region);
+    blend_rect(dc, r, st.pal.bg, alpha);
+    SelectClipRgn(dc, null_mut());
+    DeleteObject(region);
+    let pen = CreatePen(PS_SOLID, 1, cr(st.pal.line));
+    let (op, ob) = (SelectObject(dc, pen), SelectObject(dc, GetStockObject(NULL_BRUSH)));
+    Polygon(dc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -251,6 +283,9 @@ struct State {
     accent: HBRUSH,
     /// The colours of Oxelis's own chrome: paper or ink, by the brightness of the screen.
     pal: crate::chrome::Palette,
+    /// Frame count of the scan line, and whether the system wants no motion.
+    scan: i32,
+    calm: bool,
     /// Guide-line colors: a dark band with a white center is visible on any background.
     dark: HBRUSH,
     white: HBRUSH,
@@ -434,6 +469,8 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             cjk,
             accent: CreateSolidBrush(ACCENT),
             pal,
+            scan: 0,
+            calm: reduced_motion(),
             dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
             white: CreateSolidBrush(WHITE),
             cursor: (0, 0),
@@ -584,6 +621,7 @@ fn inside(r: Rect, p: (i32, i32)) -> bool {
 }
 
 const TIMER_CARET: usize = 7;
+const TIMER_SCAN: usize = 8;
 
 thread_local! {
     static CARET_TIMER: Cell<bool> = const { Cell::new(false) };
@@ -600,6 +638,35 @@ unsafe fn caret_timer(hwnd: HWND, typing: bool) {
         } else if !typing && on.get() {
             KillTimer(hwnd, TIMER_CARET);
             on.set(false);
+        }
+    });
+}
+
+thread_local! {
+    static SCAN_TIMER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does the system ask for no animations (Settings > Accessibility > Visual effects)?
+fn reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut on: i32 = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut c_void, 0) };
+    ok != 0 && on == 0
+}
+
+/// The scan line runs only while something is being recognized: a 40 ms timer that exists for those
+/// seconds and is gone when the result is there, so an idle overlay costs nothing.
+unsafe fn scan_timer(hwnd: HWND, scanning: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    SCAN_TIMER.with(|on| {
+        if scanning && !on.get() {
+            SetTimer(hwnd, TIMER_SCAN, 40, None);
+            on.set(true);
+        } else if !scanning && on.get() {
+            KillTimer(hwnd, TIMER_SCAN);
+            on.set(false);
+            InvalidateRect(hwnd, null(), 0); // wipe the last frame of the line
         }
     });
 }
@@ -1100,6 +1167,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let st = b.as_mut()?;
                 st.caret_on = !st.caret_on;
                 caret_rect(st).map(|c| c.inflate(4))
+            });
+            if let Some(r) = area {
+                let rc = to_rect(r);
+                InvalidateRect(hwnd, &rc, 0);
+            }
+            0
+        }
+        WM_TIMER if wparam == TIMER_SCAN => {
+            let area = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let st = b.as_mut()?;
+                st.scan = st.scan.wrapping_add(1);
+                st.chosen.as_ref().map(|c| c.rect)
             });
             if let Some(r) = area {
                 let rc = to_rect(r);
@@ -2478,13 +2558,29 @@ const HELP_KEYS_W: i32 = 236;
 /// The shortcut list's card (top right of the screen) and its close button.
 fn help_card(st: &State) -> (Rect, Rect) {
     let rows = help_lines(st).len() as i32;
-    let card = Rect { x: (st.width - HELP_W - 16).max(0), y: 16, w: HELP_W, h: 40 + rows * HELP_ROW + 12 };
+    let (w, h) = (HELP_W, 40 + rows * HELP_ROW + 12);
+    // the card never covers what is being worked on when a corner of the screen is free
+    let mut avoid = Vec::new();
+    if let Some(ed) = &st.editing {
+        avoid.push(ed.rect);
+        if !ed.hidden {
+            let (o, _, bw, bh) = bar_geometry(ed, st.width, st.height);
+            avoid.push(Rect { x: o.0, y: o.1, w: bw, h: bh });
+            if let Some((o2, _, _, w2, h2)) = options_geometry(st) {
+                avoid.push(Rect { x: o2.0, y: o2.1, w: w2, h: h2 });
+            }
+        }
+    } else if let Some(c) = &st.chosen {
+        avoid.push(c.rect.inflate(300));
+    }
+    let (x, y) = select::place_corner(w, h, (st.width, st.height), 16, &avoid);
+    let card = Rect { x, y, w, h };
     (card, Rect { x: card.right() - 36, y: card.y + 4, w: 32, h: 28 })
 }
 
 unsafe fn draw_help(dc: HDC, st: &State) {
     let (card, close) = help_card(st);
-    chrome_box(dc, st, card);
+    chrome_glass(dc, st, card, 0xA0);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, cr(st.pal.text));
@@ -2801,6 +2897,8 @@ unsafe fn paint(hwnd: HWND) {
     let typing = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some()));
     ime_follow(typing);
     caret_timer(hwnd, typing);
+    let scanning = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| !st.calm && st.chosen.is_some() && (st.phase == Phase::Recognizing || st.accurate_pending)));
+    scan_timer(hwnd, scanning);
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps); // may send WM_ERASEBKGND, so no state borrow is held yet
     let pr = ps.rcPaint;
@@ -2858,6 +2956,9 @@ unsafe fn paint(hwnd: HWND) {
                 Phase::Recognizing | Phase::Result => {
                     if let Some(c) = &st.chosen {
                         reveal(c.rect);
+                        if !st.calm && (st.phase == Phase::Recognizing || st.accurate_pending) {
+                            draw_scan(mem, st, c.rect);
+                        }
                         draw_label(mem, st, &select::label_text(c.rect, st.origin), Some(c.rect));
                         let panel = draw_panel(mem, st, c.rect);
                         let second = draw_translation(mem, st, panel);
@@ -2908,6 +3009,24 @@ unsafe fn text_size(dc: HDC, text: &str) -> (i32, i32) {
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     DrawTextW(dc, w.as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_EXPANDTABS);
     (r.right - r.left, r.bottom - r.top)
+}
+
+/// The scan line: a bar of the accent colour that sweeps down the selection, with a short fading
+/// trail above it, while the text is being recognized.
+unsafe fn draw_scan(dc: HDC, st: &State, sel: Rect) {
+    let period = sel.h.max(1) + 24;
+    let y = sel.y + (st.scan * 7) % period - 12;
+    for k in 0..10 {
+        let band = Rect { x: sel.x, y: y - 3 * (k + 1), w: sel.w, h: 3 };
+        let (top, bottom) = (band.y.max(sel.y), band.bottom().min(sel.bottom()));
+        if bottom > top {
+            blend_rect(dc, Rect { y: top, h: bottom - top, ..band }, crate::chrome::ACCENT, (0x58 - k * 7) as u8);
+        }
+    }
+    let (top, bottom) = (y.max(sel.y), (y + 2).min(sel.bottom()));
+    if bottom > top {
+        blend_rect(dc, Rect { x: sel.x, y: top, w: sel.w, h: bottom - top }, crate::chrome::ACCENT, 0xE0);
+    }
 }
 
 /// The recognized text, in a panel next to the selection (below it, or above, or over its top).
