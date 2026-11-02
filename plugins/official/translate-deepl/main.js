@@ -22,6 +22,8 @@ module.exports = class DeepL {
         for (let i = 0; i < texts.length; i += 50) {
           const batch = texts.slice(i, i + 50);
           const body = { text: batch, target_lang: deeplLanguage(to) };
+          if (oxelis.settings.get('formality') && oxelis.settings.get('formality') !== 'default') body.formality = oxelis.settings.get('formality');
+          if (oxelis.settings.get('preserve') === 'true') body.preserve_formatting = true;
           if (from) body.source_lang = String(from).slice(0, 2).toUpperCase();
           const r = oxelis.http.fetch('https://' + host + '/v2/translate', {
             method: 'POST',

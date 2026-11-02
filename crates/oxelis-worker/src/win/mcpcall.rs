@@ -28,7 +28,7 @@ fn policy() -> Result<Vec<&'static str>, String> {
         return Err("Oxelis MCP is off. The user must install and enable the \"mcp-server\" plugin in Oxelis (tray menu, Plugins) before an AI assistant may read the screen.".into());
     };
     let settings = read_settings(&root, &m.id);
-    Ok(mcp::allowed_tools(settings.get("allowed_tools").map(String::as_str)))
+    Ok(mcp::allowed_from_settings(|k| settings.get(k).map(String::as_str)))
 }
 
 /// Entry point: `Some(exit code)` when the arguments were an MCP mode.
@@ -53,7 +53,7 @@ pub fn dispatch() -> Option<i32> {
                 if allowed.contains(&name.as_str()) {
                     call(&name, &arguments)
                 } else {
-                    Err(format!("the tool {name:?} is not allowed (see the allowed_tools setting of the mcp-server plugin)"))
+                    Err(format!("the tool {name:?} is not allowed (see the settings of the mcp-server plugin)"))
                 }
             });
             println!("{}", result.unwrap_or_else(|e| mcp::error_result(&e)));

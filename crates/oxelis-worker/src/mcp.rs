@@ -17,6 +17,16 @@ pub fn allowed_tools(setting: Option<&str>) -> Vec<&'static str> {
     [READ_TEXT, TRANSLATE, SCREENSHOT].into_iter().filter(|t| wanted.split(',').any(|w| w.trim() == *t)).collect()
 }
 
+/// The allowed tools from the plugin's switches (`tool_read_text`, `tool_translate`,
+/// `tool_screenshot`); an older plugin's `allowed_tools` list still counts when no switch was set.
+pub fn allowed_from_settings<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Vec<&'static str> {
+    let switches = [("tool_read_text", READ_TEXT, true), ("tool_translate", TRANSLATE, true), ("tool_screenshot", SCREENSHOT, false)];
+    if switches.iter().all(|(k, _, _)| get(k).is_none()) && get("allowed_tools").is_some() {
+        return allowed_tools(get("allowed_tools"));
+    }
+    switches.into_iter().filter(|(k, _, default)| get(k).map_or(*default, |v| v == "true")).map(|(_, name, _)| name).collect()
+}
+
 /// MCP definitions of the allowed tools.
 pub fn definitions(allowed: &[&str]) -> Vec<Value> {
     let region = json!({
@@ -216,5 +226,18 @@ mod tests {
         let img = image_result(&[1, 2, 3]);
         assert_eq!((img["content"][0]["type"].as_str(), img["content"][0]["mimeType"].as_str(), img["content"][0]["data"].as_str()), (Some("image"), Some("image/png"), Some("AQID")));
         assert_eq!(error_result("no")["isError"], true);
+    }
+
+    #[test]
+    fn the_switches_decide_and_pictures_stay_off_until_switched_on() {
+        let none = |_: &str| None;
+        assert_eq!(allowed_from_settings(none), [READ_TEXT, TRANSLATE]);
+        let shots = |k: &str| (k == "tool_screenshot").then_some("true");
+        assert_eq!(allowed_from_settings(shots), [READ_TEXT, TRANSLATE, SCREENSHOT]);
+        let off = |k: &str| (k == "tool_translate").then_some("false");
+        assert_eq!(allowed_from_settings(off), [READ_TEXT]);
+        // the old comma list still works when no switch has been touched
+        let old = |k: &str| (k == "allowed_tools").then_some("screenshot");
+        assert_eq!(allowed_from_settings(old), [SCREENSHOT]);
     }
 }

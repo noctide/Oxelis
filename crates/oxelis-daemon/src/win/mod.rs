@@ -405,6 +405,13 @@ fn capture_and_dispatch() {
     }
 }
 
+/// The mark, from the program's own resources (small-icon size); the stock icon if it is missing.
+unsafe fn mark_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, LoadImageW, IMAGE_ICON, SM_CXSMICON, SM_CYSMICON};
+    let h = LoadImageW(GetModuleHandleW(null()), std::ptr::without_provenance::<u16>(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if h.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { h as _ }
+}
+
 unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid: NOTIFYICONDATAW = zeroed();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -412,7 +419,7 @@ unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid.uID = TRAY_ID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION); // placeholder until the real icon exists
+    nid.hIcon = mark_icon();
     let tip = match registered_hotkey() {
         Some(spec) => format!("Oxelis {}  ({spec})", env!("OXELIS_BUILD")),
         None => format!("Oxelis {}  (no hotkey)", env!("OXELIS_BUILD")),

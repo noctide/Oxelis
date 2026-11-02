@@ -3,15 +3,16 @@
 module.exports = {
   onload(oxelis) {
     // runs on every recognition result before it is shown; returning the lines replaces them
-    oxelis.on('ocr', (e) => e.lines.map((l) => l.replace(/\s+$/, '')));
+    oxelis.on('ocr', (e) => (oxelis.settings.get('trim') === 'false' ? e.lines : e.lines.map((l) => l.replace(/\s+$/, ''))));
+    const say = (m) => { if (oxelis.settings.get('notify') !== 'false') oxelis.app.notify(m); };
 
     oxelis.ui.addButton({
       id: 'join', when: 'result', group: 'recognize', icon: '¶', tip: oxelis.t('tools.join.tip'),
       run() {
         const t = oxelis.app.text();
         if (!t) return oxelis.app.notify(oxelis.t('tools.nothing'));
-        oxelis.app.copy(t.split('\n').map((l) => l.trim()).filter(Boolean).join(' '));
-        oxelis.app.notify(oxelis.t('tools.joined'));
+        oxelis.app.copy(t.split('\n').map((l) => l.trim()).filter(Boolean).join(oxelis.settings.get('separator') === 'none' ? '' : ' '));
+        say(oxelis.t('tools.joined'));
       },
     });
     oxelis.ui.addButton({
@@ -20,7 +21,7 @@ module.exports = {
         const t = oxelis.app.text();
         if (!t) return oxelis.app.notify(oxelis.t('tools.nothing'));
         oxelis.app.copy(t.split('\n').filter((l) => l.trim() !== '').join('\n'));
-        oxelis.app.notify(oxelis.t('tools.compacted'));
+        say(oxelis.t('tools.compacted'));
       },
     });
   },

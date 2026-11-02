@@ -287,6 +287,8 @@ struct State {
     scan: i32,
     /// Frames left of the toolbars' short slide into place.
     slide: i32,
+    /// Frames left of the thick guide line after a snap.
+    flash: i32,
     calm: bool,
     /// Guide-line colors: a dark band with a white center is visible on any background.
     dark: HBRUSH,
@@ -486,6 +488,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             pal,
             scan: 0,
             slide: 0,
+            flash: 0,
             calm,
             dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
             white: CreateSolidBrush(WHITE),
@@ -1092,7 +1095,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let freehand = st.tool == Some("pen") || st.tool == Some("eraser") || (st.tool == Some("shape") && st.opts.free) || (st.tool == Some("local") && st.opts.local == "marker");
                     let (xs, ys) = snap_targets(st);
                     let (q, guides) = if freehand || st.tool == Some("local") && st.opts.local == "lens" { (q, Vec::new()) } else { snap::snap(q, &xs, &ys, 6.0) };
+                    let engaged = st.guides.is_empty() && !guides.is_empty();
                     st.guides = guides;
+                    if engaged && !st.calm {
+                        st.flash = 5; // a guide has just caught the point: its line is thick for a moment
+                    }
                     if let Some(pts) = st.draft.as_mut() {
                         if freehand {
                             pts.push(q);
@@ -1242,6 +1249,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut b = s.borrow_mut();
                 let st = b.as_mut()?;
                 st.slide = (st.slide - 1).max(0);
+                st.flash = (st.flash - 1).max(0);
                 let ed = st.editing.as_ref()?;
                 let (o, _, bw, bh) = bar_geometry(ed, st.width, st.height);
                 let mut r = Rect { x: o.0, y: o.1, w: bw, h: bh };
@@ -1250,7 +1258,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let (x0, y0) = (r.x.min(r2.x), r.y.min(r2.y));
                     r = Rect { x: x0, y: y0, w: r.right().max(r2.right()) - x0, h: r.bottom().max(r2.bottom()) - y0 };
                 }
-                Some(r.inflate(60))
+                Some(Rect { x: r.x.min(ed.rect.x - 8), y: r.y.min(ed.rect.y - 8), w: 0, h: 0 }).map(|o| {
+                    let (x1, y1) = (r.right().max(ed.rect.right() + 8), r.bottom().max(ed.rect.bottom() + 8));
+                    Rect { x: o.x, y: o.y, w: x1 - o.x, h: y1 - o.y }.inflate(60)
+                })
             });
             if let Some(r) = area {
                 let rc = to_rect(r);
@@ -2568,15 +2579,14 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
 unsafe fn draw_extras(dc: HDC, st: &State, ed: &Editing) {
     // guides: thin lines through the selection while a corner is dragged
     if !st.guides.is_empty() {
-        let line = CreateSolidBrush(rgb(0x00, 0xD0, 0xFF));
+        let t = if st.flash > 0 { 3 } else { 1 };
         let r = ed.rect;
         for g in &st.guides {
             match *g {
-                snap::Guide::V(x) => FillRect(dc, &RECT { left: x as i32, top: r.y, right: x as i32 + 1, bottom: r.bottom() }, line),
-                snap::Guide::H(y) => FillRect(dc, &RECT { left: r.x, top: y as i32, right: r.right(), bottom: y as i32 + 1 }, line),
+                snap::Guide::V(x) => FillRect(dc, &RECT { left: x as i32 - t / 2, top: r.y, right: x as i32 - t / 2 + t, bottom: r.bottom() }, st.accent),
+                snap::Guide::H(y) => FillRect(dc, &RECT { left: r.x, top: y as i32 - t / 2, right: r.right(), bottom: y as i32 - t / 2 + t }, st.accent),
             };
         }
-        DeleteObject(line);
     }
     // the eraser shows how far it reaches
     if st.tool == Some("eraser") && inside(ed.rect, st.cursor) {
@@ -3006,7 +3016,7 @@ unsafe fn paint(hwnd: HWND) {
     caret_timer(hwnd, typing);
     let scanning = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| !st.calm && st.chosen.is_some() && (st.phase == Phase::Recognizing || st.accurate_pending)));
     scan_timer(hwnd, scanning);
-    let sliding = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.slide > 0));
+    let sliding = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.slide > 0 || st.flash > 0));
     slide_timer(hwnd, sliding);
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps); // may send WM_ERASEBKGND, so no state borrow is held yet

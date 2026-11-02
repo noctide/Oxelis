@@ -1,9 +1,10 @@
 // Translation with a chat model. The texts go out as a JSON array and must come back as a JSON array
 // of the same length, so that a block of the screen maps to exactly one translation.
-const SYSTEM = (to) =>
+const SYSTEM = (to, extra) =>
   'You translate text captured from a computer screen into ' + to + '. ' +
   'The user sends a JSON array of strings. Reply with ONLY a JSON array of the same length: element i is the translation of element i. ' +
-  'Keep code identifiers, numbers, URLs, keyboard shortcuts and placeholders unchanged. Do not explain.';
+  'Keep code identifiers, numbers, URLs, keyboard shortcuts and placeholders unchanged. Do not explain.' +
+  (extra ? ' Additional instructions from the user: ' + extra : '');
 
 // models like to wrap JSON in a code fence
 function parseArray(text) {
@@ -31,8 +32,8 @@ module.exports = class OpenAiCompatible {
           headers,
           body: JSON.stringify({
             model: oxelis.settings.get('model') || 'deepseek-chat',
-            temperature: 0,
-            messages: [{ role: 'system', content: SYSTEM(to) }, { role: 'user', content: JSON.stringify(texts) }],
+            temperature: Math.max(0, Math.min(2, Number(oxelis.settings.get('temperature')) || 0)),
+            messages: [{ role: 'system', content: SYSTEM(to, String(oxelis.settings.get('instructions') || '').trim().slice(0, 2000)) }, { role: 'user', content: JSON.stringify(texts) }],
           }),
         });
         if (!r.ok) {

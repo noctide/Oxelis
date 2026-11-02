@@ -4,7 +4,10 @@
   "version": "0.1.0",
   "minAppVersion": "0.0.1",
   "author": "Oxelis",
-  "description": "Translation through the DeepL API (free or pro key). The key is entered in the plugin settings.",
+  "description": {
+    "en": "Translation through the DeepL API (free or pro key).",
+    "zh-CN": "通过 DeepL API 翻译（免费或专业版密钥）。"
+  },
   "permissions": {
     "net": [
       "api-free.deepl.com",
@@ -13,14 +16,108 @@
   },
   "settings": [
     {
+      "type": "heading",
+      "label": {
+        "en": "Account",
+        "zh-CN": "账户"
+      }
+    },
+    {
       "key": "api_key",
-      "label": "DeepL API key",
-      "secret": true
+      "type": "secret",
+      "label": {
+        "en": "API key",
+        "zh-CN": "API 密钥"
+      },
+      "desc": {
+        "en": "From your DeepL account. Stored encrypted for your Windows account.",
+        "zh-CN": "来自你的 DeepL 账户。按你的 Windows 账户加密保存。"
+      }
     },
     {
       "key": "plan",
-      "label": "free or pro",
+      "type": "select",
+      "label": {
+        "en": "Plan",
+        "zh-CN": "套餐"
+      },
+      "desc": {
+        "en": "Free keys end with :fx and use a different server.",
+        "zh-CN": "免费密钥以 :fx 结尾，使用另一个服务器。"
+      },
+      "options": [
+        {
+          "value": "free",
+          "label": {
+            "en": "Free",
+            "zh-CN": "免费版"
+          }
+        },
+        {
+          "value": "pro",
+          "label": {
+            "en": "Pro",
+            "zh-CN": "专业版"
+          }
+        }
+      ],
       "default": "free"
+    },
+    {
+      "type": "heading",
+      "label": {
+        "en": "Translation",
+        "zh-CN": "翻译"
+      }
+    },
+    {
+      "key": "formality",
+      "type": "select",
+      "label": {
+        "en": "Formality",
+        "zh-CN": "正式程度"
+      },
+      "desc": {
+        "en": "Only some target languages support this; DeepL ignores it for the others.",
+        "zh-CN": "仅部分目标语言支持，其他语言 DeepL 会忽略。"
+      },
+      "options": [
+        {
+          "value": "default",
+          "label": {
+            "en": "Default",
+            "zh-CN": "默认"
+          }
+        },
+        {
+          "value": "prefer_more",
+          "label": {
+            "en": "More formal",
+            "zh-CN": "更正式"
+          }
+        },
+        {
+          "value": "prefer_less",
+          "label": {
+            "en": "Less formal",
+            "zh-CN": "更随意"
+          }
+        }
+      ],
+      "default": "default"
+    },
+    {
+      "key": "preserve",
+      "type": "toggle",
+      "label": {
+        "en": "Keep the original formatting",
+        "zh-CN": "保留原有格式"
+      },
+      "desc": {
+        "en": "Do not let DeepL change punctuation and capitalization of the source.",
+        "zh-CN": "不让 DeepL 改动原文的标点和大小写。"
+      },
+      "default": false
     }
   ],
   "credits": [

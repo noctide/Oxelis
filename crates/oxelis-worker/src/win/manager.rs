@@ -1589,6 +1589,7 @@ pub fn run(page: &str) -> Result<(), String> {
         wc.hInstance = hinst;
         wc.lpszClassName = class.as_ptr();
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        wc.hIcon = windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
         RegisterClassW(&wc);
         let face = wide("Microsoft YaHei UI");
         let font = |h: i32, weight: i32| CreateFontW(-h, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
