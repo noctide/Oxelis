@@ -1,4 +1,6 @@
 mod clip;
+#[allow(dead_code)]
+mod d2d;
 mod http;
 mod manager;
 mod mcpcall;
