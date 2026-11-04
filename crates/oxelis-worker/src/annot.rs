@@ -17,8 +17,9 @@ pub enum Kind {
     Freeform(Vec<Pt>),
     /// A translucent marker stroke.
     Marker(Vec<Pt>),
-    /// Text, rendered to a coverage mask when it was typed; `at` is the top-left corner.
-    Text { at: Pt, mask: Mask },
+    /// Text, rendered to a coverage mask when it was typed; `at` is the top-left corner. With `border` a
+/// rectangle (as thick as the annotation's `width`) is drawn round it.
+    Text { at: Pt, mask: Mask, border: bool },
     /// A numbered disc: `at` is its centre, `mask` the digits (drawn white on the disc).
     Number { at: Pt, n: u32, radius: f32, mask: Mask },
     /// The picture under the box, blocked into squares of `block` pixels.
@@ -27,6 +28,9 @@ pub enum Kind {
     Focus { a: Pt, b: Pt },
     /// A round lens that shows the picture below it larger.
     Magnifier { at: Pt, radius: f32, zoom: f32 },
+    /// The eraser: wherever the stroke passes, everything drawn before it goes and the picture shows
+    /// again. The annotation's `width` is the eraser's diameter. It is applied by `render`, not `draw`.
+    Erase(Vec<Pt>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,8 +45,6 @@ pub struct Annotation {
 #[derive(Clone, Debug)]
 enum Action {
     Add,
-    /// Items taken away, as (index at that moment, item), in the order they were taken.
-    Remove(Vec<(usize, Annotation)>),
     Clear(Vec<Annotation>),
 }
 
@@ -86,12 +88,6 @@ impl Document {
                 let item = self.items.pop();
                 self.undone.push((Action::Add, item));
             }
-            Action::Remove(removed) => {
-                for (i, a) in removed.iter().rev() {
-                    self.items.insert((*i).min(self.items.len()), a.clone());
-                }
-                self.undone.push((Action::Remove(removed), None));
-            }
             Action::Clear(all) => {
                 self.items = all.clone();
                 self.undone.push((Action::Clear(all), None));
@@ -108,13 +104,6 @@ impl Document {
                     self.items.push(a);
                 }
             }
-            Action::Remove(removed) => {
-                for (i, _) in removed {
-                    if *i < self.items.len() {
-                        self.items.remove(*i);
-                    }
-                }
-            }
             Action::Clear(_) => self.items.clear(),
         }
         self.done.push(action);
@@ -127,28 +116,6 @@ impl Document {
             return false;
         }
         self.done.push(Action::Clear(std::mem::take(&mut self.items)));
-        self.undone.clear();
-        true
-    }
-
-    /// The eraser: takes away every annotation within `radius` of `p`. `new_stroke` starts a new
-    /// undo step; without it the removal joins the step of the stroke that is going on, so that
-    /// one drag is one undo.
-    pub fn erase_at(&mut self, p: Pt, radius: f32, new_stroke: bool) -> bool {
-        let hit: Vec<usize> = (0..self.items.len()).filter(|&i| hit(&self.items[i], p, radius)).collect();
-        if hit.is_empty() {
-            return false;
-        }
-        let mut taken = Vec::new();
-        for &i in hit.iter().rev() {
-            taken.push((i, self.items.remove(i)));
-        }
-        match (new_stroke, self.done.last_mut()) {
-            (false, Some(Action::Remove(prev))) => prev.extend(taken),
-            _ => {
-                self.done.push(Action::Remove(taken));
-            }
-        }
         self.undone.clear();
         true
     }
@@ -199,9 +166,14 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
         Kind::Pen(pts) => raster::stroke(s, &shift(pts, origin), false, a.width, a.color, dash),
         Kind::Freeform(pts) => raster::stroke(s, &shift(pts, origin), true, a.width, a.color, dash),
         Kind::Marker(pts) => raster::stroke_alpha(s, &shift(pts, origin), false, a.width, a.color, None, 0.4),
-        Kind::Text { at, mask } => {
+        Kind::Text { at, mask, border } => {
             let p = local(*at, origin);
             raster::blend_mask(s, p.0.round() as i32, p.1.round() as i32, mask, a.color);
+            if *border {
+                // a little room round the text: the mask already has a 2 px margin
+                let (l, t, r, b) = (p.0 - 3.0, p.1 - 1.0, p.0 + mask.w as f32 + 3.0, p.1 + mask.h as f32 + 1.0);
+                raster::stroke(s, &[(l, t), (r, t), (r, b), (l, b)], true, a.width, a.color, None);
+            }
         }
         Kind::Number { at, radius, mask, .. } => {
             let c = local(*at, origin);
@@ -214,63 +186,75 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
         Kind::Mosaic { a: p, b: q, block } => raster::pixelate(s, box_of(*p, *q, origin), *block),
         Kind::Focus { a: p, b: q } => raster::dim_outside(s, box_of(*p, *q, origin), 0.4),
         Kind::Magnifier { at, radius, zoom } => raster::magnify(s, local(*at, origin), *radius, *zoom),
+        Kind::Erase(_) => {} // needs the picture underneath: see `render`
     }
 }
 
-/// Draws all annotations.
-pub fn draw_all(s: &mut Surface, items: &[Annotation], origin: (i32, i32)) {
-    for a in items {
-        draw(s, a, origin);
+/// Draws all annotations, in the order they were made, then `extra` (the stroke being drawn). An eraser stroke gives back the original
+/// picture (`base`, the same size as `s`) wherever it passes, so it takes away only what was drawn
+/// before it: what is drawn after it shows normally.
+pub fn render(s: &mut Surface, items: &[Annotation], extra: &[Annotation], origin: (i32, i32)) {
+    let erases = |v: &[Annotation]| v.iter().any(|a| matches!(a.kind, Kind::Erase(_)));
+    let base = (erases(items) || erases(extra)).then(|| s.data.to_vec());
+    for a in items.iter().chain(extra) {
+        match (&a.kind, &base) {
+            (Kind::Erase(pts), Some(base)) => erase(s, base, pts, a.width, origin),
+            _ => draw(s, a, origin),
+        }
     }
 }
 
-fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f32 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 <= f32::EPSILON { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
-    ((p.0 - (a.0 + t * dx)).powi(2) + (p.1 - (a.1 + t * dy)).powi(2)).sqrt()
-}
-
-fn dist_to_path(p: Pt, pts: &[Pt], closed: bool) -> f32 {
-    let mut best = pts.first().map_or(f32::MAX, |q| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt());
-    for w in pts.windows(2) {
-        best = best.min(dist_to_segment(p, w[0], w[1]));
+/// Puts the pixels of `base` back where a round brush of `diameter` passes along `pts` (anti-aliased
+/// at its edge).
+fn erase(s: &mut Surface, base: &[u8], pts: &[Pt], diameter: f32, origin: (i32, i32)) {
+    if pts.is_empty() || base.len() != s.data.len() {
+        return;
     }
-    if closed && pts.len() > 2 {
-        best = best.min(dist_to_segment(p, pts[pts.len() - 1], pts[0]));
+    let local_pts = shift(pts, origin);
+    let r = diameter / 2.0 + 2.0;
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in &local_pts {
+        x0 = x0.min(p.0);
+        y0 = y0.min(p.1);
+        x1 = x1.max(p.0);
+        y1 = y1.max(p.1);
     }
-    best
-}
-
-fn in_box(p: Pt, a: Pt, b: Pt, slack: f32) -> bool {
-    let (l, t, r, bt) = shapes::bounds(a, b);
-    p.0 >= l - slack && p.0 <= r + slack && p.1 >= t - slack && p.1 <= bt + slack
-}
-
-/// Is `p` on the annotation, give or take `radius` (the size of the eraser)?
-pub fn hit(a: &Annotation, p: Pt, radius: f32) -> bool {
-    let reach = radius + a.width / 2.0;
-    match &a.kind {
-        Kind::Shape(kind, q, r, corner) => dist_to_path(p, &shapes::outline_with(*kind, *q, *r, *corner), true) <= reach,
-        Kind::Line { a: q, b: r, .. } => dist_to_segment(p, *q, *r) <= reach,
-        Kind::Pen(pts) | Kind::Marker(pts) => dist_to_path(p, pts, false) <= reach,
-        Kind::Freeform(pts) => dist_to_path(p, pts, true) <= reach,
-        Kind::Text { at, mask } => in_box(p, *at, (at.0 + mask.w as f32, at.1 + mask.h as f32), radius),
-        Kind::Number { at, radius: r, .. } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= r + radius,
-        Kind::Mosaic { a: q, b: r, .. } | Kind::Focus { a: q, b: r } => in_box(p, *q, *r, radius),
-        Kind::Magnifier { at, radius: r, .. } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= r + radius,
+    let (bx0, by0) = ((x0 - r).floor().max(0.0) as i32, (y0 - r).floor().max(0.0) as i32);
+    let (bx1, by1) = (((x1 + r).ceil() as i32).min(s.w), ((y1 + r).ceil() as i32).min(s.h));
+    if bx1 <= bx0 || by1 <= by0 {
+        return;
+    }
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    // the brush drawn white on black: its brightness is the coverage
+    let mut cov = vec![0u8; (bw * bh * 4) as usize];
+    let mut brush = Surface { data: &mut cov, w: bw, h: bh };
+    let mut path: Vec<Pt> = local_pts.iter().map(|p| (p.0 - bx0 as f32, p.1 - by0 as f32)).collect();
+    if path.len() == 1 {
+        path.push((path[0].0 + 0.01, path[0].1)); // a click is a dot
+    }
+    raster::stroke(&mut brush, &path, false, diameter, 0xFFFFFF, None);
+    for y in 0..bh {
+        for x in 0..bw {
+            let c = cov[((y * bw + x) * 4 + 1) as usize] as u32;
+            if c == 0 {
+                continue;
+            }
+            let at = (((by0 + y) * s.w + bx0 + x) * 4) as usize;
+            for k in 0..3 {
+                let (cur, orig) = (s.data[at + k] as u32, base[at + k] as u32);
+                s.data[at + k] = ((cur * (255 - c) + orig * c + 127) / 255) as u8;
+            }
+        }
     }
 }
 
-/// The box around an annotation (left, top, right, bottom), for snapping and guides.
+/// The box around an annotation, for the guide lines of the next shape.
 pub fn bbox(a: &Annotation) -> (f32, f32, f32, f32) {
-    let pts = |v: &[Pt]| {
-        v.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)))
-    };
+    let pts = |v: &[Pt]| v.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)));
     match &a.kind {
         Kind::Shape(_, p, q, _) | Kind::Mosaic { a: p, b: q, .. } | Kind::Focus { a: p, b: q } | Kind::Line { a: p, b: q, .. } => shapes::bounds(*p, *q),
-        Kind::Pen(v) | Kind::Freeform(v) | Kind::Marker(v) => pts(v),
-        Kind::Text { at, mask } => (at.0, at.1, at.0 + mask.w as f32, at.1 + mask.h as f32),
+        Kind::Pen(v) | Kind::Freeform(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
+        Kind::Text { at, mask, .. } => (at.0 - 3.0, at.1 - 1.0, at.0 + mask.w as f32 + 3.0, at.1 + mask.h as f32 + 1.0),
         Kind::Number { at, radius, .. } | Kind::Magnifier { at, radius, .. } => (at.0 - radius, at.1 - radius, at.0 + radius, at.1 + radius),
     }
 }
@@ -357,46 +341,97 @@ mod tests {
         assert!(row.iter().any(|&b| b) && row.iter().any(|&b| !b), "{row:?}");
     }
 
-    #[test]
-    fn the_eraser_takes_what_it_touches_and_one_drag_is_one_undo() {
-        let mut d = Document::default();
-        d.add(line((0.0, 10.0), (100.0, 10.0)));
-        d.add(line((0.0, 50.0), (100.0, 50.0)));
-        d.add(line((0.0, 90.0), (100.0, 90.0)));
-        assert!(!d.erase_at((50.0, 30.0), 5.0, true), "between the lines: nothing");
-        assert!(d.erase_at((50.0, 12.0), 5.0, true));
-        assert!(d.erase_at((50.0, 52.0), 5.0, false)); // the same drag
-        assert_eq!(d.items().len(), 1);
-        assert!(d.undo()); // both lines come back at once, in their places
-        assert_eq!(d.items().len(), 3);
-        let ys: Vec<f32> = d.items().iter().map(|a| bbox(a).1).collect();
-        assert_eq!(ys, vec![10.0, 50.0, 90.0]);
-        assert!(d.redo());
-        assert_eq!(d.items().len(), 1);
-        // a new drag is a new step
-        d.add(line((0.0, 10.0), (100.0, 10.0)));
-        assert!(d.erase_at((50.0, 10.0), 5.0, true));
-        assert!(d.erase_at((50.0, 90.0), 5.0, true));
-        assert!(d.undo());
-        assert_eq!(d.items().len(), 1);
-        assert!(d.undo());
-        assert_eq!(d.items().len(), 2);
+    fn px(buf: &[u8], w: i32, x: i32, y: i32) -> u8 {
+        buf[((y * w + x) * 4) as usize]
+    }
+
+    fn eraser(pts: Vec<Pt>, diameter: f32) -> Annotation {
+        Annotation { kind: Kind::Erase(pts), color: 0, width: diameter, dashed: false }
+    }
+
+    /// A white picture of 100 x 40 with the annotations rendered over it.
+    fn rendered(items: &[Annotation]) -> Vec<u8> {
+        let mut buf = vec![255u8; 100 * 40 * 4];
+        render(&mut Surface { data: &mut buf, w: 100, h: 40 }, items, &[], (0, 0));
+        buf
     }
 
     #[test]
-    fn what_counts_as_a_hit_for_each_kind() {
-        let r = rect(0); // outline of a square from (10,10) to (30,30)
-        assert!(hit(&r, (20.0, 10.0), 3.0));
-        assert!(!hit(&r, (20.0, 20.0), 3.0), "the inside of an outline is no hit");
-        let pen = Annotation { kind: Kind::Pen(vec![(0.0, 0.0), (50.0, 0.0)]), color: 0, width: 4.0, dashed: false };
-        assert!(hit(&pen, (25.0, 6.0), 5.0) && !hit(&pen, (25.0, 20.0), 5.0));
-        let mask = Mask { w: 20, h: 10, cov: vec![255; 200] };
-        let text = Annotation { kind: Kind::Text { at: (100.0, 100.0), mask }, color: 0, width: 1.0, dashed: false };
-        assert!(hit(&text, (110.0, 105.0), 2.0) && !hit(&text, (150.0, 105.0), 2.0));
-        let num = Annotation { kind: Kind::Number { at: (50.0, 50.0), n: 1, radius: 10.0, mask: Mask { w: 1, h: 1, cov: vec![255] } }, color: 0, width: 1.0, dashed: false };
-        assert!(hit(&num, (58.0, 50.0), 2.0) && !hit(&num, (70.0, 50.0), 2.0));
-        let mosaic = Annotation { kind: Kind::Mosaic { a: (0.0, 0.0), b: (10.0, 10.0), block: 4 }, color: 0, width: 1.0, dashed: false };
-        assert!(hit(&mosaic, (5.0, 5.0), 1.0));
+    fn the_eraser_takes_away_exactly_what_it_passes_over() {
+        // a black line along y = 20, erased in the middle third only
+        let items = [line((5.0, 20.0), (95.0, 20.0)), eraser(vec![(35.0, 20.0), (65.0, 20.0)], 8.0)];
+        let buf = rendered(&items);
+        assert!(px(&buf, 100, 15, 20) < 100, "the left third stays");
+        assert!(px(&buf, 100, 85, 20) < 100, "the right third stays");
+        assert_eq!(px(&buf, 100, 50, 20), 255, "the middle is gone: the picture shows again");
+        // the eraser is round: just outside its reach the line is intact
+        assert!(px(&buf, 100, 30, 20) < 100);
+    }
+
+    #[test]
+    fn the_eraser_works_on_every_kind_and_gives_back_the_picture_not_white() {
+        // a mosaic over a gradient: erasing a corner of it shows the original pixels there
+        let mut base = vec![0u8; 100 * 40 * 4];
+        for y in 0..40 {
+            for x in 0..100 {
+                let o = ((y * 100 + x) * 4) as usize;
+                base[o..o + 4].copy_from_slice(&[(x * 2) as u8, (x * 2) as u8, (x * 2) as u8, 255]);
+            }
+        }
+        let mosaic = Annotation { kind: Kind::Mosaic { a: (0.0, 0.0), b: (100.0, 40.0), block: 20 }, color: 0, width: 1.0, dashed: false };
+        let mut with = base.clone();
+        render(&mut Surface { data: &mut with, w: 100, h: 40 }, std::slice::from_ref(&mosaic), &[], (0, 0));
+        assert_ne!(px(&with, 100, 51, 10), px(&base, 100, 51, 10), "the mosaic changed the picture");
+        let mut erased = base.clone();
+        render(&mut Surface { data: &mut erased, w: 100, h: 40 }, &[mosaic, eraser(vec![(51.0, 10.0)], 10.0)], &[], (0, 0));
+        assert_eq!(px(&erased, 100, 51, 10), px(&base, 100, 51, 10), "a click with the eraser is a dot that restores the original");
+        assert_eq!(px(&erased, 100, 90, 30), px(&with, 100, 90, 30), "elsewhere the mosaic stays");
+    }
+
+    #[test]
+    fn what_is_drawn_after_the_eraser_is_not_erased_and_undo_takes_back_the_stroke() {
+        let first = line((5.0, 20.0), (95.0, 20.0));
+        let wipe = eraser(vec![(0.0, 20.0), (100.0, 20.0)], 12.0);
+        let second = line((40.0, 20.0), (60.0, 20.0));
+        let buf = rendered(&[first.clone(), wipe.clone(), second.clone()]);
+        assert_eq!(px(&buf, 100, 20, 20), 255, "the first line is gone");
+        assert!(px(&buf, 100, 50, 20) < 100, "the line drawn afterwards is there");
+        let mut d = Document::default();
+        d.add(first);
+        d.add(wipe);
+        assert_eq!(px(&rendered(d.items()), 100, 20, 20), 255);
+        assert!(d.undo());
+        assert!(px(&rendered(d.items()), 100, 20, 20) < 100, "undo takes back one eraser stroke, not the line");
+        assert!(d.redo());
+        assert_eq!(px(&rendered(d.items()), 100, 20, 20), 255);
+    }
+
+    #[test]
+    fn the_stroke_being_drawn_shows_its_effect_while_it_is_dragged() {
+        let mut buf = vec![255u8; 100 * 40 * 4];
+        render(&mut Surface { data: &mut buf, w: 100, h: 40 }, &[line((5.0, 20.0), (95.0, 20.0))], &[eraser(vec![(30.0, 20.0), (70.0, 20.0)], 8.0)], (0, 0));
+        assert_eq!(px(&buf, 100, 50, 20), 255);
+        assert!(px(&buf, 100, 90, 20) < 100);
+    }
+
+    #[test]
+    fn an_eraser_stroke_outside_the_picture_or_empty_does_nothing() {
+        let items = [line((5.0, 20.0), (95.0, 20.0)), eraser(vec![], 8.0), eraser(vec![(500.0, 500.0), (600.0, 600.0)], 8.0), eraser(vec![(-50.0, -50.0)], 8.0)];
+        let buf = rendered(&items);
+        assert!(px(&buf, 100, 50, 20) < 100);
+    }
+
+    #[test]
+    fn text_has_no_border_unless_asked_for() {
+        let mask = Mask { w: 20, h: 10, cov: vec![0; 200] }; // nothing to draw: only a border could change a pixel
+        let at = (20.0, 12.0);
+        let plain = Annotation { kind: Kind::Text { at, mask: mask.clone(), border: false }, color: 0, width: 2.0, dashed: false };
+        let boxed = Annotation { kind: Kind::Text { at, mask, border: true }, color: 0, width: 2.0, dashed: false };
+        assert!(rendered(&[plain]).chunks(4).all(|p| p[0] == 255), "no border: the picture is untouched");
+        let buf = rendered(&[boxed]);
+        assert!(px(&buf, 100, 20, 11) < 100 || px(&buf, 100, 19, 11) < 100, "the left edge of the border");
+        assert!(px(&buf, 100, 30, 11) < 100 || px(&buf, 100, 30, 12) < 100, "the top edge of the border");
+        assert_eq!(px(&buf, 100, 30, 17), 255, "inside the border stays clear");
     }
 
     #[test]
@@ -407,7 +442,7 @@ mod tests {
         d.add(Annotation { kind: Kind::Number { at: (20.0, 20.0), n: 1, radius: 10.0, mask }, color: 0xFF0000, width: 1.0, dashed: false });
         assert_eq!(d.numbers(), 1);
         let mut buf = vec![255u8; 40 * 40 * 4];
-        draw_all(&mut Surface { data: &mut buf, w: 40, h: 40 }, d.items(), (0, 0));
+        render(&mut Surface { data: &mut buf, w: 40, h: 40 }, d.items(), &[], (0, 0));
         let at = |x: usize, y: usize| (buf[(y * 40 + x) * 4 + 2], buf[(y * 40 + x) * 4 + 1], buf[(y * 40 + x) * 4]);
         assert_eq!(at(14, 20), (255, 0, 0)); // the disc
         assert_eq!(at(20, 20), (255, 255, 255)); // the digit, white

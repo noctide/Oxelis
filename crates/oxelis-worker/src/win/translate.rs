@@ -82,7 +82,7 @@ fn load_plugins(root: &Path) -> (Vec<Plugin>, Vec<Offer>) {
         };
         let settings = read_settings(root, &manifest.id);
         let needs_key = manifest.settings.iter().any(|s| s.secret && s.default.is_empty() && !settings.contains_key(&s.key));
-        match Plugin::load_with_ml(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default(), ml_for(root, &found.dir, &manifest)) {
+        match Plugin::load_full(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default(), ml_for(root, &found.dir, &manifest), found.strings(&oxelis_i18n::current())) {
             Ok(plugin) => {
                 for r in plugin.registrations().into_iter().filter(|r| r.kind == "translate") {
                     offers.push(Offer { plugin: plugins.len(), translator: r.id.clone(), label: format!("{} / {}", manifest.name, r.name), needs_key });

@@ -13,6 +13,7 @@
 
 pub mod blocks;
 pub mod engines;
+pub mod numbers;
 pub mod render;
 pub mod text;
 
@@ -55,7 +56,34 @@ pub fn translate_lines(lines: &[String], target: &str, engine: &mut dyn Engine, 
     }
     let mut translations: Vec<Option<String>> = vec![None; blocks.len()];
     for (i, t) in wanted.into_iter().zip(done) {
-        translations[i] = Some(t);
+        translations[i] = Some(numbers::keep_numbers(&blocks[i].text, t));
     }
     Ok(side_by_side(lines, &blocks, &translations, max_width))
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::*;
+
+    /// A service that drops every number, as MyMemory did with a table.
+    struct Forgetful;
+
+    impl Engine for Forgetful {
+        fn name(&self) -> &str {
+            "forgetful"
+        }
+
+        fn translate(&mut self, texts: &[String], _: Option<&str>, _: &str) -> Result<Vec<String>, Error> {
+            Ok(texts.iter().map(|t| t.split_whitespace().filter(|w| !w.chars().any(|c| c.is_ascii_digit())).collect::<Vec<_>>().join(" ")).collect())
+        }
+    }
+
+    #[test]
+    fn a_translated_table_row_keeps_its_quantities_and_prices() {
+        let lines = vec!["Keyboard 2 199.00 398.00".to_string(), "Monitor 1 1299.00 1299.00".to_string()];
+        let out = translate_lines(&lines, "zh-CN", &mut Forgetful, 80).unwrap().join("\n");
+        for n in ["199.00", "398.00", "1299.00"] {
+            assert!(out.contains(n), "{n} missing in:\n{out}");
+        }
+    }
 }

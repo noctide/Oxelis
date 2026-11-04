@@ -32,11 +32,12 @@ module.exports = class MyMemory {
       id: 'mymemory',
       name: 'MyMemory',
       translate(texts, from, to) {
+        const email = String(oxelis.settings.get('email') || '').trim();
         const jobs = [];
         texts.forEach((t, i) => chunk(t).forEach(piece => jobs.push({ i, piece })));
         const answers = oxelis.http.fetchAll(jobs.map(j => ({
           url: 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(j.piece) +
-            '&langpair=' + encodeURIComponent(from || 'Autodetect') + '%7C' + encodeURIComponent(to),
+            '&langpair=' + encodeURIComponent(from || 'Autodetect') + '%7C' + encodeURIComponent(to) + (email ? '&de=' + encodeURIComponent(email) : ''),
         })));
         const out = texts.map(() => '');
         answers.forEach((a, k) => {

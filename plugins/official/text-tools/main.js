@@ -3,24 +3,25 @@
 module.exports = {
   onload(oxelis) {
     // runs on every recognition result before it is shown; returning the lines replaces them
-    oxelis.on('ocr', (e) => e.lines.map((l) => l.replace(/\s+$/, '')));
+    oxelis.on('ocr', (e) => (oxelis.settings.get('trim') === 'false' ? e.lines : e.lines.map((l) => l.replace(/\s+$/, ''))));
+    const say = (m) => { if (oxelis.settings.get('notify') !== 'false') oxelis.app.notify(m); };
 
     oxelis.ui.addButton({
-      id: 'join', group: 'recognize', icon: '¶', tip: '合并为一段并复制',
+      id: 'join', when: 'result', group: 'recognize', icon: '¶', tip: oxelis.t('tools.join.tip'),
       run() {
         const t = oxelis.app.text();
-        if (!t) return oxelis.app.notify('还没有识别结果');
-        oxelis.app.copy(t.split('\n').map((l) => l.trim()).filter(Boolean).join(' '));
-        oxelis.app.notify('已合并为一段并复制');
+        if (!t) return oxelis.app.notify(oxelis.t('tools.nothing'));
+        oxelis.app.copy(t.split('\n').map((l) => l.trim()).filter(Boolean).join(oxelis.settings.get('separator') === 'none' ? '' : ' '));
+        say(oxelis.t('tools.joined'));
       },
     });
     oxelis.ui.addButton({
-      id: 'compact', group: 'recognize', icon: '≡', tip: '去掉空行并复制',
+      id: 'compact', when: 'result', group: 'recognize', icon: '≡', tip: oxelis.t('tools.compact.tip'),
       run() {
         const t = oxelis.app.text();
-        if (!t) return oxelis.app.notify('还没有识别结果');
+        if (!t) return oxelis.app.notify(oxelis.t('tools.nothing'));
         oxelis.app.copy(t.split('\n').filter((l) => l.trim() !== '').join('\n'));
-        oxelis.app.notify('已去掉空行并复制');
+        say(oxelis.t('tools.compacted'));
       },
     });
   },

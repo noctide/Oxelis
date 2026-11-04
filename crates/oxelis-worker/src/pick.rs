@@ -9,16 +9,31 @@ pub enum Format {
     Rgb,
     Hsl,
     Hsv,
+    /// Printing colours: cyan, magenta, yellow, key (black).
+    Cmyk,
+    /// Red, green and blue as 0..1 numbers, as shaders and graphics code want them.
+    Unit,
 }
 
 impl Format {
+    /// All formats, in the order of the panel (keys 1 to 6 copy the one at that place).
+    pub const ALL: [Format; 6] = [Format::Hex, Format::Rgb, Format::Hsl, Format::Hsv, Format::Cmyk, Format::Unit];
+
     /// Shift switches to the next format.
     pub fn next(self) -> Format {
+        let i = Format::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Format::ALL[(i + 1) % Format::ALL.len()]
+    }
+
+    /// The short name shown in front of the value.
+    pub fn label(self) -> &'static str {
         match self {
-            Format::Hex => Format::Rgb,
-            Format::Rgb => Format::Hsl,
-            Format::Hsl => Format::Hsv,
-            Format::Hsv => Format::Hex,
+            Format::Hex => "HEX",
+            Format::Rgb => "RGB",
+            Format::Hsl => "HSL",
+            Format::Hsv => "HSV",
+            Format::Cmyk => "CMYK",
+            Format::Unit => "0–1",
         }
     }
 }
@@ -46,6 +61,13 @@ pub fn format(rgb: u32, f: Format) -> String {
             let (h, s, v) = picker::rgb_to_hsv(rgb);
             format!("hsv({}, {}%, {}%)", h.round() as i32 % 360, (s * 100.0).round() as i32, (v * 100.0).round() as i32)
         }
+        Format::Cmyk => {
+            let (rf, gf, bf) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+            let k = 1.0 - rf.max(gf).max(bf);
+            let part = |c: f32| if k >= 1.0 { 0 } else { (((1.0 - c - k) / (1.0 - k)) * 100.0).round() as i32 };
+            format!("cmyk({}%, {}%, {}%, {}%)", part(rf), part(gf), part(bf), (k * 100.0).round() as i32)
+        }
+        Format::Unit => format!("{:.3}, {:.3}, {:.3}", r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0),
     }
 }
 
@@ -130,6 +152,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn six_formats_cover_print_and_code() {
+        assert_eq!(format(0xFF8000, Format::Cmyk), "cmyk(0%, 50%, 100%, 0%)");
+        assert_eq!(format(0x000000, Format::Cmyk), "cmyk(0%, 0%, 0%, 100%)");
+        assert_eq!(format(0xFFFFFF, Format::Cmyk), "cmyk(0%, 0%, 0%, 0%)");
+        assert_eq!(format(0xFF8000, Format::Unit), "1.000, 0.502, 0.000");
+        // Shift goes through all of them and comes back
+        let mut f = Format::Hex;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(f);
+            f = f.next();
+        }
+        assert_eq!(seen, Format::ALL);
+        assert_eq!(f, Format::Hex);
+        assert!(Format::ALL.iter().all(|f| !f.label().is_empty()));
+    }
+
+    #[test]
     fn colours_are_written_in_the_four_formats() {
         let c = 0xFF8000; // orange
         assert_eq!(format(c, Format::Hex), "#FF8000");
@@ -140,17 +180,6 @@ mod tests {
         assert_eq!(format(0xFFFFFF, Format::Hsl), "hsl(0, 0%, 100%)");
         assert_eq!(format(0x808080, Format::Hsv), "hsv(0, 0%, 50%)");
         assert_eq!(format(0x0000FF, Format::Hex), "#0000FF");
-    }
-
-    #[test]
-    fn shift_goes_round_the_formats() {
-        let mut f = Format::Hex;
-        let mut seen = Vec::new();
-        for _ in 0..4 {
-            f = f.next();
-            seen.push(f);
-        }
-        assert_eq!(seen, vec![Format::Rgb, Format::Hsl, Format::Hsv, Format::Hex]);
     }
 
     fn picture() -> Vec<u8> {

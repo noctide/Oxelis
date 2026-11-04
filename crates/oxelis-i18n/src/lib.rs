@@ -58,6 +58,7 @@ fn unescape(v: &str) -> String {
         }
         match it.next() {
             Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
             Some('s') => out.push(' '),
             Some('\\') => out.push('\\'),
             Some(other) => {
@@ -317,5 +318,18 @@ mod tests {
         // a key the pack lacks is served by English, and an unknown key shows itself
         assert_eq!(t("no.such.key"), "no.such.key");
         assert_eq!(tf("no.such.key", &[&1]), "no.such.key");
+    }
+
+    #[test]
+    fn the_shortcut_lists_have_one_row_per_line_with_a_tab() {
+        for key in ["ov.help.edit", "ov.help.pick", "ov.help.result"] {
+            for code in ["en", "zh-CN"] {
+                let text = Catalog::parse(if code == "en" { include_str!("../locales/en.lang") } else { include_str!("../locales/zh-CN.lang") }).get(key).unwrap().to_string();
+                let rows: Vec<&str> = text.lines().collect();
+                assert!(rows.len() >= 4, "{key} {code}: {rows:?}");
+                // a row without a tab is a heading; the first row is always one
+                assert!(!rows[0].contains('\t') && rows.iter().filter(|r| r.contains('\t')).count() >= 3, "{key} {code}: {rows:?}");
+            }
+        }
     }
 }

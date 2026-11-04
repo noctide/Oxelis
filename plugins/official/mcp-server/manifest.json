@@ -3,16 +3,67 @@
   "name": "MCP server",
   "version": "0.1.0",
   "author": "Oxelis",
-  "description": "Switch and settings for the Model Context Protocol bridge (oxelis-host.exe). While this plugin is installed and enabled, AI assistants such as Claude Desktop may use the tools named in its allowed_tools setting to read and translate on-screen text. Screenshots are disabled unless 'screenshot' is added to allowed_tools.",
+  "description": {
+    "en": "Switch and settings for the Model Context Protocol bridge (oxelis-host.exe). While this plugin is enabled, AI assistants such as Claude Desktop may use the tools you allow here to read and translate on-screen text. Pictures of the screen stay off unless you switch them on.",
+    "zh-CN": "模型上下文协议（MCP）桥（oxelis-host.exe）的开关和设置。启用本插件后，Claude Desktop 等 AI 助手可以使用你在此允许的工具来读取和翻译屏幕文字。屏幕图片默认关闭，需要你手动打开。"
+  },
   "main": "main.js",
   "provides": [
     "mcp"
   ],
   "settings": [
     {
-      "key": "allowed_tools",
-      "label": "Allowed tools (read_screen_text, translate_text, screenshot)",
-      "default": "read_screen_text,translate_text"
+      "type": "heading",
+      "label": {
+        "en": "What assistants may do",
+        "zh-CN": "允许助手做什么"
+      }
+    },
+    {
+      "type": "note",
+      "label": {
+        "en": "AI assistants connect through the MCP bridge (oxelis-host.exe) only while this plugin is enabled.",
+        "zh-CN": "只有启用本插件时，AI 助手才能通过 MCP 桥（oxelis-host.exe）连接。"
+      }
+    },
+    {
+      "key": "tool_read_text",
+      "type": "toggle",
+      "label": {
+        "en": "Read the text on the screen",
+        "zh-CN": "读取屏幕上的文字"
+      },
+      "desc": {
+        "en": "read_screen_text: recognizes the screen or a region of it.",
+        "zh-CN": "read_screen_text：识别整个屏幕或其中一块区域。"
+      },
+      "default": true
+    },
+    {
+      "key": "tool_translate",
+      "type": "toggle",
+      "label": {
+        "en": "Translate texts",
+        "zh-CN": "翻译文字"
+      },
+      "desc": {
+        "en": "translate_text: uses the translation plugin you set up.",
+        "zh-CN": "translate_text：使用你设置好的翻译插件。"
+      },
+      "default": true
+    },
+    {
+      "key": "tool_screenshot",
+      "type": "toggle",
+      "label": {
+        "en": "Take pictures of the screen",
+        "zh-CN": "截取屏幕图片"
+      },
+      "desc": {
+        "en": "screenshot: the assistant receives an image of your screen. Off unless you switch it on.",
+        "zh-CN": "screenshot：助手会收到你屏幕的图片。默认关闭，需要你手动打开。"
+      },
+      "default": false
     }
   ]
 }

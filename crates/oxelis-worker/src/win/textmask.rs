@@ -14,6 +14,30 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// Where a caret goes after `text`: how far from the text's left edge the last line ends (the pen
+/// position, trailing spaces included), the height of a line, and the number of lines.
+pub fn caret_metrics(text: &str, px: i32) -> (i32, i32, usize) {
+    let px = px.clamp(6, 400);
+    let lines: Vec<&str> = if text.is_empty() { vec![""] } else { text.split('\n').collect() };
+    // SAFETY: plain GDI on a private memory DC; every object created here is deleted before returning
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+        let font = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, ANTIALIASED_QUALITY as u32, 0, face.as_ptr());
+        let old_font = SelectObject(dc, font);
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(dc, &mut tm);
+        let line_h = tm.tmHeight.max(px);
+        let last = wide(lines.last().copied().unwrap_or(""));
+        let mut size = std::mem::zeroed();
+        GetTextExtentPoint32W(dc, last.as_ptr(), last.len() as i32, &mut size);
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+        DeleteDC(dc);
+        (size.cx, line_h, lines.len())
+    }
+}
+
 /// Renders `text` (several lines allowed) `px` pixels high into a coverage mask, with a 2 px margin.
 pub fn render(text: &str, px: i32, bold: bool) -> Mask {
     let px = px.clamp(6, 400);

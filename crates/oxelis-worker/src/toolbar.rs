@@ -40,6 +40,7 @@ pub fn items() -> Vec<Item> {
         item("pick", "tb.pick", "⌖", 2, true, false),
         item("translate", "tb.translate", "tb.glyph.translate", 3, true, true),
         item("ocr", "tb.ocr", "tb.glyph.ocr", 3, true, false),
+        item("help", "tb.help", "?", 4, true, false),
         item("pin", "tb.pin", "tb.glyph.pin", 4, true, false),
         item("copy", "tb.copy", "⧉", 4, true, false),
         item("save", "tb.save", "tb.glyph.save", 4, true, false),
@@ -70,6 +71,7 @@ pub fn options(tool: &str, sub: &str) -> Vec<Item> {
             v.push(item("line:double", "opt.double", "⤢", 0, true, false));
         }
         "text" => {
+            v.push(item("border", "opt.border", "▭", 0, true, false));
             v.push(item("color", "opt.color", "", 1, true, false));
             v.push(item("size", "opt.font_size", "", 1, true, false));
             return v;
@@ -119,6 +121,14 @@ pub const GAP: i32 = 2;
 pub const GROUP_GAP: i32 = 12;
 pub const PAD: i32 = 6;
 
+/// The width of a button: the cells that show a number or a short word are wider than an icon.
+pub fn width_of(id: &str) -> i32 {
+    match id {
+        "size" | "width" | "pick:format" | "pick:sample" => 52,
+        _ => BUTTON,
+    }
+}
+
 /// Where each item is, relative to the top-left corner of the bar, and the size of the bar.
 pub fn layout(items: &[Item]) -> (Vec<Rect>, i32, i32) {
     let mut x = PAD;
@@ -128,8 +138,9 @@ pub fn layout(items: &[Item]) -> (Vec<Rect>, i32, i32) {
         if let Some(g) = last_group {
             x += if g == it.group { GAP } else { GROUP_GAP };
         }
-        rects.push(Rect { x, y: PAD, w: BUTTON, h: BUTTON });
-        x += BUTTON;
+        let w = width_of(it.id);
+        rects.push(Rect { x, y: PAD, w, h: BUTTON });
+        x += w;
         last_group = Some(it.group);
     }
     (rects, x + PAD, BUTTON + 2 * PAD)
@@ -156,6 +167,38 @@ pub fn place_with(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32, ab
     // right edge of the bar with the right edge of the selection when the bar is wider than the room
     let x = sel.x.min(width - bar_w).max(0);
     (x, y)
+}
+
+/// Where the tooltip of a bar goes: on the side of `bar` that the other bar is not on; if that side
+/// has no room, beyond the other bar.
+pub fn tip_y(bar: Rect, other: Option<Rect>, lh: i32, height: i32) -> i32 {
+    let above = bar.y - 6 - lh;
+    let below = bar.bottom() + 6;
+    match other {
+        None => {
+            if below + lh <= height {
+                below
+            } else {
+                above.max(0)
+            }
+        }
+        Some(o) if o.y >= bar.y => {
+            // the other bar is below: prefer above, else under the other bar
+            if above >= 0 {
+                above
+            } else {
+                (o.bottom() + 6).min((height - lh).max(0))
+            }
+        }
+        Some(o) => {
+            // the other bar is above: prefer below, else over the other bar
+            if below + lh <= height {
+                below
+            } else {
+                (o.y - 6 - lh).max(0)
+            }
+        }
+    }
 }
 
 /// The item under `p` (frame coordinates), given the bar's top-left corner.
@@ -238,7 +281,7 @@ mod tests {
 
     #[test]
     fn every_tool_has_its_options_and_every_button_but_the_history_works() {
-        assert_eq!(options("text", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
+        assert_eq!(options("text", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["border", "color", "size"]);
         assert_eq!(options("number", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
         assert_eq!(options("eraser", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["size"]);
         let local = |sub: &str| options("local", sub).iter().map(|i| i.id).collect::<Vec<_>>();
@@ -251,6 +294,25 @@ mod tests {
     }
 
     #[test]
+    fn a_tooltip_never_lands_on_the_other_bar() {
+        let bar = Rect { x: 100, y: 400, w: 500, h: 44 };
+        let below_row = Rect { x: 100, y: 446, w: 400, h: 44 };
+        let above_row = Rect { x: 100, y: 354, w: 400, h: 44 };
+        // the options row is under the bar: the tip goes above it
+        assert_eq!(tip_y(bar, Some(below_row), 24, 1080), 400 - 6 - 24);
+        // the options row is above the bar: the tip goes below it
+        assert_eq!(tip_y(bar, Some(above_row), 24, 1080), 444 + 6);
+        // no options row: below, or above when there is no room below
+        assert_eq!(tip_y(bar, None, 24, 1080), 450);
+        assert_eq!(tip_y(Rect { x: 0, y: 1040, w: 500, h: 44 }, None, 24, 1080), 1040 - 6 - 24);
+        // no room above the bar: beyond the options row, not on it
+        let top_bar = Rect { x: 0, y: 10, w: 500, h: 44 };
+        let row = Rect { x: 0, y: 56, w: 400, h: 44 };
+        let y = tip_y(top_bar, Some(row), 24, 1080);
+        assert!(y >= row.bottom(), "{y}");
+    }
+
+    #[test]
     fn a_click_finds_its_button_and_misses_the_gaps() {
         let it = items();
         let (rects, _, _) = layout(&it);
@@ -259,5 +321,14 @@ mod tests {
         assert_eq!(hit(&rects, origin, (origin.0 + r.x + 5, origin.1 + r.y + 5)), Some(3));
         assert_eq!(hit(&rects, origin, (origin.0 + r.right() + 1, origin.1 + r.y + 5)), None);
         assert_eq!(hit(&rects, origin, (origin.0 - 5, origin.1 + 10)), None);
+    }
+
+    #[test]
+    fn number_cells_are_wide_enough_for_two_digits() {
+        let row = options("pen", "");
+        let (rects, w, _) = layout(&row);
+        let size = row.iter().position(|i| i.id == "width").unwrap();
+        assert!(rects[size].w >= 48);
+        assert_eq!(w, rects.last().unwrap().right() + PAD);
     }
 }

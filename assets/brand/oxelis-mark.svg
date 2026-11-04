@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">Oxelis E2 01 蓝紫基准</title>
+  <desc id="desc">两个沿右下方向错位叠加的切角平面。</desc>
+
+  <!-- 后层：灰色结构层 -->
+  <polygon points="83,51 175,51 175,143 143,175 51,175 51,83" fill="#5F6B77"/>
+
+  <!-- 前层：蓝紫识别层 -->
+  <polygon points="113,81 205,81 205,173 173,205 81,205 81,113" fill="#6078FE"/>
+
+  <!-- 叠层：中心空间层 -->
+  <polygon points="113,81 175,81 175,143 143,175 81,175 81,113" fill="#13171B"/>
+</svg>

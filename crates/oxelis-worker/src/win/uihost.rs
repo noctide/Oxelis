@@ -7,7 +7,7 @@
 use super::http::WinHttp;
 use super::translate::plugins_root;
 use crate::toolbar::Item;
-use crate::uiext::{self, Contribution, LayoutPrefs, Request, Theme};
+use crate::uiext::{self, Contribution, LayoutPrefs, Request, Theme, When};
 use oxelis_plugins::{read_settings, scan, Activation, Limits, Plugin, State};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -94,7 +94,7 @@ impl UiHost {
                 }
             };
             let settings = read_settings(root, &manifest.id);
-            let plugin = match Plugin::load_with_ml(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default(), super::translate::ml_for(root, &found.dir, &manifest)) {
+            let plugin = match Plugin::load_full(manifest.clone(), found.trust, &source, Arc::new(WinHttp), settings, Limits::default(), super::translate::ml_for(root, &found.dir, &manifest), found.strings(&oxelis_i18n::current())) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("{e}");
@@ -105,15 +105,16 @@ impl UiHost {
             for r in plugin.registrations() {
                 let key = format!("{}:{}", manifest.id, r.id);
                 let group = uiext::group_index(r.data.get("group").and_then(Value::as_str).unwrap_or("output"));
+                let when = When::parse(r.data.get("when").and_then(Value::as_str));
                 let glyph = r.data.get("icon").and_then(Value::as_str).unwrap_or("?").to_string();
                 match r.kind.as_str() {
                     "button" => {
                         let tip = r.data.get("tip").and_then(Value::as_str).unwrap_or(&r.name).to_string();
-                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{tip}（{}）", manifest.name), glyph, group });
+                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{tip} ({})", manifest.name), glyph, group, when });
                         host.targets.push((key, Target::Button { plugin: index, id: r.id.clone() }));
                     }
                     "panel" => {
-                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{}（{}）", r.name, manifest.name), glyph, group });
+                        host.contributions.push(Contribution { id: key.clone(), tip: format!("{} ({})", r.name, manifest.name), glyph, group, when });
                         host.targets.push((key.clone(), Target::Panel));
                         host.panels.push(PanelDef {
                             key,
@@ -145,7 +146,7 @@ impl UiHost {
 
     /// The plugins' buttons and panel switches as (id, glyph), for the strip on the result screen.
     pub fn strip(&self) -> Vec<(String, String)> {
-        self.contributions.iter().map(|c| (c.id.clone(), c.glyph.clone())).collect()
+        self.contributions.iter().filter(|c| c.when.in_result()).map(|c| (c.id.clone(), c.glyph.clone())).collect()
     }
 
     pub fn is_panel(&self, item_id: &str) -> bool {
@@ -160,10 +161,12 @@ impl UiHost {
     pub fn click(&self, item_id: &str, ctx: &Context) -> Vec<(String, Request)> {
         let Some((_, Target::Button { plugin, id })) = self.targets.iter().find(|(k, _)| k == item_id) else { return Vec::new() };
         let p = &self.plugins[*plugin];
+        let mut out = Vec::new();
         if let Err(e) = p.set_context(&ctx.value()).and_then(|_| p.call("button", id, &ctx.args())) {
-            eprintln!("{e}");
+            out.push(self.failure(*plugin, &e));
         }
-        self.requests_of(*plugin)
+        out.extend(self.requests_of(*plugin));
+        out
     }
 
     /// The lines of a panel (empty and logged when the plugin fails).
@@ -192,7 +195,7 @@ impl UiHost {
                         cur = Some(new);
                     }
                 }
-                Err(e) => eprintln!("{e}"),
+                Err(e) => requests.push(self.failure(i, &e)),
             }
             requests.extend(self.requests_of(i));
         }
@@ -204,11 +207,20 @@ impl UiHost {
         let mut requests = Vec::new();
         for (i, p) in self.plugins.iter().enumerate() {
             if let Err(e) = p.set_context(&ctx.value()).and_then(|_| p.call("event", event, payload)) {
-                eprintln!("{e}");
+                requests.push(self.failure(i, &e));
             }
             requests.extend(self.requests_of(i));
         }
         requests
+    }
+
+    /// A plugin call failed: the user sees it as a notice (and it goes to the console), so a click
+    /// is never silent.
+    fn failure(&self, index: usize, error: &str) -> (String, Request) {
+        let p = &self.plugins[index];
+        eprintln!("{error}");
+        let short: String = error.lines().next().unwrap_or("").chars().take(160).collect();
+        (p.manifest.id.clone(), Request::Notify(format!("{}: {short}", p.manifest.name)))
     }
 
     /// What plugin `index` asked for, minus what it has no permission for.

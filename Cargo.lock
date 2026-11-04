@@ -368,7 +368,15 @@ name = "oxelis-ml"
 version = "0.0.1"
 dependencies = [
  "ort",
+ "oxelis-ort",
  "oxelis-plugins",
+]
+
+[[package]]
+name = "oxelis-ort"
+version = "0.0.1"
+dependencies = [
+ "ort",
 ]
 
 [[package]]
@@ -390,6 +398,7 @@ version = "0.0.1"
 dependencies = [
  "ndarray",
  "ort",
+ "oxelis-ort",
  "png",
 ]
 

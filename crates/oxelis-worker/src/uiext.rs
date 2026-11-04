@@ -5,9 +5,38 @@
 use crate::toolbar::Item;
 use serde_json::Value;
 
+/// When a plugin's button appears: while the selection is edited (the toolbar), after recognition or
+/// translation (the strip under the result panel), or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Editing,
+    Result,
+    Always,
+}
+
+impl When {
+    pub fn parse(s: Option<&str>) -> When {
+        match s {
+            Some("editing") => When::Editing,
+            Some("result") => When::Result,
+            _ => When::Always,
+        }
+    }
+
+    pub fn in_editor(self) -> bool {
+        self != When::Result
+    }
+
+    pub fn in_result(self) -> bool {
+        self != When::Editing
+    }
+}
+
 /// A button some plugin registered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Contribution {
+    /// Where the button or panel switch is offered.
+    pub when: When,
     /// `plugin-id:button-id`, unique over all plugins.
     pub id: String,
     pub tip: String,
@@ -34,7 +63,7 @@ const KEEP: [&str; 2] = ["cancel", "translate"];
 /// process that exits when it closes, and a plugin can add only a handful).
 pub fn build(builtins: Vec<Item>, contributions: &[Contribution], hidden: &[String]) -> Vec<Item> {
     let mut out: Vec<Item> = builtins.into_iter().filter(|i| KEEP.contains(&i.id) || !hidden.iter().any(|h| h == i.id)).collect();
-    for c in contributions.iter().take(24) {
+    for c in contributions.iter().filter(|c| c.when.in_editor()).take(24) {
         let item = Item {
             id: Box::leak(c.id.clone().into_boxed_str()),
             tip: Box::leak(c.tip.clone().into_boxed_str()),
@@ -123,7 +152,7 @@ mod tests {
     use serde_json::json;
 
     fn c(id: &str, group: &str) -> Contribution {
-        Contribution { id: id.into(), tip: id.into(), glyph: "X".into(), group: group_index(group) }
+        Contribution { id: id.into(), tip: id.into(), glyph: "X".into(), group: group_index(group), when: When::Always }
     }
 
     #[test]
@@ -137,6 +166,22 @@ mod tests {
         let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
         assert_eq!(pos("p:b"), pos("eraser") + 1);
         assert_eq!((pos("p:a"), pos("p:c")), (pos("ocr") + 1, pos("ocr") + 2), "registration order kept");
+    }
+
+    #[test]
+    fn buttons_for_the_result_screen_stay_out_of_the_editing_toolbar() {
+        let base = items();
+        let mut only_result = c("p:stats", "recognize");
+        only_result.when = When::Result;
+        let mut only_editing = c("p:draw", "draw");
+        only_editing.when = When::Editing;
+        let out = build(base.clone(), &[only_result, only_editing, c("p:both", "output")], &[]);
+        let ids: Vec<&str> = out.iter().map(|i| i.id).collect();
+        assert!(!ids.contains(&"p:stats"), "a result-only button is not in the editing toolbar");
+        assert!(ids.contains(&"p:draw") && ids.contains(&"p:both"));
+        assert_eq!(out.len(), base.len() + 2);
+        assert_eq!((When::parse(Some("result")), When::parse(Some("editing")), When::parse(None), When::parse(Some("x"))), (When::Result, When::Editing, When::Always, When::Always));
+        assert!(When::Result.in_result() && !When::Result.in_editor() && When::Always.in_result() && When::Always.in_editor() && !When::Editing.in_result());
     }
 
     #[test]

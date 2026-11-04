@@ -70,6 +70,14 @@ const SHIM: &str = r#"
     },
     // fetchAll([{url, ...}, ...]): the requests run at the same time (up to four); the answers come back in order
     // and a failed one is { error } instead of throwing, so one failure does not lose the others
+    // t('key', ...args): the plugin's own text in the user's language (from locales/<code>.lang), English when
+    // the language has no such key, the key itself when there is none; {0} {1} are replaced by the arguments
+    t(key, ...args) {
+      const s = __host.string(String(key));
+      let out = s === undefined ? String(key) : s;
+      args.forEach((a, i) => { out = out.split('{' + i + '}').join(String(a)); });
+      return out;
+    },
     ml: {
       // load('model.onnx') -> { inputs, outputs, run(feeds, wanted?) }; needs permissions.ml in the manifest.
       // A tensor is { dtype: 'float32'|'int64'|'int32'|'uint8'|'bool', shape: [...], data: [flat numbers] }.
@@ -102,17 +110,17 @@ const SHIM: &str = r#"
       reg.command[def.id] = def; __host.register('command', def.id, def.name || def.id);
     } },
     ui: {
-      // addButton({ id, group: 'draw'|'history'|'local'|'recognize'|'output', icon: 'text glyph', tip, toggle?, run(state) })
+      // addButton({ id, group: 'draw'|'history'|'local'|'recognize'|'output', icon: 'text glyph', tip, when?: 'editing'|'result'|'always', run(state) })
       addButton(def) {
         need(def && typeof def.id === 'string' && typeof def.run === 'function', 'ui.addButton needs {id, icon, tip, run()}');
         reg.button[def.id] = def;
-        __host.registerData('button', def.id, def.tip || def.id, JSON.stringify({ group: def.group || 'output', icon: String(def.icon || '?').slice(0, 2), tip: def.tip || def.id, toggle: !!def.toggle }));
+        __host.registerData('button', def.id, def.tip || def.id, JSON.stringify({ group: def.group || 'output', icon: String(def.icon || '?').slice(0, 2), tip: def.tip || def.id, toggle: !!def.toggle, when: ['editing', 'result'].includes(def.when) ? def.when : 'always' }));
       },
       // addPanel({ id, title, anchor: 'right'|'bottom', render(state) -> string[] }): a text panel next to the selection
       addPanel(def) {
         need(def && typeof def.id === 'string' && typeof def.render === 'function', 'ui.addPanel needs {id, title, render()}');
         reg.panel[def.id] = def;
-        __host.registerData('panel', def.id, def.title || def.id, JSON.stringify({ anchor: def.anchor === 'bottom' ? 'bottom' : 'right', toggle: def.toggle !== false, icon: String(def.icon || '▤').slice(0, 2), group: def.group || 'recognize' }));
+        __host.registerData('panel', def.id, def.title || def.id, JSON.stringify({ anchor: def.anchor === 'bottom' ? 'bottom' : 'right', toggle: def.toggle !== false, icon: String(def.icon || '▤').slice(0, 2), group: def.group || 'recognize', when: ['editing', 'result'].includes(def.when) ? def.when : 'always' }));
       },
       // hide(['eraser', 'star']): built-in buttons the user does not want
       hide(ids) { need(Array.isArray(ids), 'ui.hide needs a list of ids'); __host.registerData('hide', 'hide', 'hide', JSON.stringify(ids.map(String))); },
@@ -275,6 +283,22 @@ impl Plugin {
         limits: Limits,
         ml: Option<(std::path::PathBuf, Arc<dyn Ml>)>,
     ) -> Result<Plugin, String> {
+        Self::load_full(manifest, trust, source, http, settings, limits, ml, HashMap::new())
+    }
+
+    /// `load_with_ml`, with the plugin's own texts for the user's language (`oxelis.t`), see
+    /// `Found::strings`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_full(
+        manifest: Manifest,
+        trust: Trust,
+        source: &str,
+        http: Arc<dyn Http + Send + Sync>,
+        settings: HashMap<String, String>,
+        limits: Limits,
+        ml: Option<(std::path::PathBuf, Arc<dyn Ml>)>,
+        strings: HashMap<String, String>,
+    ) -> Result<Plugin, String> {
         let rt = Runtime::new().map_err(|e| format!("runtime: {e}"))?;
         rt.set_memory_limit(limits.memory_bytes);
         rt.set_max_stack_size(1024 * 1024);
@@ -290,7 +314,7 @@ impl Plugin {
         let ctx = Context::full(&rt).map_err(|e| format!("context: {e}"))?;
         let registered: Rc<RefCell<Vec<Registration>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let mut values: HashMap<String, String> = manifest.settings.iter().map(|s| (s.key.clone(), s.default.clone())).collect();
+        let mut values: HashMap<String, String> = manifest.settings.iter().filter(|s| s.kind.stores()).map(|s| (s.key.clone(), s.default.clone())).collect();
         values.extend(settings);
         let id = manifest.id.clone();
         let mut perms = manifest.permissions.clone();
@@ -313,6 +337,11 @@ impl Plugin {
             let log_id = id.clone();
             host.set("log", Function::new(ctx.clone(), move |line: String| eprintln!("[plugin {log_id}] {line}")).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+            host.set(
+                "string",
+                Function::new(ctx.clone(), move |key: String| -> Option<String> { strings.get(&key).cloned() }).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
             host.set(
                 "setting",
                 Function::new(ctx.clone(), move |key: String| -> Option<String> { values.get(&key).cloned() }).map_err(|e| e.to_string())?,

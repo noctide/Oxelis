@@ -27,6 +27,54 @@ impl Rect {
     }
 }
 
+/// Where to put a `w x h` panel beside `cursor`: among the four corners around the cursor and the
+/// places just above or below each of the `avoid` rectangles (the toolbars), the nearest one that is
+/// on the screen, covers none of `avoid` and does not cover the cursor. When none is free, the
+/// one that covers the least. `gap` is the distance from the cursor.
+pub fn place_beside(cursor: (i32, i32), w: i32, h: i32, gap: i32, screen: (i32, i32), avoid: &[Rect]) -> (i32, i32) {
+    let overlap = |r: &Rect| -> i64 {
+        avoid
+            .iter()
+            .map(|a| {
+                let (x0, y0, x1, y1) = (r.x.max(a.x), r.y.max(a.y), r.right().min(a.right()), r.bottom().min(a.bottom()));
+                if x1 > x0 && y1 > y0 { (x1 - x0) as i64 * (y1 - y0) as i64 } else { 0 }
+            })
+            .sum()
+    };
+    let (cx, cy) = cursor;
+    let max_x = (screen.0 - w).max(0);
+    let max_y = (screen.1 - h).max(0);
+    let mut candidates = vec![(cx + gap, cy + gap), (cx - gap - w, cy + gap), (cx + gap, cy - gap - h), (cx - gap - w, cy - gap - h)];
+    for a in avoid {
+        // slid along the toolbar: just above it and just below it, to either side of the cursor
+        for x in [cx + gap, cx - gap - w] {
+            for y in [a.y - h - 4, a.bottom() + 4] {
+                candidates.push((x.clamp(0, max_x), y));
+            }
+        }
+    }
+    let on_screen = |p: &(i32, i32)| p.0 >= 0 && p.1 >= 0 && p.0 + w <= screen.0 && p.1 + h <= screen.1;
+    let rect = |p: &(i32, i32)| Rect { x: p.0, y: p.1, w, h };
+    let covers_cursor = |p: &(i32, i32)| cx >= p.0 - 6 && cx <= p.0 + w + 6 && cy >= p.1 - 6 && cy <= p.1 + h + 6;
+    let dist = |p: &(i32, i32)| {
+        let (dx, dy) = ((p.0 + w / 2 - cx) as i64, (p.1 + h / 2 - cy) as i64);
+        dx * dx + dy * dy
+    };
+    let usable = |p: &(i32, i32)| on_screen(p) && overlap(&rect(p)) == 0 && !covers_cursor(p);
+    // the four plain corners first, in order of preference
+    if let Some(p) = candidates[..4].iter().find(|p| usable(p)) {
+        return *p;
+    }
+    // then the nearest place along a toolbar
+    let mut free: Vec<(i64, usize, (i32, i32))> = candidates.iter().enumerate().skip(4).filter(|(_, p)| usable(p)).map(|(i, p)| (dist(p), i, *p)).collect();
+    free.sort();
+    if let Some((_, _, p)) = free.first() {
+        return *p;
+    }
+    // none is free: clamp each to the screen and take the one that hides the least
+    candidates.iter().map(|p| (p.0.clamp(0, max_x), p.1.clamp(0, max_y))).min_by_key(|p| overlap(&rect(p))).unwrap_or((0, 0))
+}
+
 /// Rectangle spanned by two corner points, whichever direction the user dragged.
 pub fn normalize(a: (i32, i32), b: (i32, i32)) -> Rect {
     Rect { x: a.0.min(b.0), y: a.1.min(b.1), w: (a.0 - b.0).abs(), h: (a.1 - b.1).abs() }
@@ -138,9 +186,52 @@ pub fn arms_rect(cursor: (i32, i32)) -> Rect {
     Rect { x: cursor.0 - ARM - 2, y: cursor.1 - ARM - 2, w: 2 * (ARM + 2) + 1, h: 2 * (ARM + 2) + 1 }
 }
 
+/// Which corner of the screen a card of `w` x `h` goes to so that it covers as little of `avoid` as
+/// possible: top right first, then top left, bottom right, bottom left. Covering nothing wins at once.
+pub fn place_corner(w: i32, h: i32, screen: (i32, i32), margin: i32, avoid: &[Rect]) -> (i32, i32) {
+    let (right, bottom) = ((screen.0 - w - margin).max(0), (screen.1 - h - margin).max(0));
+    let corners = [(right, margin), (margin, margin), (right, bottom), (margin, bottom)];
+    let covered = |(x, y): (i32, i32)| -> i64 {
+        avoid
+            .iter()
+            .map(|a| {
+                let (dx, dy) = ((x + w).min(a.right()) - x.max(a.x), (y + h).min(a.bottom()) - y.max(a.y));
+                if dx > 0 && dy > 0 { dx as i64 * dy as i64 } else { 0 }
+            })
+            .sum()
+    };
+    corners.into_iter().min_by_key(|&c| covered(c)).unwrap_or((margin, margin))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picker_panel_goes_where_there_is_room_and_no_toolbar() {
+        let screen = (1920, 1080);
+        let bar = Rect { x: 100, y: 500, w: 600, h: 44 };
+        // plain room: to the right and below
+        assert_eq!(place_beside((1000, 300), 400, 200, 24, screen, &[bar]), (1024, 324));
+        // near the right edge: to the left
+        assert_eq!(place_beside((1800, 300), 400, 200, 24, screen, &[bar]), (1800 - 24 - 400, 324));
+        // near the bottom: above
+        assert_eq!(place_beside((1000, 1000), 400, 200, 24, screen, &[bar]), (1024, 1000 - 24 - 200));
+        // the right-below spot would cover the toolbar: it takes another one
+        let p = place_beside((250, 400), 400, 200, 24, screen, &[bar]);
+        let r = Rect { x: p.0, y: p.1, w: 400, h: 200 };
+        assert!(r.bottom() <= bar.y || r.y >= bar.bottom() || r.right() <= bar.x || r.x >= bar.right(), "{p:?} covers the bar");
+        // close to the toolbar the panel slides along it instead of being covered by it
+        let near = Rect { x: 100, y: 120, w: 600, h: 44 };
+        let p = place_beside((300, 100), 400, 200, 24, screen, &[near]);
+        let r = Rect { x: p.0, y: p.1, w: 400, h: 200 };
+        let clear = r.bottom() <= near.y || r.y >= near.bottom() || r.right() <= near.x || r.x >= near.right();
+        assert!(clear && !(300 >= r.x && 300 <= r.right() && 100 >= r.y && 100 <= r.bottom()), "{p:?}");
+        // no free place at all: still on the screen
+        let wide = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let p = place_beside((960, 540), 400, 200, 24, screen, &[wide]);
+        assert!(p.0 >= 0 && p.1 >= 0 && p.0 + 400 <= 1920 && p.1 + 200 <= 1080);
+    }
 
     #[test]
     fn normalize_handles_every_drag_direction() {
@@ -308,5 +399,16 @@ mod tests {
         let r = arms_rect((500, 400));
         assert!(contains(r, Rect { x: 500 - ARM - 1, y: 400 - 1, w: 2 * ARM + 3, h: 3 }));
         assert!(contains(r, Rect { x: 500 - 1, y: 400 - ARM - 1, w: 3, h: 2 * ARM + 3 }));
+    }
+
+    #[test]
+    fn a_card_takes_the_corner_that_hides_the_least() {
+        let sel = Rect { x: 1200, y: 20, w: 600, h: 300 };
+        assert_eq!(place_corner(500, 300, (1920, 1080), 16, &[]), (1404, 16));
+        // the selection is in the top right corner: the card goes to the top left
+        assert_eq!(place_corner(500, 300, (1920, 1080), 16, &[sel]), (16, 16));
+        // everything is covered somewhere: the least bad corner, not a panic
+        let all = [Rect { x: 0, y: 0, w: 1920, h: 1080 }];
+        let _ = place_corner(500, 300, (1920, 1080), 16, &all);
     }
 }

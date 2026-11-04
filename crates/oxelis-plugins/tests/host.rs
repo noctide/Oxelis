@@ -267,12 +267,32 @@ fn event_handlers_can_transform_the_payload_and_cannot_flood_requests() {
     assert_eq!(p.take_requests().len(), 64);
 }
 
+/// A sample plugin loaded with its own texts in `language`, as the application does.
+fn load_sample_in(name: &str, language: &str) -> Plugin {
+    let (m, s) = sample(name);
+    let root = format!("{}/../../plugins", env!("CARGO_MANIFEST_DIR"));
+    let found = oxelis_plugins::scan(std::path::Path::new(&root)).into_iter().find(|f| f.dir.ends_with(name)).unwrap();
+    Plugin::load_full(Manifest::parse(&m).unwrap(), Trust::Community, &s, Net::new(vec![]), HashMap::new(), Limits::default(), None, found.strings(language)).unwrap()
+}
+
+#[test]
+fn official_plugins_speak_the_users_language_and_fall_back_to_english() {
+    let en = load_sample_in("selection-stats", "en-US");
+    en.set_context(&serde_json::json!({ "text": "hello world" })).unwrap();
+    let lines = en.call("panel", "stats", &serde_json::json!({ "w": 10, "h": 4 })).unwrap();
+    assert_eq!(lines[0], "Area  10 × 4");
+    assert_eq!(en.registrations().iter().find(|r| r.kind == "panel").unwrap().name, "Statistics");
+    let zh = load_sample_in("selection-stats", "zh-CN");
+    assert_eq!(zh.registrations().iter().find(|r| r.kind == "panel").unwrap().name, "统计");
+    // an unknown language is served in English, and a plugin without texts shows its keys (never blank)
+    assert_eq!(load_sample_in("text-tools", "fr").registrations().iter().find(|r| r.id == "join").unwrap().name, "Join into one paragraph and copy");
+    let none = load("{\"id\":\"plain\",\"version\":\"1.0.0\"}", "module.exports = { onload(o) { o.commands.add({ id: 'k', name: 'k', run() { return o.t('x.y', 1, 'b'); } }); } };", Net::new(vec![]), Limits::default()).unwrap();
+    assert_eq!(none.call("command", "k", &serde_json::json!({})).unwrap(), "x.y");
+}
+
 #[test]
 fn the_official_editor_plugins_work() {
-    let load_sample = |name: &str| {
-        let (m, s) = sample(name);
-        load(&m, &s, Net::new(vec![]), Limits::default()).unwrap()
-    };
+    let load_sample = |name: &str| load_sample_in(name, "zh-CN");
     let ctx = |text: &str| serde_json::json!({ "text": text, "lines": text.split('\n').collect::<Vec<_>>(), "selection": { "x": 0, "y": 0, "w": 300, "h": 80 } });
 
     let tools = load_sample("text-tools");
