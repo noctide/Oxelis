@@ -36,7 +36,6 @@ mod img;
 mod settings;
 
 /// The detail tab of an installed plugin's settings (the others are 0 overview, 1 features, 2 about, 3 changes).
-const DT_SETTINGS: usize = 4;
 
 const CLASS: &str = "OxelisPluginManager";
 
@@ -269,6 +268,9 @@ enum Hit {
     Row(usize),
     Install,
     DTab(usize),
+    /// the button of a detail page that opens the plugin's own settings page, and the one that leaves it
+    SettingsOpen,
+    SettingsBack,
     Toggle(usize),
     Gear(usize),
     Trash(usize),
@@ -611,6 +613,10 @@ struct App {
     /// `--show <id>` asked for this plugin; kept until the lists have it
     want: Option<String>,
     form: Option<settings::Form>,
+    /// the plugin whose settings page is open (it replaces the browse and installed pages)
+    spage: Option<String>,
+    /// a click waiting for the button to go up: if the pointer moves first it was a text selection
+    press: Option<(Hit, f32, f32)>,
 }
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -677,6 +683,8 @@ impl App {
             links: Vec::new(),
             want: None,
             form: None,
+            spage: None,
+            press: None,
             root,
             cv: Some(Canvas { runs: vec![], pm: Pixmap::new(w.max(1), h.max(1)).unwrap(), fonts: Fonts::load(), p, s: scale, hits: vec![], hover: None, clip: (0.0, h as f32) }),
             dark: system_dark(),
@@ -826,13 +834,18 @@ impl App {
         cv.hits.clear();
         cv.runs.clear();
         cv.hover = self.hover;
+        if self.spage.as_deref().is_some_and(|id| !self.has_settings(id)) {
+            self.spage = None;
+        }
         let s = cv.s;
         let (w, h) = (cv.pm.width() as f32 / s, cv.pm.height() as f32 / s);
         cv.clip = (0.0, h * s);
         let bg = cv.p.bg;
         cv.pm.fill(bg);
         let (top, bot) = (HEADER, h - FOOTER);
-        if self.tab == 0 {
+        if self.spage.is_some() {
+            self.draw_settings_page(&mut cv, w, top, bot);
+        } else if self.tab == 0 {
             self.draw_browse(&mut cv, w, top, bot);
         } else {
             self.draw_installed(&mut cv, w, top, bot);
@@ -845,7 +858,7 @@ impl App {
         }
         // reading order: line by line, left to right
         let modal = self.add.is_some();
-        let split = if self.tab == 0 { (w * 0.38).clamp(300.0, 400.0) * s } else { f32::MAX };
+        let split = if self.tab == 0 && self.spage.is_none() { (w * 0.38).clamp(300.0, 400.0) * s } else { f32::MAX };
         let (head, foot) = (HEADER * s, (h - FOOTER) * s);
         let key = |r: &Run| (if modal { 1 } else if r.y < head { 0 } else if r.y >= foot { 3 } else if r.x > split { 2 } else { 1 }, (r.y / (10.0 * s)).floor(), r.x);
         cv.runs.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
@@ -1113,7 +1126,7 @@ impl App {
             if self.has_settings(&e.id) {
                 let ls = tr("mgr.dtab.settings");
                 let bs = (cv.tw(&ls, 13.0, false) + 36.0).max(88.0);
-                cv.button(bx, ty, bs, 32.0, &ls, Hit::DTab(0), Look::Plain, true);
+                cv.button(bx, ty, bs, 32.0, &ls, Hit::SettingsOpen, Look::Plain, true);
                 bx += bs + 10.0;
             }
             let (l2, h2, look2) = if self.confirm == Some(k) { (tr("mgr.remove.confirm"), Hit::Confirm(k), Look::Danger) } else { (tr("detail.uninstall"), Hit::Trash(k), Look::Plain) };
@@ -1124,7 +1137,7 @@ impl App {
         let order = self.detail_tabs(&e.id);
         let active = order.iter().position(|&t| t == self.dtab).unwrap_or(0);
         let dtab = order[active];
-        let labels: Vec<String> = order.iter().map(|&t| tr(["mgr.dtab.readme", "mgr.dtab.features", "mgr.dtab.about", "mgr.dtab.changes", "mgr.dtab.settings"][t])).collect();
+        let labels: Vec<String> = order.iter().map(|&t| tr(["mgr.dtab.readme", "mgr.dtab.features", "mgr.dtab.about", "mgr.dtab.changes"][t])).collect();
         cv.tabs(dx, ty, &labels, active, 13.0, Hit::DTab);
         cv.band(x0, ty + 34.0, w - x0, 1.0, p.border);
         // scrolling content
@@ -1135,7 +1148,6 @@ impl App {
         let start = cy0 - self.scroll[1];
         let mut yy = start;
         match dtab {
-            DT_SETTINGS => self.draw_settings(cv, &e.id, dx, dw, &mut yy, cy0, bot),
             0 => self.draw_readme(cv, &e, dx, dw, &mut yy),
             1 => {
                 let has_btn = e.kinds.iter().any(|k| k == "buttons");
@@ -1299,6 +1311,7 @@ impl App {
             self.sel = Some(id.to_string());
             self.dtab = self.default_dtab(id);
             self.scroll[1] = 0.0;
+            self.spage = None;
             self.add = None;
             true
         } else {
@@ -1309,7 +1322,12 @@ impl App {
     /// A pending `--show` request, once the lists are there; `final_try` drops it when the id is unknown.
     fn settle_want(&mut self, final_try: bool) {
         if let Some(id) = self.want.clone() {
-            if self.show(&id) || final_try {
+            // the core settings window asks for a plugin's settings; one without any gets its page of text
+            let shown = self.show(&id);
+            if shown && self.has_settings(&id) {
+                self.open_page(&id);
+            }
+            if shown || final_try {
                 self.want = None;
             }
         }
@@ -1637,6 +1655,7 @@ impl App {
         match hit {
             Hit::Tab(i) => {
                 self.tab = i;
+                self.spage = None;
                 self.scroll = [0.0; 2];
             }
             Hit::GoBrowse => {
@@ -1654,6 +1673,7 @@ impl App {
                 self.scroll[0] = 0.0;
             }
             Hit::Row(i) => {
+                self.spage = None;
                 self.sel = self.entries.get(i).map(|e| e.id.clone());
                 self.dtab = self.sel.as_deref().map_or(0, |id| self.default_dtab(id));
                 self.scroll[1] = 0.0;
@@ -1693,7 +1713,18 @@ impl App {
             }
             Hit::SetToggle(_) | Hit::SetEdit(_) | Hit::SetDrop(_) | Hit::SetOpt(..) | Hit::SetSlide(_) | Hit::SetBtn(_) => self.form_click(hit),
             Hit::Toggle(i) => self.toggle(hwnd, i),
-            Hit::Gear(_) => self.open_settings(),
+            Hit::Gear(i) => {
+                if let Some(id) = self.inst.get(i).map(|x| x.id.clone()) {
+                    self.show(&id);
+                    self.open_page(&id);
+                }
+            }
+            Hit::SettingsOpen => {
+                if let Some(id) = self.sel.clone() {
+                    self.open_page(&id);
+                }
+            }
+            Hit::SettingsBack => self.close_page(),
             Hit::Trash(i) => self.confirm = Some(i),
             Hit::Confirm(i) => {
                 self.confirm = None;
@@ -1721,6 +1752,20 @@ impl App {
         self.install_many(vec![e]);
     }
 
+    fn open_page(&mut self, id: &str) {
+        if self.has_settings(id) {
+            self.spage = Some(id.to_string());
+            self.scroll[1] = 0.0;
+        }
+    }
+
+    fn close_page(&mut self) {
+        self.form_blur(None);
+        self.spage = None;
+        self.scroll[1] = 0.0;
+    }
+
+    #[allow(dead_code)]
     fn open_settings(&mut self) {
         let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("oxelis-settings.exe"))).unwrap_or_default();
         match std::process::Command::new(&exe).spawn() {
@@ -1897,6 +1942,18 @@ impl App {
 
 // ---------------------------------------------------------------- window
 
+/// Hits that act when the button goes up, so that a drag that starts on them selects text instead.
+fn on_release(h: Hit) -> bool {
+    matches!(
+        h,
+        Hit::Tab(_) | Hit::Check | Hit::UpdateAll | Hit::Sort | Hit::Row(_) | Hit::Install | Hit::DTab(_) | Hit::SettingsOpen | Hit::SettingsBack | Hit::Toggle(_) | Hit::Gear(_) | Hit::Trash(_) | Hit::Confirm(_) | Hit::UpdateRow(_) | Hit::Retry | Hit::GoBrowse | Hit::Link(_) | Hit::InstOpen(_)
+    )
+}
+
+fn over_text(app: &App, x: f32, y: f32) -> bool {
+    app.cv.as_ref().is_some_and(|cv| cv.runs.iter().any(|r| r.vis && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.size * 1.4))
+}
+
 fn hit_at(app: &App, x: f32, y: f32) -> Option<Hit> {
     app.cv.as_ref()?.hits.iter().rev().find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh).map(|h| h.4)
 }
@@ -1952,15 +2009,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     redraw(hwnd);
                 }
-                if app.dragging && (wp & 1) != 0 {
+                if let Some((_, x0, y0)) = app.press {
+                    if (wp & 1) != 0 && (mx - x0).abs() + (my - y0).abs() > 6.0 {
+                        // moved with the button down: a text selection, not a click
+                        app.press = None;
+                    }
+                }
+                if app.dragging && app.press.is_none() && (wp & 1) != 0 {
                     if let (Some(p), Some((a, _))) = (app.pos_at(mx, my), app.tsel) {
                         app.tsel = Some((a, p));
                         redraw(hwnd);
                     }
                 }
                 SetCursor(LoadCursorW(null_mut(), match hit {
-                    Some(Hit::Search) => IDC_IBEAM,
+                    Some(Hit::Search | Hit::SetEdit(_)) => IDC_IBEAM,
                     Some(_) => IDC_HAND,
+                    None if over_text(app, mx, my) => IDC_IBEAM,
                     None => IDC_ARROW,
                 }));
             });
@@ -1970,7 +2034,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (mx, my) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             with_app(|app| {
                 app.tsel = None;
+                app.press = None;
                 match hit_at(app, mx, my) {
+                    Some(h) if on_release(h) => {
+                        app.press = Some((h, mx, my));
+                        if let Some(p) = app.pos_at(mx, my) {
+                            app.tsel = Some((p, p));
+                            app.dragging = true;
+                        }
+                        SetCapture(hwnd);
+                    }
                     Some(h) => {
                         app.click(hwnd, h);
                         if matches!(h, Hit::SetSlide(_)) {
@@ -1995,8 +2068,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_LBUTTONUP => {
+            let (mx, my) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             with_app(|app| {
                 app.dragging = false;
+                if let Some((h, _, _)) = app.press.take() {
+                    if hit_at(app, mx, my) == Some(h) {
+                        app.tsel = None;
+                        app.click(hwnd, h);
+                        app.hover = hit_at(app, mx, my);
+                    }
+                }
                 app.form_release();
             });
             ReleaseCapture();
@@ -2006,7 +2087,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RBUTTONUP => {
             let (mx, my) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             let has = with_app(|app| {
-                if app.range().is_none() && hit_at(app, mx, my).is_none() {
+                if app.range().is_none() && over_text(app, mx, my) && !matches!(hit_at(app, mx, my), Some(Hit::Search | Hit::SetEdit(_) | Hit::SetSlide(_))) {
                     // right click on text with nothing selected: select that line
                     if let Some(p) = app.pos_at(mx, my) {
                         let n = app.cv.as_ref().map_or(0, |c| c.runs[p.0].text.chars().count());
@@ -2035,7 +2116,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|app| {
                 let sc = app.cv.as_ref().map_or(1.0, |c| c.s);
                 let lw = ((app.cv.as_ref().map_or(0, |c| c.pm.width()) as f32 / sc) * 0.38).clamp(300.0, 400.0);
-                let pane = if app.tab == 0 && app.mouse.0 / sc > lw { 1 } else { 0 };
+                let pane = if app.spage.is_some() || (app.tab == 0 && app.mouse.0 / sc > lw) { 1 } else { 0 };
                 app.tsel = None;
                 app.scroll[pane] = (app.scroll[pane] - delta * 64.0).max(0.0);
                 // the next paint clamps to the content
@@ -2080,7 +2161,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return 0;
                 }
                 let used = with_app(|app| {
-                    let used = app.focus || app.confirm.is_some();
+                    let page = app.spage.is_some();
+                    if page {
+                        app.close_page();
+                    }
+                    let used = page || app.focus || app.confirm.is_some();
                     app.focus = false;
                     app.confirm = None;
                     used

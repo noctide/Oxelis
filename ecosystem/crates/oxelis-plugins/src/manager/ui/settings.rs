@@ -55,17 +55,14 @@ impl App {
 
     /// The detail tab a plugin opens on: its settings when it has some, else the overview.
     pub(super) fn default_dtab(&self, id: &str) -> usize {
-        if self.has_settings(id) { DT_SETTINGS } else { 0 }
+        let _ = id;
+        0
     }
 
-    /// The detail tabs of a plugin, in the order shown (ids; `DT_SETTINGS` only for installed plugins with settings).
+    /// The detail tabs of a plugin, in the order shown (ids; the settings have a page of their own).
     pub(super) fn detail_tabs(&self, id: &str) -> Vec<usize> {
-        let mut v = Vec::new();
-        if self.has_settings(id) {
-            v.push(DT_SETTINGS);
-        }
-        v.extend([0, 1, 2, 3]);
-        v
+        let _ = id;
+        vec![0, 1, 2, 3]
     }
 
     /// Makes `self.form` the settings of `id` (saving an edit still open in another plugin's form first).
@@ -318,6 +315,34 @@ impl App {
     }
 
     // ------------------------------------------------------------ drawing
+
+    /// The settings page of one plugin: it replaces the browse and installed pages, the detail page
+    /// has a button that opens it, and "Back" returns.
+    pub(super) fn draw_settings_page(&mut self, cv: &mut Canvas, w: f32, top: f32, bot: f32) {
+        let p = cv.p;
+        let s = cv.s;
+        let Some(id) = self.spage.clone() else { return };
+        let name = self.installed_of(&id).and_then(|x| x.manifest.as_ref().ok().map(|m| m.name.clone())).unwrap_or_else(|| id.clone());
+        let dw = (w - 48.0).min(720.0);
+        let dx = 24.0 + (w - 48.0 - dw) / 2.0;
+        let back = tr("mgr.back");
+        let bw = cv.tw(&back, 13.0, false) + 28.0;
+        cv.button(dx, top + 14.0, bw, 30.0, &back, Hit::SettingsBack, Look::Plain, true);
+        let title = cv.fit(&trf("mgr.set.title", &[&name]), 20.0, true, dw);
+        cv.text(&title, dx, top + 58.0, 20.0, true, p.text);
+        cv.text(&tr("mgr.set.hint"), dx, top + 90.0, 12.0, false, p.sec);
+        cv.band(0.0, top + 118.0, w, 1.0, p.border);
+        let cy0 = top + 130.0;
+        let view = bot - cy0;
+        self.scroll[1] = self.scroll[1].clamp(0.0, (self.content[1] - view).max(0.0));
+        cv.clip = (cy0 * s, bot * s);
+        let start = cy0 - self.scroll[1];
+        let mut yy = start;
+        self.draw_settings(cv, &id, dx, dw, &mut yy, cy0, bot);
+        self.content[1] = yy - start + 20.0;
+        cv.scrollbar(w - 8.0, cy0, view, self.scroll[1], self.content[1]);
+        cv.clip = (0.0, bot * s);
+    }
 
     /// The settings tab. `cy0`/`bot` bound the visible part: a row that would start above `cy0` is not drawn
     /// (shapes are not clipped, only text).
