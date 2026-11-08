@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxelis 设置窗口 · 立体感样张</title>
+<style>
+:root {
+  --canvas: #E9EFF7;
+  --sheet: #F6F9FD;
+  --card: #FFFFFF;
+  --line: #DCE5F0;
+  --line-soft: #E8EEF6;
+  --ink: #0E1A2B;
+  --ink-2: #5E6F86;
+  --ink-3: #8D9BB0;
+  --accent: #2F6FED;
+  --accent-hi: #5B93FF;
+  --accent-soft: #E7EFFE;
+  --amber: #F2A33A;
+  --ok: #17A589;
+  --sh: 28, 58, 120;
+  --e1: 0 1px 2px rgba(var(--sh), .07), 0 0 0 1px rgba(var(--sh), .04);
+  --e2: 0 1px 2px rgba(var(--sh), .05), 0 4px 10px -2px rgba(var(--sh), .08), 0 18px 32px -12px rgba(var(--sh), .16);
+  --e3: 0 2px 4px rgba(var(--sh), .06), 0 10px 20px -4px rgba(var(--sh), .12), 0 36px 64px -16px rgba(var(--sh), .28);
+  --hi: inset 0 1px 0 rgba(255, 255, 255, .95);
+  --font: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  font-family: var(--font);
+  color: var(--ink);
+  background:
+    radial-gradient(900px 520px at 12% -8%, #F8FBFF 0%, rgba(248, 251, 255, 0) 70%),
+    radial-gradient(800px 600px at 100% 100%, #D9E5F6 0%, rgba(217, 229, 246, 0) 65%),
+    var(--canvas);
+  min-height: 100vh;
+  padding: 40px 24px 64px;
+  -webkit-font-smoothing: antialiased;
+}
+.window {
+  width: 980px; max-width: 100%; height: 640px; margin: 0 auto;
+  background: var(--sheet); border-radius: 16px; box-shadow: var(--e3), 0 0 0 1px rgba(var(--sh), .08);
+  display: grid; grid-template-columns: 196px minmax(0, 1fr); overflow: hidden; position: relative;
+}
+.side {
+  background: linear-gradient(180deg, #FFFFFF 0%, #F9FBFE 100%);
+  border-right: 1px solid var(--line-soft); padding: 20px 14px; display: flex; flex-direction: column;
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 22px; font-weight: 600; font-size: 15px; letter-spacing: .2px; }
+.mark { position: relative; width: 26px; height: 26px; }
+.mark i { position: absolute; width: 17px; height: 17px; border-radius: 5px; }
+.mark i:first-child { left: 0; top: 0; background: #A9B7C9; }
+.mark i:last-child { right: 0; bottom: 0; background: linear-gradient(145deg, var(--accent-hi), var(--accent)); box-shadow: 0 3px 8px -1px rgba(47, 111, 237, .55); }
+.nav { display: flex; flex-direction: column; gap: 4px; }
+.nav a {
+  display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px; border-radius: 10px;
+  color: var(--ink-2); font-size: 14px; text-decoration: none; cursor: default;
+  transition: background .18s, box-shadow .18s, color .18s, transform .18s;
+}
+.nav a svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.nav a:hover { background: rgba(47, 111, 237, .06); color: var(--ink); }
+.nav a.on { background: var(--card); color: var(--accent); font-weight: 600; box-shadow: var(--e1), var(--hi); }
+.status { margin-top: auto; padding: 12px; border-radius: 12px; background: var(--sheet); box-shadow: inset 0 1px 3px rgba(var(--sh), .08); font-size: 12px; color: var(--ink-2); line-height: 1.6; }
+.status b { display: flex; align-items: center; gap: 8px; color: var(--ink); font-weight: 600; font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(23, 165, 137, .18), 0 0 10px rgba(23, 165, 137, .55); }
+main { padding: 26px 30px 28px; display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.head { display: flex; align-items: flex-end; justify-content: space-between; }
+h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -.2px; }
+.sub { margin-top: 4px; font-size: 13px; color: var(--ink-2); }
+.seg { display: inline-flex; padding: 3px; border-radius: 10px; background: #E9EFF8; box-shadow: inset 0 1px 2px rgba(var(--sh), .12); }
+.seg button {
+  font: inherit; font-size: 12.5px; color: var(--ink-2); background: none; border: 0; height: 28px; padding: 0 14px;
+  border-radius: 8px; cursor: pointer; transition: background .18s, box-shadow .18s, color .18s;
+}
+.seg button.on { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: var(--e1), var(--hi); }
+.metrics {
+  display: grid; grid-template-columns: repeat(3, 1fr); background: var(--card); border-radius: 14px;
+  box-shadow: var(--e2), var(--hi);
+}
+.metric { padding: 18px 22px 16px; position: relative; }
+.metric + .metric::before { content: ""; position: absolute; left: 0; top: 18px; bottom: 18px; width: 1px; background: var(--line-soft); }
+.num { font-size: 44px; font-weight: 300; letter-spacing: -1.5px; line-height: 1; font-variant-numeric: tabular-nums; }
+.num small { font-size: 15px; font-weight: 400; letter-spacing: 0; color: var(--ink-3); margin-left: 5px; }
+.cap { margin-top: 8px; font-size: 12.5px; color: var(--ink-2); display: flex; align-items: center; gap: 6px; }
+.metric.peak .num { color: var(--ink); }
+.metric.peak .cap::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 3px rgba(242, 163, 58, .2); }
+.chart { background: var(--card); border-radius: 14px; box-shadow: var(--e2), var(--hi); padding: 16px 20px 12px; position: relative; }
+.chart header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.chart h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); }
+.legend span::before { content: ""; display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--accent); vertical-align: middle; margin-right: 6px; }
+svg.plot { display: block; width: 100%; height: auto; overflow: visible; cursor: crosshair; }
+.tip {
+  position: absolute; pointer-events: none; opacity: 0; transform: translateY(4px); transition: opacity .14s, transform .14s;
+  background: rgba(14, 26, 43, .94); color: #fff; border-radius: 10px; padding: 8px 12px; font-size: 12px; line-height: 1.5;
+  box-shadow: 0 8px 24px rgba(14, 26, 43, .3); white-space: nowrap; z-index: 3;
+}
+.tip.show { opacity: 1; transform: none; }
+.tip b { font-size: 16px; font-weight: 600; display: block; font-variant-numeric: tabular-nums; }
+.tip span { color: #9DB2D0; }
+.list { background: var(--card); border-radius: 14px; box-shadow: var(--e1), var(--hi); overflow: hidden; }
+.row { display: flex; align-items: center; gap: 14px; padding: 11px 18px; transition: background .18s; }
+.row + .row { border-top: 1px solid var(--line-soft); }
+.row:hover { background: #F8FAFE; }
+.tile { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; color: #fff; font-size: 13px; font-weight: 600; box-shadow: 0 4px 10px -2px rgba(var(--sh), .3), inset 0 1px 0 rgba(255, 255, 255, .35); }
+.t1 { background: linear-gradient(145deg, #6CA0FF, #2F6FED); }
+.t2 { background: linear-gradient(145deg, #8FA2BC, #5E6F86); }
+.t3 { background: linear-gradient(145deg, #55C8B0, #17A589); }
+.row .t { flex: 1; min-width: 0; }
+.row .t b { font-size: 14px; font-weight: 600; display: block; }
+.row .t span { font-size: 12px; color: var(--ink-2); }
+.chip { font-size: 11.5px; color: var(--accent); background: var(--accent-soft); border-radius: 999px; padding: 3px 10px; }
+.sw { position: relative; width: 44px; height: 26px; border-radius: 999px; background: #CBD6E5; box-shadow: inset 0 1px 3px rgba(var(--sh), .25); border: 0; cursor: pointer; transition: background .22s; flex: none; }
+.sw::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 22px; height: 22px; border-radius: 50%;
+  background: linear-gradient(180deg, #FFFFFF, #F1F5FA); box-shadow: 0 2px 5px rgba(var(--sh), .3), 0 0 0 .5px rgba(var(--sh), .1);
+  transition: transform .26s cubic-bezier(.3, 1.4, .5, 1);
+}
+.sw.on { background: linear-gradient(180deg, var(--accent-hi), var(--accent)); box-shadow: inset 0 1px 3px rgba(10, 40, 120, .4); }
+.sw.on::after { transform: translateX(18px); }
+.spec { width: 980px; max-width: 100%; margin: 36px auto 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 18px; font-size: 12.5px; color: var(--ink-2); }
+.spec h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--ink); }
+.sws { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.sws div { height: 38px; border-radius: 8px; box-shadow: inset 0 0 0 1px rgba(var(--sh), .1); display: flex; align-items: end; padding: 0 5px 3px; font-size: 9.5px; font-family: Consolas, monospace; color: rgba(14, 26, 43, .65); }
+.lv { display: flex; gap: 14px; }
+.lv div { flex: 1; height: 54px; background: #fff; border-radius: 10px; display: grid; place-items: center; font-size: 12px; color: var(--ink); }
+.spec p { margin: 0; line-height: 1.65; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+
+<div class="window">
+  <aside class="side">
+    <div class="brand"><span class="mark"><i></i><i></i></span>Oxelis</div>
+    <nav class="nav">
+      <a class="on"><svg viewBox="0 0 24 24"><path d="M4 19V9m6 10V5m6 14v-7m4 7H3"/></svg>概览</a>
+      <a><svg viewBox="0 0 24 24"><path d="M9 3v4M15 3v4M6 7h12v5a6 6 0 0 1-12 0V7zm6 11v3"/></svg>插件</a>
+      <a><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg>目录</a>
+      <a><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>通用</a>
+    </nav>
+    <div class="status"><b><span class="dot"></span>守护进程运行中</b>热键 Ctrl + Shift + Y</div>
+  </aside>
+
+  <main>
+    <div class="head">
+      <div><h1>概览</h1><div class="sub">窗口打开期间每秒采样，关闭后不保留</div></div>
+      <div class="seg" id="range"><button>1 分钟</button><button class="on">2 分钟</button><button>5 分钟</button></div>
+    </div>
+
+    <section class="metrics">
+      <div class="metric"><div class="num" id="m-daemon">3.2<small>MB</small></div><div class="cap">守护进程，常驻</div></div>
+      <div class="metric"><div class="num" id="m-now">0<small>MB</small></div><div class="cap">工作进程，当前</div></div>
+      <div class="metric peak"><div class="num" id="m-peak">148<small>MB</small></div><div class="cap">窗口内峰值</div></div>
+    </section>
+
+    <section class="chart">
+      <header><h2>工作进程内存</h2><div class="legend"><span>已占用</span></div></header>
+      <svg class="plot" id="plot" viewBox="0 0 680 190" role="img" aria-label="工作进程内存折线图"></svg>
+      <div class="tip" id="tip"></div>
+    </section>
+
+    <section class="list">
+      <div class="row"><div class="tile t1">OCR</div><div class="t"><b>PaddleOCR</b><span>离线文字识别，约占用 120 MB</span></div><span class="chip">官方</span><button class="sw on" aria-label="启用 PaddleOCR"></button></div>
+      <div class="row"><div class="tile t2">MCP</div><div class="t"><b>MCP 服务</b><span>让 AI 助手读取屏幕文字</span></div><span class="chip">官方</span><button class="sw" aria-label="启用 MCP 服务"></button></div>
+      <div class="row"><div class="tile t3">繁</div><div class="t"><b>繁体中文</b><span>界面语言包</span></div><span class="chip">官方</span><button class="sw on" aria-label="启用繁体中文"></button></div>
+    </section>
+  </main>
+</div>
+
+<div class="spec">
+  <div><h3>色板</h3><div class="sws">
+    <div style="background:#E9EFF7">canvas</div><div style="background:#F6F9FD">sheet</div><div style="background:#FFFFFF">card</div><div style="background:#DCE5F0">line</div>
+    <div style="background:#0E1A2B;color:#fff">ink</div><div style="background:#5E6F86;color:#fff">ink-2</div><div style="background:#2F6FED;color:#fff">accent</div><div style="background:#F2A33A">amber</div>
+  </div></div>
+  <div><h3>三级高度</h3><div class="lv"><div style="box-shadow:var(--e1)">e1</div><div style="box-shadow:var(--e2)">e2</div><div style="box-shadow:var(--e3)">e3</div></div></div>
+  <div><h3>落到 tiny-skia 的做法</h3><p>阴影为带蓝调的两到三层模糊位图，按圆角和尺寸缓存；高光是顶边 1px 白线；凹槽（分段控件、开关轨道）是内阴影；渐变用线性渐变；悬停只重绘变化的矩形。没有用任何背景模糊。</p></div>
+</div>
+
+<script>
+(function () {
+  const W = 680, H = 190, L = 34, R = 8, T = 14, B = 22, MAX = 160, N = 120;
+  const svg = document.getElementById('plot'), tip = document.getElementById('tip');
+  const NS = 'http://www.w3.org/2000/svg';
+  let data = [], span = 120;
+  const el = (n, a, p) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); (p || svg).appendChild(e); return e; };
+  const bump = (i, c, w, h) => h * Math.exp(-Math.pow((i - c) / w, 2));
+  for (let i = 0; i < N; i++) data.push(Math.max(0, bump(i, 78, 9, 148) + bump(i, 30, 5, 62) + (i > 20 && i < 40 ? 4 : 0)));
+  const X = i => L + (W - L - R) * i / (N - 1);
+  const Y = v => H - B - (H - B - T) * Math.min(v, MAX) / MAX;
+  const path = pts => pts.reduce((d, p, i, a) => i ? d + ` C ${(a[i - 1][0] + p[0]) / 2} ${a[i - 1][1]}, ${(a[i - 1][0] + p[0]) / 2} ${p[1]}, ${p[0]} ${p[1]}` : `M ${p[0]} ${p[1]}`, '');
+  const defs = el('defs', {});
+  defs.innerHTML = '<linearGradient id="ar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2F6FED" stop-opacity=".26"/><stop offset="1" stop-color="#2F6FED" stop-opacity="0"/></linearGradient>' +
+    '<filter id="gl" x="-5%" y="-30%" width="110%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>';
+  [0, 40, 80, 120, 160].forEach(v => {
+    el('line', { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: v ? '#E8EEF6' : '#CBD6E5', 'stroke-width': 1 });
+    const t = el('text', { x: 0, y: Y(v) + 4, 'font-size': 11, fill: '#8D9BB0' }); t.textContent = v;
+  });
+  const area = el('path', { fill: 'url(#ar)' });
+  const glow = el('path', { fill: 'none', stroke: '#2F6FED', 'stroke-width': 5, opacity: .35, filter: 'url(#gl)' });
+  const line = el('path', { fill: 'none', stroke: '#2F6FED', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+  const halo = el('circle', { r: 9, fill: '#F2A33A', opacity: .22 });
+  const pk = el('circle', { r: 4.5, fill: '#fff', stroke: '#F2A33A', 'stroke-width': 2.2 });
+  const pt = el('text', { 'font-size': 12, fill: '#0E1A2B', 'font-weight': 600 });
+  const cross = el('line', { y1: T, y2: H - B, stroke: '#2F6FED', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: 0 });
+  const cur = el('circle', { r: 4.5, fill: '#fff', stroke: '#2F6FED', 'stroke-width': 2, opacity: 0 });
+  const xl = el('text', { x: L, y: H - 5, 'font-size': 11, fill: '#8D9BB0' }); const xr = el('text', { x: W - R, y: H - 5, 'font-size': 11, fill: '#8D9BB0', 'text-anchor': 'end' }); xr.textContent = '现在';
+  function view() { return data.slice(N - span); }
+  function draw() {
+    const v = view(), n = v.length;
+    const x = i => L + (W - L - R) * i / (n - 1);
+    const pts = v.map((d, i) => [x(i), Y(d)]);
+    const d = path(pts);
+    line.setAttribute('d', d); glow.setAttribute('d', d);
+    area.setAttribute('d', d + ` L ${x(n - 1)} ${H - B} L ${x(0)} ${H - B} Z`);
+    let mi = 0; v.forEach((d, i) => { if (d > v[mi]) mi = i; });
+    const px = x(mi), py = Y(v[mi]);
+    halo.setAttribute('cx', px); halo.setAttribute('cy', py); pk.setAttribute('cx', px); pk.setAttribute('cy', py);
+    const flip = px > W - 110;
+    pt.textContent = Math.round(v[mi]) + ' MB'; pt.setAttribute('x', flip ? px - 12 : px + 12); pt.setAttribute('y', py + 4); pt.setAttribute('text-anchor', flip ? 'end' : 'start');
+    xl.textContent = '-' + span + ' 秒';
+    document.getElementById('m-peak').innerHTML = Math.round(v[mi]) + '<small>MB</small>';
+    document.getElementById('m-now').innerHTML = Math.round(v[n - 1]) + '<small>MB</small>';
+    draw.x = x;
+  }
+  svg.addEventListener('mousemove', e => {
+    const r = svg.getBoundingClientRect(), sx = (e.clientX - r.left) * W / r.width, v = view(), n = v.length;
+    const i = Math.max(0, Math.min(n - 1, Math.round((sx - L) / (W - L - R) * (n - 1))));
+    const px = draw.x(i), py = Y(v[i]);
+    cross.setAttribute('x1', px); cross.setAttribute('x2', px); cross.setAttribute('opacity', 1);
+    cur.setAttribute('cx', px); cur.setAttribute('cy', py); cur.setAttribute('opacity', 1);
+    tip.innerHTML = '<b>' + v[i].toFixed(1) + ' MB</b><span>' + (n - 1 - i) + ' 秒前</span>';
+    const host = svg.parentElement.getBoundingClientRect();
+    tip.style.left = Math.min(r.left - host.left + px * r.width / W + 14, host.width - 110) + 'px';
+    tip.style.top = (r.top - host.top + py * r.height / H - 58) + 'px';
+    tip.classList.add('show');
+  });
+  svg.addEventListener('mouseleave', () => { cross.setAttribute('opacity', 0); cur.setAttribute('opacity', 0); tip.classList.remove('show'); });
+  document.querySelectorAll('#range button').forEach((b, k) => b.addEventListener('click', () => {
+    document.querySelectorAll('#range button').forEach(x => x.classList.remove('on')); b.classList.add('on'); span = [60, 120, 120][k]; draw();
+  }));
+  document.querySelectorAll('.sw').forEach(s => s.addEventListener('click', () => s.classList.toggle('on')));
+  setInterval(() => { data.shift(); data.push(Math.random() < .04 ? 20 + Math.random() * 90 : Math.max(0, data[data.length - 1] * .8 - 1)); draw(); }, 1000);
+  draw();
+})();
+</script>
+</body>
+</html>

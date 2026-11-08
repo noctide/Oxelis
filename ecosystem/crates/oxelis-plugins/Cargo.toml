@@ -1,0 +1,56 @@
+[package]
+name = "oxelis-plugins"
+description = "Plugin host for Oxelis: manifests, permissions and a sandboxed QuickJS runtime per plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxelis-translate.workspace = true
+oxelis-i18n.workspace = true
+oxelis-ipc.workspace = true
+serde_json = "1"
+# QuickJS, compiled from C source with the crate (works for the MinGW cross build too)
+rquickjs = { version = "0.9", default-features = false, features = [] }
+# signed plugin catalog: Ed25519 signatures, SHA-256 of archives, zip reading/writing (all pure Rust)
+ed25519-compact = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# the manager window: drawn like the core settings window (tiny-skia shapes, DirectWrite text)
+[target.'cfg(windows)'.dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_Foundation"] }
+
+[features]
+# the publisher tool (`oxelis-sign`): key generation needs a random source, the app does not
+tool = ["ed25519-compact/random"]
+
+[[bin]]
+name = "oxelis-plugins"
+path = "src/manager/main.rs"
+
+[[bin]]
+name = "oxelis-plugind"
+path = "src/plugind/main.rs"
+
+[[bin]]
+name = "oxelis-sign"
+path = "src/bin/oxelis-sign.rs"
+required-features = ["tool"]
+

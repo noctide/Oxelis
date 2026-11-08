@@ -1,3 +1,8 @@
 # Cross-compiling Windows binaries from Linux (development convenience).
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
+
+# The VC runtime is linked in: the executables must run on a clean Windows without the
+# Visual C++ redistributable (tools/check-core.py checks the import table).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

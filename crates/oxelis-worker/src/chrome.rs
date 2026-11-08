@@ -2,6 +2,8 @@
 //! "ink", chosen by how bright the screen under them is, and the cut-corner outline. The selection
 //! frame and a pinned picture are plain rectangles and do not come from here.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
 /// Colours as 0xRRGGBB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -22,6 +24,45 @@ pub struct Palette {
 
 /// The one accent: the translation, the selected tool, the primary button.
 pub const ACCENT: u32 = 0x6078FE;
+
+// What the enabled plugins chose (`plugins/runtime.txt`, written by the plugin host): 0x1000000 = nothing.
+static ACCENT_NOW: AtomicU32 = AtomicU32::new(ACCENT);
+static BAR_NOW: AtomicU32 = AtomicU32::new(NONE);
+static BAR_ABOVE: AtomicBool = AtomicBool::new(false);
+const NONE: u32 = 0x100_0000;
+
+/// The accent in use.
+pub fn accent() -> u32 {
+    ACCENT_NOW.load(Relaxed)
+}
+
+/// Whether the bar prefers the place above the selection.
+pub fn bar_above() -> bool {
+    BAR_ABOVE.load(Relaxed)
+}
+
+fn colour(v: &str) -> Option<u32> {
+    let h = v.strip_prefix('#')?;
+    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten()
+}
+
+/// Reads `plugins/runtime.txt`: `accent=#rrggbb`, `bar=#rrggbb`, `bar_position=top`. A missing or odd
+/// file changes nothing.
+pub fn load_runtime() {
+    let text = std::fs::read_to_string(oxelis_ipc::config::dir().join("plugins").join("runtime.txt")).unwrap_or_default();
+    let (mut a, mut b, mut top) = (ACCENT, NONE, false);
+    for (k, v) in oxelis_ipc::config::parse(&text) {
+        match k.as_str() {
+            "accent" => a = colour(&v).unwrap_or(a),
+            "bar" => b = colour(&v).unwrap_or(b),
+            "bar_position" => top = v == "top",
+            _ => {}
+        }
+    }
+    ACCENT_NOW.store(a, Relaxed);
+    BAR_NOW.store(b, Relaxed);
+    BAR_ABOVE.store(top, Relaxed);
+}
 
 pub const DARK: Palette = Palette {
     bg: 0x1C2229,
@@ -52,11 +93,15 @@ pub const LIGHT: Palette = Palette {
 /// Which palette suits a screen of this mean brightness (0..1): bright content gets paper, dark
 /// content gets ink.
 pub fn for_luma(luma: f32) -> Palette {
-    if luma >= 0.5 {
-        LIGHT
-    } else {
-        DARK
+    let mut p = if luma >= 0.5 { LIGHT } else { DARK };
+    if p.active == ACCENT {
+        p.active = accent();
     }
+    let bar = BAR_NOW.load(Relaxed);
+    if bar != NONE {
+        p.bg = bar;
+    }
+    p
 }
 
 /// Mean brightness (0..1) of a BGRA frame, from a sparse grid of about 400 samples.
@@ -131,5 +176,18 @@ mod tests {
             assert!((lum(p.text) - lum(p.bg)).abs() > 120.0);
             assert!((lum(p.dim) - lum(p.bg)).abs() > 40.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::colour;
+
+    #[test]
+    fn plugin_colours_are_six_hex_digits() {
+        assert_eq!(colour("#ffb300"), Some(0xFFB300));
+        assert_eq!(colour("ffb300"), None);
+        assert_eq!(colour("#fb0"), None);
+        assert_eq!(colour("#gggggg"), None);
     }
 }

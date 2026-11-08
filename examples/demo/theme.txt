@@ -1,0 +1,4 @@
+# A gentle theme: green accent, rounder corners. Switch the extension off to get the old look back.
+light.accent = #2E8B57
+dark.accent = #3CB371
+radius = 12

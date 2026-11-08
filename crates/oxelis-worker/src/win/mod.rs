@@ -1,22 +1,15 @@
 mod clip;
 #[allow(dead_code)]
 mod d2d;
-mod http;
-mod manager;
-mod mcpcall;
 mod mem;
 mod ocr_win;
 mod overlay;
 mod pin;
-mod ppocr;
 mod textmask;
-mod secret;
-mod translate;
-mod uihost;
 
 use crate::bmp::write_bmp;
 use oxelis_ipc::{FrameHeader, PixelFormat, HEADER_LEN};
-use overlay::{EngineChoice, OcrOptions, Outcome};
+use overlay::{OcrOptions, Outcome};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -44,16 +37,11 @@ struct Args {
     /// "auto" (default: English + Chinese engines merged), "profile" (the user's Windows languages),
     /// or one BCP-47 tag such as "en-US" or "zh-Hans-CN".
     ocr_lang: Option<String>,
-    /// `auto` (default), `ppocr` or `windows`.
-    engine: EngineChoice,
-    /// Folder with `models/ppocr/*` and `onnxruntime.dll` (default: next to the executable).
-    models: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let (mut frame, mut out, mut dump_frame) = (None, None, None);
     let (mut ocr, mut ocr_lang) = (true, None);
-    let (mut engine, mut models) = (EngineChoice::Auto, None);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -62,15 +50,6 @@ fn parse_args() -> Result<Args, String> {
             "--dump-frame" => dump_frame = it.next().map(PathBuf::from),
             "--no-ocr" => ocr = false,
             "--ocr-lang" => ocr_lang = it.next(),
-            "--engine" => {
-                engine = match it.next().as_deref() {
-                    Some("auto") => EngineChoice::Auto,
-                    Some("ppocr") => EngineChoice::PpOcr,
-                    Some("windows") => EngineChoice::Windows,
-                    other => return Err(format!("--engine expects auto, ppocr or windows, got {other:?}")),
-                }
-            }
-            "--models" => models = it.next().map(PathBuf::from),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -80,8 +59,6 @@ fn parse_args() -> Result<Args, String> {
         dump_frame,
         ocr,
         ocr_lang,
-        engine,
-        models,
     })
 }
 
@@ -89,37 +66,24 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Chooses the interface language: `OXELIS_LANG`, else the Windows language, among the built-in
-/// languages and the installed language packs.
+/// Chooses the interface language: `OXELIS_LANG`, else the settings file, else the Windows language.
 fn init_language() {
-    let configured = Some(oxelis_plugins::appconfig::load(&translate::plugins_root()).language).filter(|l| l != "auto" && !l.is_empty());
-    let requested = std::env::var("OXELIS_LANG").ok().filter(|v| !v.trim().is_empty()).or(configured).unwrap_or_else(oxelis_i18n::system_language);
-    let packs: Vec<oxelis_i18n::Pack> = oxelis_plugins::language_packs(&translate::plugins_root())
-        .into_iter()
-        .filter_map(|p| {
-            // a catalog is text; a huge file is not one
-            let text = std::fs::read(&p.file).ok().filter(|b| b.len() <= 1 << 20).and_then(|b| String::from_utf8(b).ok())?;
-            Some(oxelis_i18n::Pack { code: p.code, text })
-        })
-        .collect();
-    oxelis_i18n::init(&requested, &packs);
+    let requested = std::env::var("OXELIS_LANG")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| oxelis_ipc::config::get("language"))
+        .unwrap_or_else(oxelis_i18n::system_language);
+    oxelis_i18n::init(&requested);
 }
 
 pub fn run() -> i32 {
-    secret::install();
     init_language();
-    if let Some(code) = mcpcall::dispatch() {
-        return code;
-    }
-    // `oxelis-worker --plugins`: the plugin manager instead of the capture overlay
-    if std::env::args().nth(1).as_deref() == Some("--plugins") {
-        unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-        let args: Vec<String> = std::env::args().collect();
-        let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "installed".into());
-        return match manager::run(&page) {
-            Ok(()) => 0,
+    // `oxelis-worker --list-ocr <file>`: the OCR languages installed in Windows, one tag per line
+    if std::env::args().nth(1).as_deref() == Some("--list-ocr") {
+        let Some(file) = std::env::args().nth(2) else { return 2 };
+        return match ocr_win::installed_languages() {
+            Ok(tags) => std::fs::write(file, tags.join("
+")).map_or(1, |_| 0),
             Err(e) => {
                 eprintln!("oxelis-worker: {e}");
                 1
@@ -207,7 +171,7 @@ fn select_region(args: &Args) -> Result<String, String> {
 }
 
 fn handle(header: &FrameHeader, pixels: &[u8], args: &Args) -> Result<String, String> {
-    match overlay::run(header, pixels, now_ms(), OcrOptions { enabled: args.ocr, engine: args.engine, models_dir: args.models.clone(), lang: args.ocr_lang.clone() }) {
+    match overlay::run(header, pixels, now_ms(), OcrOptions { enabled: args.ocr, lang: args.ocr_lang.clone().or_else(|| oxelis_ipc::config::get("ocr_lang")).filter(|l| !l.is_empty()) }) {
         Outcome::Cancelled => Ok("cancelled".to_string()),
         Outcome::Failed(e) => Err(e),
         Outcome::Selected { rect, bgra, text } => {

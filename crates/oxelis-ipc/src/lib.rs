@@ -3,6 +3,8 @@
 //! A captured frame travels from the daemon to a worker through a named shared-memory
 //! section (never through a file): `[FrameHeader (44 bytes)][pixels]`.
 
+pub mod config;
+
 use std::fmt;
 
 /// ASCII "OXFR", little-endian.

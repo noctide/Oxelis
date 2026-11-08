@@ -1195,6 +1195,8 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 
 ### 30.6 翻译在新结构里的位置
 
+> 已被第 32 节部分取代：内核不再保留切块、译文面板与 `T` 键，这些随翻译插件一起移出（32.5）。
+
 - **留在核心**（离线、与引擎无关）：切块（逻辑块、代码只取注释、跳过已是目标语言/快捷键）、并排排版、译文面板、复制。这部分已经做好并有测试（`oxelis-translate` 的 blocks/render）。
 - **搬出核心，变成官方示例插件（JS）**：最初是 Google、MyMemory、Edge、DeepL、OpenAI 兼容大模型；其中 Google（非官方接口）与 Edge（接口已下线）后来因服务条款风险被移除，见 30.19。它们本来就只是"HTTP + JSON"，用 JS 写最短。
 - **离线翻译插件**：模型推理需要原生速度。核心已经带着 ONNX Runtime（OCR 在用），所以宿主提供一个 `api.ml`（有权限）：插件带模型文件和分词逻辑，通过宿主跑 ONNX。诚实说明：做一个质量够用的离线翻译插件（例如 Opus-MT 一类的小模型 + SentencePiece 分词）工作量不小，不在第一阶段。
@@ -1226,6 +1228,8 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 
 ### 30.10 实现状态
 
+> 下表记录第 32 节之前的状态；其中"插件宿主链接在 worker 内"的结构由第 32 节的 `oxelis-plugind` 取代。
+
 | 部分 | 状态 |
 |---|---|
 | 插件宿主：清单、权限（https、主机白名单、`netFromSettings`）、QuickJS 沙箱（48 MB、60 秒）、翻译器注册、`http.fetch/fetchAll`、`settings`、`log`、命令与事件 | 已实现并通过集成测试 |
@@ -1254,6 +1258,8 @@ dsh 的 README 只讲了"一切皆插件"和话题发现，文档目录里没有
 - **官方示例**：`text-tools`、`selection-stats`、`theme-amber`。
 
 ### 30.12 OCR 模型包、本机翻译服务与密钥加密
+
+> 已被第 32 节部分取代：`oxelis-ppocr` 与 `oxelis.ml` 改由 `plugind` 承载，内核只保留系统 OCR（32.6）。
 
 - **OCR 模型包**：清单字段 `ocr: {engine, det, rec, dict, runtime}` 声明一个模型包插件，官方模型包为 `paddleocr`。程序本体不包含任何模型及 ONNX Runtime 库；`oxelis_plugins::ocr_packs` 返回已启用且文件完整的模型包，worker 由其加载。无模型包时回退到 Windows 自带 OCR。模型包无需 `main.js`。`tools/fetch-ocr-assets.py` 生成 `paddleocr` 文件夹，模型文件不进入代码仓库。
 - **运行器**：`oxelis-ppocr` 是 PaddleOCR 系列 PP-OCR 模型的推理与版面后处理代码，保留在程序内；支持其他模型族需要新增运行器，或由插件通过 `oxelis.ml`（30.16）自带推理逻辑。检测结果的后处理在 JavaScript 中执行过慢，因此未采用插件实现。
@@ -1471,9 +1477,10 @@ Windows 上以上各项都需要重测（清单见 `docs/verification-checklist.
 
 ### 31.8 按反馈的调整（C 阶段）
 
-- 方形和圆角方形合并：只有一个"方形"，圆角是它的一个滑杆选项（最左 = 直角，最右 = 短边的一半，成药丸形）；只有选了方形时才出现"圆角"格。
+- 方形和圆角方形合并：只有一个"方形"，圆角由选中的方形左上角里的圆点直接拖动（拖到角上 = 直角，拖到最远 = 短边的一半，成药丸形）；工具条上没有圆角滑杆。短边小于 56 px 的方形没有圆点。
+- 所有标注可二次编辑：点一下选中（描边处命中，文字、马赛克、编号、放大镜按盒/圆命中），出现边框和手柄；拖身体移动，拖手柄缩放（线拖两端，放大镜拖右侧手柄，文字和编号只移动，大小由选项改），改颜色/粗细/虚实/箭头/边框作用于选中的那一个，Delete 删除，F2 重新输入文字，Esc 取消选中；每次拖动或改样式是一步撤销。刚画完的标注自动选中（画笔、荧光笔、橡皮除外）。
 - 颜色做成真正的色盘：弹出一个饱和度/亮度方块 + 色相条（拖动取色，色相在拖到灰色时不会丢），下面是 12 个常用色。
-- 粗细：滚轮在画面上直接调；点一下弹出滑杆（1–40），下面是实时预览（用同一套绘制代码画出这一笔）。圆角滑杆同样有预览。
+- 粗细：滚轮在画面上直接调；点一下弹出滑杆（1–40），下面是实时预览（用同一套绘制代码画出这一笔）。
 
 ### 31.9 实现状态（阶段 C 第二部分与 D、E：其余工具）
 
@@ -1493,7 +1500,7 @@ Windows 上以上各项都需要重测（清单见 `docs/verification-checklist.
 ### 30.24 界面改版第 1 步：统一图标
 
 - `icons.rs`：一套 24 单位网格的线性图标（线宽 1.75、圆头圆角、一个粗细），由标注用的同一个描边器（`raster`）绘制，4 倍超采样后平均，不用位图、不用字体，不占常驻内存；每次重绘时按需渲染 20 px 图标。
-- 主工具条 18 个按钮与第二行的形状/线型/局部/边框/虚实/圆角全部换成图标；插件自带的文字按钮保持原样。工具条因此不再出现英文文字被裁切。
+- 主工具条 18 个按钮与第二行的形状/线型/局部/边框/虚实全部换成图标；插件自带的文字按钮保持原样。工具条因此不再出现英文文字被裁切。
 - 预览：`OXELIS_BAR_PREVIEW=out.png cargo test -p oxelis-worker toolbar_preview`，`OXELIS_ICON_SHEET=out.png cargo test -p oxelis-worker contact_sheet`。
 
 ### 30.25 界面改版第 2 步：切角面板与明暗自适应
@@ -1521,3 +1528,323 @@ Windows 上以上各项都需要重测（清单见 `docs/verification-checklist.
 - **标志**：`tools/make-icon.py` 由 SVG 的多边形生成 `assets/brand/oxelis.ico`（无底板、原色）；`build.rs` 用 windres 嵌入 exe，托盘和窗口图标都从资源里读。
 - **吸附闪一下**：引导线刚吸住的瞬间线变粗 5 帧（用已有的 16 ms 定时器，只在这 5 帧存在）。
 - 官方插件的设置全部改用新类型：翻译（连接/行为、温度滑杆、附加要求文本域）、DeepL（套餐/正式程度/保留格式）、MyMemory（邮箱）、MTranServer、统计面板（显示哪些项）、文字工具（去行尾空白、合并分隔符、提示）、MCP（三个开关，默认不开图片）。
+
+## 32. 内核与插件的完全隔离（取代 30.6、30.10 中的相关分工）
+
+### 32.1 决定（来自用户）
+
+- 基础功能只有两项：**截屏**与**系统 OCR**（`Windows.Media.Ocr`）。其余一切（翻译、其他 OCR 引擎、MCP、语言包等）都是插件，翻译等功能通过插件出现在工具条上。
+- 内核极限小、极限轻：**常驻内存低**是硬指标；截屏会话期间内存可以高一些，但必须有封顶，不能随操作增长。
+- 可以换技术栈。截屏界面不要求精致；设置页与插件管理页要达到网页级的细腻与美观。开发效率不是考虑因素，只追求产品本身。
+- 参考项目 AirSnip 不是本项目作者所写，许可为 GPL-3.0-only。**不得复制其代码**，只借鉴公开的思路与实测数字。
+
+### 32.2 基线（2026-11-04 实测）
+
+| 项 | 数值 |
+|---|---|
+| `oxelis-daemon.exe` | 301,056 字节 |
+| `oxelis-worker.exe` | 2,607,104 字节（链接了 QuickJS、插件管理器、翻译、ONNX 封装、PP-OCR、i18n） |
+| `oxelis-host.exe` | 313,344 字节 |
+| daemon 空闲 6 秒后 | private 1.5 MB，工作集 0.71 MB，私有工作集 0.13 MB，4 个线程 |
+| worker 会话内存，1920×1080，冻结屏幕后空等（未框选、未跑 OCR） | peak private **18 MB**，peak 工作集 **39 MB**；热键到覆盖层可见 314 ms（其中 worker 启动 85 ms）；退出后 daemon 回到 private 1.5 MB |
+| worker 会话内存，含一次系统 OCR（框选 800×400 后按 R） | 框选后识别前 private 17.9 MB / 工作集 36 MB；识别后稳定在 private 20.2 MB / 工作集 42.3 MB；worker 自报整个会话 peak private **36 MB**、peak 工作集 **56 MB**（比空等多 18 MB / 17 MB，是识别过程中的瞬时峰值）；退出后 daemon 回到 1.5 MB。只测了一次，识别内容与是否真的完成识别未逐项核对 |
+
+测量方法：`daemon --hotkey f8`，脚本模拟 F8 与 Esc，每 150 ms 采样 worker 进程，并取 worker 自己输出的 `[worker mem] at exit`。上表的可执行文件体积来自当天较早的构建，测会话内存时 `target/release` 里是 4:25–4:27 重新构建的版本（daemon 323,584，worker 2,776,064 字节）；会话数字对应后者。
+
+### 32.3 内存与体积预算
+
+| 阶段 | 预算 |
+|---|---|
+| 常驻（待机） | private ≤ 3 MB，CPU 0%，无轮询 |
+| 截屏会话 | ≤ 3 份整屏位图 + 20 MB；1080p 约 45 MB，1440p 约 65 MB，4K 约 120 MB。随屏幕大小增长，不随操作时长增长 |
+| 退出会话后 | 回到常驻水平 ± 1 MB |
+| 重活（PP-OCR、插件宿主、网页窗口） | 不计入内核，在独立进程中运行，设并发与内存上限，用完退出 |
+
+规则：撤销历史按对象保存，不保存位图；位图份数封顶，超过上限的虚拟桌面（如八千像素宽或多屏）降采样预览，原图只存一份。
+
+### 32.4 进程与职责
+
+```
+oxelis-daemon / 内核   托盘、热键、抓屏、冻结、选区、标注、系统 OCR、文字面板、复制/保存
+        │  管道 + 共享内存（惰性启动）
+oxelis-plugind         QuickJS、oxelis-plugins、http、ml、PP-OCR、切块与排版辅助、网页窗口（可选）
+```
+
+- 内核不执行 JS、不联网、不带模型、不含翻译。没有任何插件启用时，`plugind` 一次都不会启动。
+- 内核与 `plugind` 的边界是**进程与协议**，不是 crate 依赖。内核中禁止出现 `rquickjs`、`ort`、WinHTTP。
+- daemon 与内核 worker 是否合并为单进程：精简后若内核 ≤ 1.5 MB 且会话退出后内存能回落，则合并；否则保持现有的常驻 daemon + 按需 worker。以第 0 步与原型的实测决定。
+- 标注（形状、文字、序号、马赛克、取色等）留在内核，用 Cargo 功能 `annot`（默认开启）控制；`--no-default-features` 得到只有截屏与 OCR 的精简构建。钉图保持独立进程。
+
+### 32.5 扩展协议
+
+- **静态声明**：`manifest.json` 增加 `toolbar` 字段，内核只读 JSON，不加载 JS，即可画出按钮。
+
+```json
+"toolbar": [{ "id": "translate", "group": "recognize", "icon": "",
+              "tip": "翻译", "primary": true, "key": "T", "needs": ["ocr"] }]
+```
+
+  `needs` 取 `ocr`、`image`、`none`；`image` 需要清单声明权限，经共享内存只读传入。
+- **调用**：点击按钮时内核惰性启动 `plugind`，发送 `{plugin, action, selection, lines:[{text, box}], image?}`。
+- **返回指令**（内核逐条执行）：`panel.text`、`overlay.grid`（在选区原位按格叠加文字，译文由它显示）、`ocr.replace`、`notify`、`copy`、`run`（沿用现有白名单）、`busy`/`progress`。`panel.html` 为可选，见 32.7。
+- 内核不再知道"翻译"：取消 `translate` 内置按钮及其不可隐藏的例外（`uiext.rs` 的 `KEEP`），译文状态从 `overlay.rs` 中移除。没有翻译插件时，工具条上没有翻译按钮。
+- 切块与排版（`oxelis-translate` 的 `blocks`、`render`）并入 `plugind`，以 `oxelis.text.*` 提供给插件，不用 JS 重写。
+- 可选的原生插件（清单 `exec` 字段，同一套 stdio 协议）：无法沙箱，仅对 `official` 档开放，`community` 档暂不开放。
+
+### 32.6 OCR 提供者
+
+默认使用系统 OCR。启用模型包插件（如 `paddleocr`）后，内核通过共享内存把帧交给 `plugind`，取回行与框；失败或超时自动回退系统 OCR。`oxelis-ppocr` 并入 `plugind`，模型与 ONNX Runtime 仍在插件文件夹，不随程序安装。
+
+### 32.7 界面分工
+
+| 类型 | 做法 |
+|---|---|
+| 瞬时界面：冻结画面、选区、工具条、标注、取色 | 原生绘制，保持热键即出；做必要的整理（圆角、描边抗锯齿、SVG 图标），不求精致 |
+| 内置页面：设置、插件管理、识别与译文面板 | **自研轻量界面引擎**：`tiny-skia` 矢量绘制 + `taffy` 布局 + DirectWrite 文字（中文字形回退、复杂文字整形、从右到左排版）；统一的设计令牌与深浅色；图标全用 SVG |
+| 插件面板 | 默认用声明式描述，由同一引擎绘制；清单声明 `panel.html` 的插件才按需启动 WebView2，缺运行时则提示 |
+
+选择自研而不是 WebView2 的理由：设置页打开时的内存与启动速度、不依赖外部运行时、同进程行为可预测。代价与风险：无障碍（UI Automation）、输入法与文本编辑、系统高对比度与混合 DPI 都要自己实现。因此先做原型，**任一项不过，则内置页面退回 WebView2**：
+
+| 门槛 | 要求 |
+|---|---|
+| 观感 | 用户认为达到网页级细腻度 |
+| 输入框 | 中文输入法组合、选择、复制粘贴、撤销正常 |
+| 无障碍 | Narrator 能读出控件与状态 |
+| 打开速度与内存 | 实测低于同一页面的 WebView2 版本（同口径） |
+
+### 32.8 构建与守门
+
+- 内核：`opt-level = "z"`、`panic = "abort"`、静态链接 CRT（`+crt-static`）；打包时解析 PE 导入表，出现 VC 运行时 DLL 或 WinHTTP 即失败（借鉴 AirSnip 的做法，自行实现）。
+- CI：内核 `cargo tree` 禁止 `rquickjs`、`ort`；体积预算；Windows 上的**常驻测试**（空闲 30 秒 private ≤ 3 MB）与**会话回落测试**（触发 5 次截图再退出，回到常驻水平 ± 1 MB）。
+
+### 32.9 迁移步骤
+
+| 步骤 | 内容 | 验收 |
+|---|---|---|
+| 0 | 基线：三个 exe 体积、1080p 会话 private 与峰值、系统 OCR 调用前后的内存差 | 数字写入 32.2 |
+| 1 | `oxelis-ipc` 增加 `ext` 模块：`toolbar` 清单字段、请求与指令编解码 | 单元测试，任何平台。**已完成**（feature `ext`，默认关闭，守护进程仍零依赖；10 个测试通过） |
+| 2 | 抽出 `oxelis-plugind`：`uihost`、`translate`、`manager`、`mcpcall` 的插件部分搬入；内核经管道调用 | 行为不变；worker 不再依赖 `oxelis-plugins` |
+| 3 | 翻译插件化：删除 `overlay.rs` 中的翻译状态，新增 `overlay.grid`；官方 `translate` 插件贡献按钮与 `T` 键 | 无翻译插件时工具条没有翻译按钮 |
+| 4 | OCR 提供者：`ppocr`、`ml` 并入 `plugind`；内核只留系统 OCR 与回退 | 内核依赖树无 `oxelis-ppocr`、`oxelis-ml` |
+| 5 | 标注功能开关；评估渲染层是否迁到 `tiny-skia`（仅当测出能降低会话内存或简化代码） | 两种构建都通过测试 |
+| 6 | 守门：32.8 的全部检查进入 CI | 违反预算即失败 |
+| 并行 | 设置页原型（32.7 的四项门槛） | 通过后迁移设置与插件管理页 |
+
+#### 32.9.1 第 2 步的实际切分（2026-11-04 读码后）
+
+worker 对 `oxelis-plugins` 的依赖面比表中写的宽，第 2 步不能一次完成，按下面四段推进，每段单独验收：
+
+| 段 | 内容 | 依赖 |
+|---|---|---|
+| 2a | 新建 `oxelis-plugind`：`win/translate.rs` 的 `load_plugins`/`with_engine`/`translate_texts` 与 `win/mcpcall.rs` 搬入；以 `ext::Request`/`Response` 通过标准输入输出对话；worker 的 `translate::spawn` 与 MCP 改为起 plugind 子进程 | 第 1 步 |
+| 2b | `win/uihost.rs`（编辑器内插件，QuickJS 不是 `Send`，与覆盖层同线程）搬入 plugind；覆盖层只保留 `ext` 指令的执行端（`panel.text`、`copy`、`notify`、`run`） | 2a |
+| 2c | `win/manager.rs`（1663 行，用 `scan`、`catalog`、`State`、`appconfig`）与 `mgr/form.rs`：不在 worker 里改，直接用原型引擎重写为设置页，plugind 提供只读的插件清单与状态读写 | 门槛已过，2b |
+| 2d | `win/mod.rs`、`overlay.rs` 里的 `appconfig::load`、`language_packs` 改读 plugind 或一份由 plugind 写出的小缓存；删 worker 的 `oxelis-plugins` 依赖与 `secret.rs` 里的 `install_protector` | 2a–2c |
+
+第 3 步的翻译状态（`overlay.rs` 约 20 处：`translation`、`translating`、`show_translation`、`translate_after_ocr`、`draw_translation`、`post_translation`）与 2a 的请求形状互相牵连，2a 的响应直接采用 `overlay.grid`，不再保留“`Vec<String>` 对齐原文行”的旧格式。
+
+#### 32.9.2 决定：第一个版本不含任何插件（2026-11-04）
+
+作者决定首发版本不带任何插件，插件与基本软件彻底分离。这把第 2 步从“搬进 plugind、内核经管道调用”改为“内核直接删掉全部插件代码”：
+
+- 内核（daemon、worker）不含翻译、编辑器内插件宿主、插件管理页、MCP 里的翻译调用、PP-OCR 与 ML 运行时、语言包与插件配置；工具条没有扩展位，也不留空的钩子。
+- 内核只依赖 `oxelis-ipc`（无 `ext`）、`oxelis-i18n`；OCR 只有系统 OCR。
+- 插件体系（`oxelis-plugins`、`oxelis-translate`、`oxelis-ml`、`oxelis-ppocr`、`oxelis-ort`、`oxelis-ipc::ext`）整体移出内核构建，后续作为独立产品（`plugind` 加官方插件）发布，从 git 历史与 `ext` 协议接回。
+- 32.9 的第 3、4 步随之变成“后续插件版本的工作”；第 5、6 步仍属首发。
+- 内核仍需要的最小设置（界面语言、快捷键等）由内核自己存，不再借 `oxelis-plugins::appconfig`。
+
+### 32.10 风险与未验证
+
+- 32.3 的预算尚无 Windows 实测依据（除 32.2 的 daemon 空闲数据）；系统 OCR 在进程内加载语言模型的内存增量未知，若超出预算，改为辅助进程。
+- 设计文档 25.4 中覆盖层约 36 MB 的数字来源（Windows 还是 Linux 容器）无法确认，以第 0 步实测为准。
+- 管道往返会增加点击到出译文的延迟，`plugind` 冷启动耗时是推断，需在第 2 步实测。
+- 全部 Windows 行为此前就"未在 Windows 上验证"，拆分会再次改动它们，每步都需要真机回归。
+- 参考项目 AirSnip 的 README 与性能报告对会话内存的说法不一致（三份约 14.7 MB 位图 vs. "约 15 MB"），其数字仅作参考。
+
+### 32.11 设置页原型第一轮结果（2026-11-04）
+
+原型在 `prototype/settings-ui`（独立 workspace，不进主构建）：窗口 + tiny-skia + taffy，侧栏、卡片、开关、分段控件、快捷键块，支持浅色/深色（读系统设置）、悬停与点击、按 DPI 缩放。文字暂用 fontdue 加系统字体，**不是**最终方案。
+
+| 门槛 | 结果 |
+|---|---|
+| 1 外观 | 浅色截图已出（`--png`），层次、圆角、间距接近 Windows 11 设置页；是否达到“网页级”由作者判断，深色未逐项核对 |
+| 2 输入框、输入法 | **未做**：原型里没有输入框 |
+| 3 Narrator 无障碍 | **未做**：没有 UI Automation 实现 |
+| 4 速度与内存（1000×680，96 DPI 以上，release，opt-level z） | 见下 |
+
+门槛 4 的数字（`--bench`，同一台机器）：
+
+| 配置 | private | 首帧 |
+|---|---|---|
+| 进程刚启动 | 1.6 MB | — |
+| 只加载拉丁字体（fontdue） | 约 83 MB | 约 0.4–0.9 s |
+| 加载微软雅黑（fontdue） | 约 372 MB | 约 1.5–1.9 s |
+| 单次渲染加上屏时间 | 7–16 ms | — |
+
+结论：
+- **引擎本身很轻**：窗口、tiny-skia、taffy、一帧渲染合计约 5 MB（83 MB 里减去字体解析的约 76 MB），可执行文件 0.6 MB。
+- **fontdue 不能用**：它把整套字体解析成自己的字形表，仅拉丁字体就 76 MB，雅黑 TTC 约 365 MB。首帧 1.5 s 也主要花在这里。
+- **文字必须走 DirectWrite**：系统共享字体缓存，不在本进程内复制字形表。这也是 32.1 一开始选 DirectWrite 的原因，现在有了数字支撑。门槛 4 要用 DirectWrite 重做文字后才能下结论，当前数字不能当作最终结果，也不能和 WebView2 版本比较（WebView2 版本还没做）。
+
+下一步：用 DirectWrite 替换 fontdue；加一个带输入法的输入框（门槛 2）；做同一页的 WebView2 版本作对照。
+
+### 32.12 设置页原型第二轮：文字换成 DirectWrite（2026-11-04）
+
+文字改为 DirectWrite 使用系统自带字体（Segoe UI、微软雅黑 UI），字形由 `IDWriteBitmapRenderTarget` 绘制到像素图副本上，本进程不再解析字体文件。逐字放置、未做排版整形，足够西文和中文界面文字；复杂文字（阿拉伯文、连字）以后需要 `IDWriteTextAnalyzer`。
+
+| 配置（1000×680，release） | private | 工作集 | 首帧 |
+|---|---|---|---|
+| fontdue + 微软雅黑（第一轮） | 约 372 MB | 约 375 MB | 1.5–1.9 s |
+| DirectWrite，系统字体 | **约 9.5–10 MB** | 约 21 MB | 约 110–330 ms（含 `--png` 存盘；一帧渲染 37–150 ms，波动大） |
+| 可执行文件 | 0.6 MB | — | — |
+
+- 内存下降约 97%，引擎加文字合计约 10 MB（进程基线 1.6 MB）。
+- 首帧时间波动大，只测了几次，未区分冷启动与热启动，不能当作定论；DirectWrite 第一次取字形会预热系统字体缓存。
+- 浅色截图中文、西文、ClearType 边缘正常，样子与第一轮一致。
+- 仍未做：输入框与输入法（门槛 2）、Narrator（门槛 3）、同一页的 WebView2 对照版（门槛 4 的比较基准）。
+
+### 32.13 设置页原型第三轮：输入框与输入法（门槛 2，2026-11-04）
+
+在原型页加了单行输入框（"截图保存目录"），自己实现：光标、选区（鼠标拖选、Shift+方向键）、Backspace/Delete、Home/End、Ctrl+A/C/X/V/Z（撤销栈）、剪贴板（CF_UNICODETEXT）、横向滚动。输入法走 IMM32：处理 `WM_IME_STARTCOMPOSITION` / `WM_IME_COMPOSITION` / `WM_IME_ENDCOMPOSITION`，组合串由输入框自己画并带下划线，候选窗用 `ImmSetCandidateWindow` / `ImmSetCompositionWindow` 对齐到光标下方。
+
+已验证（脚本向窗口投递消息，不经过真实输入法）：点击获得焦点、WM_CHAR 插入、代理对拼接、方向键与 Backspace 的字符边界处理（多字节字符不会切坏）。内存：首帧后 private 10.9 MB、工作集 22.8 MB，加输入框几乎没有增量。
+
+**真实拼音输入：用户手动试用通过（2026-11-04，IMM32，未逐项记录输入法种类）。**原先未验证的是： 组合串显示、候选窗位置、整句上屏、组合中点击别处时的提交，需要人手在真实输入法下试。脚本投递的 WM_CHAR 在测试工具里被截成单字节，是测试工具问题，不是原型逻辑问题。
+
+已知缺口：只用 IMM32，没有 TSF，所以手写、触屏键盘、部分第三方输入法的行内重组（reconversion）不可用；没有 UI Automation，所以 Narrator 读不到这个输入框（门槛 3）。若真实输入法试用不通过，或必须支持 TSF，按 32.1 的回退条件改用 WebView2 内置页面。
+
+### 32.14 设置页原型第四轮：UI Automation（门槛 3，2026-11-04）
+
+自绘页面只有像素，无障碍树必须手工提供。做法：`render()` 每帧顺带产出一份按阅读顺序排列的扁平条目表（名称、角色、矩形、状态），`prototype/settings-ui/src/acc.rs` 把它作为 UIA 服务端提供者暴露：窗口根 `WM_GETOBJECT` 返回根节点，条目是它的子节点。实现 `IRawElementProviderSimple / Fragment / FragmentRoot`，以及 Toggle、Value、SelectionItem 三种模式；写入类操作（Toggle、Select、SetValue）经 `PostMessage` 回到界面线程执行。约 300 行，没有新增运行时依赖（`windows` 本来就在用，多一个 `windows-core` 给宏用）。
+
+用真实 UIA 客户端（.NET `System.Windows.Automation`）验证：
+- 窗口下得到 32 个子节点，角色正确（文本、列表项、按钮、单选按钮、编辑框），矩形与屏幕位置一致，可聚焦标记正确。
+- Toggle 模式：Off → On，界面随之变化。
+- SelectionItem 模式：选中"深色"，界面切换。
+- Value 模式：SetValue 后读回相同文本。
+- `FromPoint` 命中编辑框，角色与名称正确。
+- 二进制 0.64 MB，空闲内存与加之前无可见差别。
+
+**未验证 / 缺口（产品化时要补）：**
+- 没有用真人开 Narrator 听过朗读，只验证了 UIA 树与模式本身。
+- 没有键盘焦点导航：原型里 Tab 不能在控件间移动，也没有 `AutomationFocusChanged`、属性变化事件，所以 Narrator 的焦点跟随与状态变化播报不会触发（树浏览、Caps+方向键可用）。产品里需要自己做焦点环和 Tab 顺序。
+- 输入框只有 Value 模式，没有 Text 模式（逐字、选区朗读），Narrator 在输入框里读光标处字符会不完整。
+- 不是真正的树，只有一层扁平列表；产品里应按分组（卡片、行）建层级。
+- 高对比度主题没处理。
+
+结论：门槛 3 在"可被读屏软件看到并操作"这一层通过，成本约 300 行；焦点导航和文本模式是实打实要补的工作，量在几百行级别，不推翻自绘方案。门槛 4（与 WebView2 同页对照）仍未做。
+
+### 32.15 设置页原型第五轮：与 WebView2 同页对照（门槛 4，2026-11-04）
+
+`prototype/settings-web` 用 wry + tao 做了同一页的 HTML/CSS 版本（同样的侧栏、4 个开关、三段主题、快捷键、输入框，跟随系统深浅色），运行时为本机 WebView2 156。内存是整个进程树之和（本进程加所有 msedgewebview2 子进程）；首帧是主函数开始到页面加载后两次 requestAnimationFrame 的耗时。两边各连续跑 4 次，release 构建，同一台机器，页面都开着空闲 1.5 s 后取值。
+
+| | 进程数 | private | 工作集 | 首帧 | 可执行文件 |
+|---|---|---|---|---|---|
+| 自绘（tiny-skia + taffy + DirectWrite） | 1 | **10.4 MB** | 22.4 MB | 58–276 ms | 0.64 MB |
+| WebView2（同一页） | 7 | **156–160 MB** | 319–325 MB | 972–1515 ms | 0.47 MB（外加系统里的运行时） |
+
+- 内存约为 1/15，首帧约快 4–15 倍。WebView2 的 7 个进程是浏览器、GPU、网络、渲染等，每个设置页打开都要起一套。
+- 自绘版数字稳定（private 每次 10.4 MB），首帧波动来自 DirectWrite 首次取字形，在 60–280 ms 间。
+- 没做：冷启动（刚开机）对比；WebView2 版用了 `with_html` 而非文件加载，对数字影响很小。
+- 外观上 WebView2 版在字体渲染、动画、滚动、文字选择上天然更完整；自绘版这些都要自己做（见 32.13、32.14 的缺口）。外观门槛由用户判断。
+
+门槛汇总：门槛 2（输入法）通过，门槛 3（UI Automation）在树与模式层通过、焦点导航与文本模式待补，门槛 4 自绘版大幅胜出。四道门槛中没有一道触发回退到 WebView2 的条件，自绘引擎方案继续；WebView2 仍保留给插件的可选 `panel.html`。
+
+**执行结果（2026-11-04）**：核心工作区只剩 `oxelis-ipc`、`oxelis-i18n`、`oxelis-daemon`、`oxelis-worker`。插件体系（plugins/translate/ml/ppocr/ort/host 与 `plugins/official`）已移到独立工作区 `ecosystem/`（自带 `Cargo.toml`，可单独构建，核心不依赖它）。worker 已删除翻译、插件宿主、管理页、MCP、PP-OCR、语言包；daemon 托盘去掉“插件/设置”项（原设置页待原生设置页取代）；i18n 删去 124 条孤立文案与 `Pack`。`cargo test` 全绿，`cargo tree` 中核心只含 ipc、i18n。
+
+设置页（2026-11-04）：`oxelis-settings` 已落地（tiny-skia + taffy + DirectWrite，UIA 无障碍）。页面：通用（开机自启、界面语言）、快捷键（录制）、关于。设置写入 `oxelis-config.json`，通过 `WM_RELOAD` 通知常驻进程；常驻进程把真正注册成功的热键写入 `hotkey-active.txt`，设置页据此显示是否被占用。托盘新增“设置…”与双击入口。实测：设置窗口私有内存 7.6 MB（WebView2 方案 156 MB），release 体积 522 KB；daemon 320 KB 仍只依赖 ipc 与 i18n。
+
+清理（2026-11-04）：核心不再含任何插件入口。插件协议 `ext.rs` 移到 `ecosystem/crates/oxelis-plugins/src/protocol.rs`，`oxelis-ipc` 不再有 `ext` 特性和 `serde_json`；工具栏的 `place_with`（插件版面偏好）与相关注释已删。`prototype/settings-ui`、`prototype/settings-web` 已被 `crates/oxelis-settings` 取代并删除（上文对它们的引用是历史记录）；`dist/` 里旧的 `oxelis-host.exe` 与 `plugins/` 也已删除。
+
+第 5 步的结论（2026-11-04）：不加标注功能开关，也不把渲染层迁到 `tiny-skia`。
+
+- 标注是首发的基础功能（截屏 + 标注 + OCR 同属一个二进制，见上面的决定），不存在“不含标注”的发行版，开关只会多出一个没人发布、没人测的构建。
+- 标注代码（`annot`、`shapes`、`handles`、`raster`，共约 1300 行）与 `overlay.rs` 的选区、工具条、撤销状态交织，加 `cfg` 要动覆盖层里约 30 处引用，换来的只是一个不发布的变体。
+- 内存预算不需要它：1080p 会话峰值 18 MB（含 OCR 36 MB），远低于“会话时不爆”的要求；常驻的 daemon 不含标注代码（只依赖 ipc 与 i18n）。
+- `raster.rs`（447 行，自带抗锯齿光栅）换成 `tiny-skia` 只会少几百行代码，不会降低会话内存；worker 要新增这个依赖，并要重跑 133 个测试里与像素有关的那部分。没有测得的收益，不做。
+- 重新考虑的条件：出现第二个需要同样光栅能力的使用者（比如把设置页和覆盖层共用一套绘制），或要发布不含标注的“极简版”。
+
+第 6 步的结果（2026-11-04）：守门脚本 `tools/check-core.py` 已进 CI（`.github/workflows/check.yml`）。
+
+- 依赖规则（任何平台）：核心不得依赖 `ecosystem/` 下的任何 crate；每个 crate 只能用 `ALLOWED` 里列出的依赖（daemon 只有 ipc、i18n、windows-sys）；禁止 `rquickjs`、`ort`、`wry`、`serde_json`、`tokio` 等。
+- 二进制规则（Windows 作业）：体积预算（daemon 450 KB、worker 850 KB（插件接口 +71 KB）、settings 800 KB（声明式页面与扩展管理页 +100 KB））；解析 PE 导入表，出现 `vcruntime*`、`msvcp*`、`winhttp`、`wininet` 即失败。
+- 首次运行就抓到一个真问题：此前三个 exe 都动态链接 `vcruntime140.dll`，干净的 Windows 上要装 VC++ 运行库才能运行。已在 `.cargo/config.toml` 为 msvc 目标加 `+crt-static`；体积增加约 100 KB（daemon 321→419 KB，worker 599→713 KB，settings 522→628 KB），daemon 空闲私有内存仍是 1.46 MB。
+- 尚未做：32.8 的常驻内存测试（空闲 30 秒 private ≤ 3 MB）与会话回落测试需要真实桌面，不适合放 GitHub 托管的 CI；手动测过的数字见 32.2。
+
+多平台 OCR 的现状（2026-11-04）：接缝已经干净，不需要再改代码。`ocr.rs`（版面重建、中英合并、缩放，约 970 行，含测试）与引擎无关，在任何平台上编译和测试；引擎只需实现一个函数：`recognize_for(bgra, 宽, 高, 语言) -> Result<Vec<Word>, String>`（Windows 版是 `win/ocr_win.rs`，调用点只有 `overlay.rs` 一处）。其他平台的后端（macOS Vision、Linux 上的本地引擎）只要提供这个函数。真正的阻塞不在 OCR：覆盖层、截屏与托盘目前都只有 Windows 实现，在第二个平台上有可运行的 worker 之前，OCR 后端没有地方接入，也无法验证，所以不在此时动手。
+
+### 小选区识别与程序图标（首发前体验反馈）
+
+- 小选区（如单行代码、气泡提示，短边约 35 px）Windows OCR 在 1 倍时返回 0 个词，放大 2–3 倍后读取正常；整屏大小的选区放大反而略差。因此 `ocr_win::enlargement` 把短边不足 100 px 的图放大到约 100 px（最多 4 倍，总像素不超过 600 万），识别为空时再用 3 倍重试一次；词框坐标按放大倍数还原。反色没有帮助，未采用。
+- 图标：MSVC 构建此前没有嵌入图标（只有 MinGW 路径用 windres）。现在 `assets/brand/icon_res.rs` 由 build.rs 把 oxelis.ico 直接生成 .res（零依赖、不需要 rc.exe），三个程序共用；设置窗口的类图标也设置了。
+
+- 普通屏幕文字（词高 9–14 px 的界面标签、代码）：把图放大 2 倍再识别，能读出 1 倍时丢掉或读坏的内容（如 `Ctrl+Shift+N`、`\"--short\"`、`{hash}`）。因此 `recognize` 先 1 倍识别量词高，中位词高 < 20 px 时再放大 2 倍（≤7 px 用 3 倍）识别一次，以放大结果为主，只补上 1 倍结果里放大结果没有的词。反色、灰度、局部对比度归一化都不如单纯放大，未采用。
+- 识别面板的位置：依次尝试选区下方、上方、右侧、左侧，都放不下时在下方或上方缩减行数（滚轮看其余），最后才盖住选区，避免遮住要对照的原图。
+
+### 插件接口（核心只留接口，不带任何插件）
+
+- 契约（`crates/oxelis-worker/src/ext.rs`，版本 `OXELIS_PLUGIN_API=1`）：插件是 `<配置目录>/plugins/<文件夹>/` 下的 `plugin.txt` 加一个可执行程序。`plugin.txt` 为 `key = value` 行（`#` 注释）：`name`（必填，按钮提示，首字作按钮）、`command`（必填，相对路径以插件文件夹为准，不得含 `..`）、`args`（空格分隔）、`timeout`（秒，默认 30，上限 120）。未知键忽略，便于以后扩展。
+- 运行：工具栏识别按钮旁出现一个按钮（最多 8 个，按文件夹名排序）。点击后 worker 把当前选区（含已画的标注）编码为 PNG，写入程序的 stdin；程序在插件文件夹里运行、无控制台窗口；stdout 的文本（上限 1 MB）显示在识别结果面板里，退出码非 0 时显示 stderr，超时则结束进程并提示。
+- 核心不含脚本引擎、JSON 或网络：插件用什么语言、是否联网、是否带模型，都是插件自己的事。`ecosystem/` 的宿主可以作为一个这样的程序实现，核心不依赖它。
+- 隔离：插件是独立进程，崩溃或卡死只影响它自己；核心常驻的 daemon 不读取插件，只有 worker 在启动时扫描一次目录。
+- 目前没有安装任何插件；文件夹不存在时不产生任何按钮。
+
+### 线条可以弯曲
+
+- 选中线条后，中点多一个圆点（`Grip::Bend`）；拖动它把线拉成二次贝塞尔曲线，曲线正好经过圆点。`Kind::Line` 多一个 `bend`（中点偏离弦的向量，(0,0) 为直线），拖回弦附近 4 px 内自动变回直线。箭头沿曲线在端点的切线方向。命中、包围盒、撤销/重做都按曲线计算。
+
+### 设置页面的主题与布局（插件提供数据，不执行代码）
+
+- 插件文件夹里可以有 `theme.txt`（`crates/oxelis-settings/src/theme.rs`）。设置窗口打开时按文件夹名顺序读取全部主题，后读的覆盖先读的；坏行跳过，没有主题文件就是原样。
+- 颜色：`light.accent = #FF8800`、`dark.bg = #101010` 等，名称为 bg、side、card、border、text、sec、accent、on_accent、hover、off、warn。
+- 尺寸（单位 dip，超出范围会被夹住）：`side_width`（140–320）、`nav_height`（28–56）、`radius`（0–20，卡片圆角）、`content_pad`（12–80，内容左右留白）、`gap`（0–24，控件间距）；`side = left | right` 把导航放到右边。
+- 不做：往设置页里插自绘控件或执行插件代码（会破坏常驻体积和隔离）；新增设置页、改动设置项功能需要另议。
+
+## 声明式设置页面（插件描述整页，窗口负责画）
+
+插件文件夹里可以放 `page.txt`，用数据描述设置窗口里的一整页；设置窗口读取后在导航里多出一项，插件代码**不在窗口里运行**。做不到的：自定义像素绘制。
+
+每行一个元素，字段用 `|` 分隔（`#` 开头为注释）：
+
+| 行 | 含义 |
+|---|---|
+| `page \| 标题` | 导航里的名字（必须，第一行） |
+| `head \| 文字` / `text \| 文字` | 小节标题 / 段落 |
+| `toggle \| key \| 名称 \| 说明 \| on/off` | 开关，最后一项是默认值 |
+| `choice \| key \| 名称 \| 说明 \| 默认 \| a,b,c` | 多选一（2–5 项） |
+| `button \| 名称 \| 说明 \| 程序 参数` | 运行插件文件夹里的程序（不能是绝对路径、不能含 `..`） |
+
+- 页数最多 6，每页元素最多 40；读不懂的行跳过。
+- 用户的选择写在插件文件夹的 `settings.txt`（`key = value`）。
+- 按钮运行程序时、以及 worker 运行插件处理截图时，环境变量里带有 `OXELIS_SETTING_<KEY>=值`（未改动的设置给默认值）。
+- 设置窗口用 `CreateProcessW` 直接起程序（无窗口、不等待），避免引入 `std::process` 的体积；settings 预算因此从 700 KB 升到 760 KB（它按需启动，不常驻）。
+- 无障碍：开关、选项、按钮都进入无障碍列表。
+
+## 扩展总开关（仿 Obsidian 的社区插件隔离）
+
+扩展默认关闭。设置 →"扩展"页顶部的"启用扩展功能"开关（配置项 `extensions = 1`；开关放在扩展页里，关闭时这一页只有它）打开之前：worker 不扫描插件目录（工具栏没有插件按钮），设置窗口不读 `theme.txt` 和 `page.txt`（没有插件页面、没有主题），也就没有任何插件程序会运行。打开后立即读取主题和页面；工具栏的插件按钮在下次截图时出现。开关旁的说明提醒用户只启用信任的扩展。
+
+## 扩展管理页（安装、停用、卸载）
+
+设置窗口第 4 项"扩展"（插件自己的页面排在它后面）。总开关在页面最顶部，关闭时只显示它；打开后：
+
+- **安装**：点"选择文件…"，用 Windows 文件对话框选 `.oxplugin`（就是扩展文件夹的 zip）。设置窗口调用系统自带的 `tar.exe -xf` 解到 `plugins/.install-<pid>`（bsdtar 默认拒绝含 `..` 的路径），再由 `install::adopt` 检查：包里不得有符号链接；文件在顶层或唯一的一个子文件夹里，且含 `plugin.txt`/`page.txt`/`theme.txt` 之一；通过后改名移入 `plugins/<名字>`。同名扩展被替换，但保留用户的 `settings.txt`。无论成败，临时目录都会删掉。
+- **列表**：每个扩展显示名称（`plugin.txt` 的 `name`，否则 `page.txt` 的标题，否则文件夹名）和文件夹名，一个启用开关，一个"卸载"按钮（第一次点击变成"再点一次"，点别处取消）。
+- **停用**：在扩展文件夹里放一个空文件 `.disabled`；worker 的扫描、主题、页面都会跳过它。
+- **卸载**：只删含扩展文件的 `plugins/<名字>`，名字不得含路径分隔符或以点开头。
+- 解压最多等 60 秒；窗口在此期间不响应。
+
+示例扩展在 `examples/demo`（源文件）和 `examples/demo.oxplugin`（打包好的 zip）：一个工具栏按钮、一个带开关/多选/按钮的设置页、一个温和的主题，用批处理文件当程序。程序在插件文件夹里启动，并且去掉环境变量 `NoDefaultCurrentDirectoryInExePath`（有些机器设了它，`cmd /c run.cmd` 就找不到当前目录里的脚本）。重新打包：在 `examples` 里运行 `tar -a -cf demo.oxplugin demo`。
+
+## OCR language
+
+The worker reads the `ocr_lang` key of config.txt when no `--ocr-lang` argument is given. Values: `auto` (default; English and Chinese engines merged), `profile` (the Windows language list), or a BCP-47 tag (`en-US`, `zh-Hans-CN`, `ja`, `ko`, or any tag whose Windows OCR language pack is installed). The settings page offers six of them in "常规"; other tags can be written into the file by hand.
+
+### 扩展管理器与核心的接口（2026-11-06）
+
+核心设置窗口只管本机：拖入或选择 `.oxplugin` 安装、已安装列表、启停、删除。线上浏览、签名与 sha256 校验、检查更新放在 `ecosystem/` 的插件管理器（`oxelis-plugins.exe`，目录为 meadow 的签名 `index.json`），核心不含 JSON、网络与签名校验。两边只约定两条窄接口：
+
+- 核心 → 管理器：设置页「浏览更多…」在自身目录找 `oxelis-plugins.exe`，无参数启动。找不到时在页面上提示文件名与下载地址（`github.com/noctide/Oxelis-meadow`），并打开该页面。
+- 管理器 → 核心：把已校验的本地包交给 `oxelis-settings.exe --install <file>`。它不开窗口，解包到 `plugins/<名称>/`，成功返回 0，否则 1，并通知已打开的设置窗口刷新。
+
+规则：新安装的扩展一律默认关闭（写入 `.disabled`），由用户确认后开启；覆盖安装保留 `settings.txt` 与开关状态。管理器不读核心内部文件，核心也不依赖管理器。

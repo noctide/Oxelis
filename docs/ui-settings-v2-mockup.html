@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxelis 设置窗口 · 新布局样张</title>
+<style>
+:root {
+  --ink: #0E1A2B; --ink-2: #5A6B83; --ink-3: #8696AD;
+  --accent: #2F6FED; --accent-hi: #6AA0FF; --amber: #F2A33A; --ok: #17A589;
+  --glass: rgba(255,255,255,.55); --glass-hi: rgba(255,255,255,.76); --edge: rgba(255,255,255,.9);
+  --sh: 28, 58, 120;
+  --card-sh: 0 1px 2px rgba(var(--sh), .06), 0 12px 28px -10px rgba(var(--sh), .18), 0 30px 50px -24px rgba(var(--sh), .16);
+  --font: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font-family: var(--font); color: var(--ink); background: #CBD9EE; min-height: 100vh; padding: 32px 20px 60px; -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; }
+.stage { position: relative; width: 1040px; max-width: 100%; height: 700px; margin: 0 auto; border-radius: 22px; overflow: hidden;
+  background:
+    radial-gradient(420px 360px at 8% 12%, #FFFFFF 0%, rgba(255,255,255,0) 70%),
+    radial-gradient(520px 420px at 92% 6%, #9FC0FF 0%, rgba(159,192,255,0) 70%),
+    radial-gradient(560px 460px at 75% 105%, #7AA3F4 0%, rgba(122,163,244,0) 72%),
+    radial-gradient(420px 380px at 0% 100%, #C9DBFA 0%, rgba(201,219,250,0) 70%), #DCE7F8;
+  box-shadow: 0 40px 80px -28px rgba(var(--sh), .45), inset 0 0 0 1px rgba(255,255,255,.6); }
+.orb { position: absolute; border-radius: 50%; }
+.o1 { width: 240px; height: 240px; right: 150px; top: -90px; background: radial-gradient(circle at 32% 30%, #fff, #B7CFFA 45%, #4F86F0); opacity: .85; }
+.o2 { width: 150px; height: 150px; right: 40px; bottom: 30px; background: radial-gradient(circle at 32% 30%, #fff, #A9C6FB 45%, #2F6FED); opacity: .8; }
+.glass { background: linear-gradient(160deg, var(--glass-hi), var(--glass)); -webkit-backdrop-filter: blur(26px) saturate(1.5); backdrop-filter: blur(26px) saturate(1.5);
+  border: 1px solid var(--edge); border-radius: 20px; box-shadow: var(--card-sh), inset 0 1px 0 rgba(255,255,255,.9); }
+.app { position: absolute; inset: 18px; display: flex; flex-direction: column; gap: 14px; }
+
+/* top bar: where am I + find anything */
+.bar { display: flex; align-items: center; gap: 16px; padding: 10px 12px 10px 18px; border-radius: 28px; }
+.mark { position: relative; width: 26px; height: 26px; flex: none; }
+.mark i { position: absolute; width: 17px; height: 17px; border-radius: 5px; }
+.mark i:first-child { left: 0; top: 0; background: #A9B7C9; }
+.mark i:last-child { right: 0; bottom: 0; background: linear-gradient(145deg, var(--accent-hi), var(--accent)); box-shadow: 0 3px 8px -1px rgba(47,111,237,.55); }
+.tabs { display: flex; padding: 3px; border-radius: 999px; background: rgba(255,255,255,.45); box-shadow: inset 0 1px 3px rgba(var(--sh), .14); }
+.tabs button { border: 0; background: none; height: 32px; padding: 0 20px; border-radius: 999px; font-size: 14px; color: var(--ink-2); cursor: pointer; transition: all .2s; }
+.tabs button.on { background: #fff; color: var(--ink); font-weight: 600; box-shadow: 0 2px 8px rgba(var(--sh), .18); }
+.search { flex: 1; display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 16px; border-radius: 999px; background: rgba(255,255,255,.55); box-shadow: inset 0 1px 3px rgba(var(--sh), .14); color: var(--ink-3); font-size: 13.5px; }
+.search svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; }
+.search input { flex: 1; border: 0; background: none; outline: 0; font: inherit; color: var(--ink); }
+.search kbd { font: 11px Consolas, monospace; padding: 2px 6px; border-radius: 6px; background: rgba(255,255,255,.7); color: var(--ink-3); box-shadow: 0 1px 2px rgba(var(--sh), .15); }
+.state { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); padding-right: 6px; white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(23,165,137,.18), 0 0 10px rgba(23,165,137,.6); }
+
+.view { flex: 1; min-height: 0; display: none; }
+.view.on { display: grid; }
+/* ---- 我的 ---- */
+#mine { grid-template-columns: 1.35fr 1fr; grid-template-rows: auto 1fr; gap: 14px; }
+.mem { grid-column: 1; grid-row: 1 / 3; padding: 20px 22px 14px; display: flex; flex-direction: column; min-height: 0; }
+.mem .hd { display: flex; justify-content: space-between; align-items: flex-start; }
+.eyebrow { font-size: 12.5px; color: var(--ink-2); }
+.big { font-size: 64px; font-weight: 300; letter-spacing: -2.5px; line-height: 1; margin-top: 6px; font-variant-numeric: tabular-nums; }
+.big small { font-size: 18px; letter-spacing: 0; color: var(--ink-3); margin-left: 6px; font-weight: 400; }
+.verdict { margin-top: 10px; display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
+.verdict b { color: var(--ok); font-weight: 600; }
+.seg { display: inline-flex; padding: 3px; border-radius: 10px; background: rgba(255,255,255,.5); box-shadow: inset 0 1px 3px rgba(var(--sh), .14); }
+.seg button { border: 0; background: none; font-size: 12px; color: var(--ink-2); height: 26px; padding: 0 12px; border-radius: 8px; cursor: pointer; }
+.seg button.on { background: #fff; color: var(--ink); font-weight: 600; box-shadow: 0 2px 6px rgba(var(--sh), .16); }
+.plotwrap { position: relative; flex: 1; min-height: 0; margin-top: 8px; }
+svg.plot { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; cursor: crosshair; }
+.tip { position: absolute; pointer-events: none; opacity: 0; transition: opacity .14s; background: rgba(14,26,43,.92); color: #fff; border-radius: 10px; padding: 7px 11px; font-size: 12px; line-height: 1.5; box-shadow: 0 8px 24px rgba(14,26,43,.3); white-space: nowrap; z-index: 3; }
+.tip.show { opacity: 1; }
+.tip b { font-size: 15px; display: block; }
+.tip span { color: #9DB2D0; }
+.stats { display: flex; gap: 28px; padding-top: 10px; border-top: 1px solid rgba(var(--sh), .08); margin-top: 6px; font-size: 12px; color: var(--ink-2); }
+.stats b { display: block; font-size: 18px; font-weight: 400; color: var(--ink); font-variant-numeric: tabular-nums; }
+.stats .pk b::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--amber); margin-right: 6px; vertical-align: middle; }
+
+.mine { grid-column: 2; grid-row: 1 / 3; padding: 18px 8px 10px 20px; display: flex; flex-direction: column; min-height: 0; }
+.mine h2, .sec h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.mine .hd { display: flex; justify-content: space-between; align-items: baseline; padding-right: 14px; }
+.mine .hd span { font-size: 12px; color: var(--ink-2); }
+.share { display: flex; height: 8px; border-radius: 999px; overflow: hidden; gap: 2px; margin: 12px 14px 8px 0; box-shadow: inset 0 1px 2px rgba(var(--sh), .15); background: rgba(255,255,255,.5); }
+.share i { display: block; height: 100%; transition: flex-basis .35s; }
+.list { overflow: auto; flex: 1; padding-right: 8px; margin-top: 4px; }
+.row { display: flex; align-items: center; gap: 12px; padding: 10px 8px; border-radius: 14px; transition: background .18s; }
+.row:hover { background: rgba(255,255,255,.55); }
+.ic { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 600; flex: none; box-shadow: 0 4px 10px -3px rgba(var(--sh), .4), inset 0 1px 0 rgba(255,255,255,.4); }
+.c1 { background: linear-gradient(145deg, #7FAAFF, #2F6FED); } .c2 { background: linear-gradient(145deg, #A3B2C8, #5A6B83); }
+.c3 { background: linear-gradient(145deg, #5FD0B8, #17A589); } .c4 { background: linear-gradient(145deg, #FFC174, #E88E1F); } .c5 { background: linear-gradient(145deg, #A9A0F5, #6A5BE0); }
+.row .t { flex: 1; min-width: 0; } .row .t b { display: block; font-size: 14px; font-weight: 600; } .row .t span { font-size: 12px; color: var(--ink-2); }
+.mb { font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; min-width: 58px; text-align: right; }
+.sw { position: relative; width: 38px; height: 22px; border-radius: 999px; background: rgba(120,140,170,.45); box-shadow: inset 0 1px 3px rgba(var(--sh), .3); border: 0; cursor: pointer; transition: background .22s; flex: none; }
+.sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 2px 4px rgba(var(--sh), .35); transition: transform .26s cubic-bezier(.3,1.4,.5,1); }
+.sw.on { background: linear-gradient(180deg, var(--accent-hi), var(--accent)); } .sw.on::after { transform: translateX(16px); }
+.tip2 { margin: 6px 14px 0 0; padding: 12px 14px; border-radius: 14px; background: rgba(242,163,58,.12); border: 1px solid rgba(242,163,58,.3); font-size: 12.5px; line-height: 1.55; color: var(--ink-2); }
+.tip2 b { display: block; color: var(--ink); font-size: 13px; margin-bottom: 2px; }
+.more { margin: 8px 14px 4px 0; display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-radius: 14px; background: linear-gradient(135deg, rgba(47,111,237,.12), rgba(47,111,237,.04)); border: 1px solid rgba(47,111,237,.18); font-size: 13px; color: var(--ink-2); cursor: pointer; }
+.more b { color: var(--accent); font-weight: 600; }
+
+/* ---- 发现 ---- */
+#find { grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: 18px; }
+.rank { padding: 26px 30px 20px !important; }
+.pr { padding: 16px 8px !important; }
+.pr + .pr { border-top: 1px solid rgba(var(--sh), .07); border-radius: 0 !important; }
+.row { padding: 16px 8px !important; }
+.row + .row { border-top: 1px solid rgba(var(--sh), .07); border-radius: 0; }
+.mem { padding: 30px 34px 22px !important; }
+.mine { padding: 30px 14px 22px 30px !important; }
+.bar { padding: 12px 16px 12px 22px !important; }
+.app { gap: 18px !important; }
+.search kbd { display: none; }
+#mine { gap: 18px !important; }
+.chips { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; padding: 0 4px; }
+.chip { border: 1px solid rgba(255,255,255,.9); background: rgba(255,255,255,.5); height: 32px; padding: 0 16px; border-radius: 999px; font-size: 13px; color: var(--ink-2); cursor: pointer; box-shadow: 0 2px 6px -2px rgba(var(--sh), .2); transition: all .18s; }
+.chip:hover { background: rgba(255,255,255,.8); }
+.chip.on { background: var(--accent); color: #fff; border-color: transparent; box-shadow: 0 6px 14px -4px rgba(47,111,237,.6); }
+.chips .sp { flex: 1; } .chips .hint { font-size: 12px; color: var(--ink-3); }
+.rank { padding: 18px 8px 10px 20px; display: flex; flex-direction: column; min-height: 0; }
+.rank .hd { display: flex; justify-content: space-between; align-items: baseline; padding-right: 14px; }
+.rank .hd span { font-size: 12px; color: var(--ink-2); }
+.pr { display: flex; align-items: center; gap: 12px; padding: 10px 8px; border-radius: 14px; transition: background .18s, transform .18s; }
+.pr:hover { background: rgba(255,255,255,.6); }
+.no { width: 24px; text-align: center; font-size: 20px; font-weight: 300; color: var(--ink-3); font-variant-numeric: tabular-nums; flex: none; }
+.pr:nth-child(-n+3) .no { color: var(--accent); font-weight: 400; }
+.pr .t { flex: 1; min-width: 0; } .pr .t b { display: block; font-size: 14px; font-weight: 600; } .pr .t span { font-size: 12px; color: var(--ink-2); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meta { text-align: right; font-size: 12px; color: var(--ink-2); white-space: nowrap; margin-right: 6px; } .meta b { display: block; font-size: 13px; color: var(--ink); font-weight: 500; }
+.get { border: 0; height: 30px; min-width: 72px; padding: 0 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer; background: linear-gradient(180deg, var(--accent-hi), var(--accent)); color: #fff; box-shadow: 0 5px 12px -4px rgba(47,111,237,.65), inset 0 1px 0 rgba(255,255,255,.35); transition: all .2s; }
+.get.done { background: rgba(255,255,255,.7); color: var(--ink-2); box-shadow: inset 0 0 0 1px rgba(var(--sh), .12); }
+.side { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+.sec { padding: 16px 18px; }
+.fav { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+.hot { position: relative; padding: 18px; overflow: hidden; }
+.hot::before { content: ""; position: absolute; right: -34px; bottom: -40px; width: 120px; height: 120px; border-radius: 50%; background: radial-gradient(circle at 32% 30%, #fff, #B7CFFA 50%, #4F86F0); opacity: .9; }
+.hot .tag { position: relative; font-size: 11.5px; color: var(--accent); font-weight: 600; letter-spacing: .3px; }
+.hot h3 { position: relative; margin: 6px 0 4px; font-size: 20px; font-weight: 600; max-width: 190px; }
+.hot p { position: relative; margin: 0 0 14px; font-size: 12.5px; color: var(--ink-2); max-width: 200px; line-height: 1.5; }
+.hot .get { position: relative; }
+.bud { display: flex; flex-direction: column; justify-content: center; flex: 1; }
+.bud .n { font-size: 34px; font-weight: 300; letter-spacing: -1px; } .bud .n small { font-size: 13px; color: var(--ink-3); margin-left: 4px; letter-spacing: 0; }
+.bud p { margin: 4px 0 0; font-size: 12.5px; color: var(--ink-2); line-height: 1.55; }
+.note { width: 1040px; max-width: 100%; margin: 20px auto 0; font-size: 12.5px; line-height: 1.7; color: #3F5170; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="orb o1"></div><div class="orb o2"></div>
+  <div class="app">
+    <header class="glass bar">
+      <span class="mark"><i></i><i></i></span>
+      <div class="tabs" id="tabs"><button class="on" data-v="mine">我的</button><button data-v="find">发现</button></div>
+      <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input placeholder="搜索插件，例如 翻译、OCR、截图" id="q"><kbd>Ctrl K</kbd></label>
+      <div class="state"><span class="dot"></span>运行中</div>
+    </header>
+
+    <!-- 我的：先回答"现在占多少内存、谁占的" -->
+    <section class="view on" id="mine">
+      <div class="glass mem">
+        <div class="hd">
+          <div><div class="eyebrow">Oxelis 当前占用内存</div><div class="big"><span id="total">0</span><small>MB</small></div>
+            <div class="verdict"><span class="dot"></span><b>很轻</b></div></div>
+          <div class="seg" id="range"><button>1 分钟</button><button class="on">2 分钟</button></div>
+        </div>
+        <div class="plotwrap"><svg class="plot" id="plot"></svg><div class="tip" id="tip"></div></div>
+      </div>
+      <div class="glass mine">
+        <div class="hd"><h2>我的插件</h2><span id="cnt">3 个已启用</span></div>
+        <div class="share" id="share"></div>
+        <div class="list" id="mylist"></div>
+        <div class="more" data-go="find"><b>去发现更多插件 →</b></div>
+      </div>
+    </section>
+
+    <!-- 发现：分类 + 热门榜，每个插件标出内存代价 -->
+    <section class="view" id="find">
+      <div class="chips" id="chips">
+        <button class="chip on">热门</button><button class="chip">文字识别</button><button class="chip">翻译</button><button class="chip">界面语言</button>
+      </div>
+      <div class="glass rank">
+        <div class="list" id="rank"></div>
+      </div>
+    </section>
+  </div>
+</div>
+<p class="note">两个视图只回答两件事：<b>我的</b> = 现在占多少内存、是谁占的、开关哪个；<b>发现</b> = 怎么找到新插件、别人最爱用什么，并在安装前就告诉你要付出多少内存。顶栏搜索在两个视图通用。模糊在 tiny-skia 里用缓存的静态背景实现，这里的 backdrop-filter 只是样张写法。</p>
+
+<script>
+(function () {
+  const P = [
+    { id: 'paddle', n: 'PaddleOCR', d: '离线文字识别', mb: 120, c: 'c1', i: 'OCR', u: '4.2 万', r: 4.8, on: true, cat: '文字识别' },
+    { id: 'trans', n: '实时翻译', d: '划词与截图翻译', mb: 38, c: 'c3', i: '译', u: '3.8 万', r: 4.7, on: true, cat: '翻译' },
+    { id: 'mcp', n: 'MCP 服务', d: '让 AI 助手读取屏幕文字', mb: 22, c: 'c2', i: 'MCP', u: '2.1 万', r: 4.6, on: false, cat: 'AI 助手' },
+    { id: 'zht', n: '繁體中文', d: '界面语言包', mb: 1, c: 'c4', i: '繁', u: '1.6 万', r: 4.9, on: true, cat: '界面语言' },
+    { id: 'tess', n: 'Tesseract 备用', d: '轻量识别，体积更小', mb: 45, c: 'c5', i: 'T', u: '1.2 万', r: 4.3, on: false, cat: '文字识别' },
+    { id: 'clip', n: '剪贴板历史', d: '识别结果自动留存', mb: 9, c: 'c2', i: '剪', u: '9 千', r: 4.5, on: false, cat: '效率' }
+  ];
+  const $ = s => document.querySelector(s), NS = 'http://www.w3.org/2000/svg';
+  // tabs
+  function go(v) { document.querySelectorAll('.view').forEach(e => e.classList.toggle('on', e.id === v)); document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === v)); }
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => go(b.dataset.v));
+  document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
+  $('#q').addEventListener('focus', () => go('find'));
+  // lists
+  const loaded = () => P.filter(p => p.on).reduce((s, p) => s + p.mb, 0);
+  function mine() {
+    const on = P.filter(p => p.on), tot = loaded() || 1;
+    $('#cnt').textContent = on.length + ' 个已启用';
+    $('#share').innerHTML = on.map(p => `<i class="${p.c}" style="flex:${p.mb} 1 0;min-width:4px"></i>`).join('');
+    $('#mylist').innerHTML = P.filter(p => p.on || ['mcp'].includes(p.id)).map(p => `<div class="row"><div class="ic ${p.c}">${p.i}</div><div class="t"><b>${p.n}</b><span>${p.d}</span></div><div class="mb">${p.on ? '≈ ' + p.mb + ' MB' : '未启用'}</div><button class="sw ${p.on ? 'on' : ''}" data-id="${p.id}" aria-label="${p.n}"></button></div>`).join('');
+    document.querySelectorAll('#mylist .sw').forEach(s => s.onclick = () => { const p = P.find(x => x.id === s.dataset.id); p.on = !p.on; all(); });
+  }
+  function rank() {
+    const f = $('#chips .on').textContent;
+    const l = P.filter(p => f === '热门' || p.cat === f).sort((a, b) => parseFloat(b.u) * (b.u.includes('万') ? 10 : 1) - parseFloat(a.u) * (a.u.includes('万') ? 10 : 1));
+    $('#rank').innerHTML = l.map((p, i) => `<div class="pr"><div class="no">${i + 1}</div><div class="ic ${p.c}">${p.i}</div><div class="t"><b>${p.n}</b><span>${p.d}</span></div><div class="meta"><b>★ ${p.r}</b>${p.u} 人在用</div><button class="get ${p.on ? 'done' : ''}" data-id="${p.id}">${p.on ? '已安装' : '+' + p.mb + ' MB'}</button></div>`).join('');
+    document.querySelectorAll('.get').forEach(b => b.onclick = () => { const p = P.find(x => x.id === b.dataset.id); p.on = !p.on; all(); });
+  }
+  document.querySelectorAll('#chips .chip').forEach(c => c.onclick = () => { document.querySelectorAll('#chips .chip').forEach(x => x.classList.remove('on')); c.classList.add('on'); rank(); });
+  // chart
+  const W = 600, H = 260, L = 30, R = 6, T = 12, B = 20, MAX = 200, N = 120;
+  const svg = $('#plot'); svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('preserveAspectRatio', 'none');
+  const el = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); svg.appendChild(e); return e; };
+  let data = Array.from({ length: N }, (_, i) => 3.2 + Math.max(0, 48 * Math.exp(-Math.pow((i - 40) / 6, 2)) + 150 * Math.exp(-Math.pow((i - 92) / 8, 2)) + (i > 50 && i < 80 ? 10 : 0)));
+  let span = 120;
+  const Y = v => H - B - (H - B - T) * Math.min(v, MAX) / MAX;
+  const X = (i, n) => L + (W - L - R) * i / (n - 1);
+  const path = p => p.reduce((d, q, i, a) => i ? d + ` C ${(a[i-1][0]+q[0])/2} ${a[i-1][1]}, ${(a[i-1][0]+q[0])/2} ${q[1]}, ${q[0]} ${q[1]}` : `M ${q[0]} ${q[1]}`, '');
+  const defs = el('defs', {}); defs.innerHTML = '<linearGradient id="ar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2F6FED" stop-opacity=".3"/><stop offset="1" stop-color="#2F6FED" stop-opacity="0"/></linearGradient><filter id="gl" x="-5%" y="-30%" width="110%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>';
+  [0, 50, 100, 150, 200].forEach(v => { el('line', { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: v ? 'rgba(90,107,131,.15)' : 'rgba(90,107,131,.4)' }); const t = el('text', { x: 0, y: Y(v) + 4, 'font-size': 11, fill: '#8696AD' }); t.textContent = v; });
+  const area = el('path', { fill: 'url(#ar)' }), glow = el('path', { fill: 'none', stroke: '#2F6FED', 'stroke-width': 5, opacity: .35, filter: 'url(#gl)' }), line = el('path', { fill: 'none', stroke: '#2F6FED', 'stroke-width': 2.2, 'stroke-linecap': 'round' });
+  const halo = el('ellipse', { rx: 10, ry: 10, fill: '#F2A33A', opacity: .25 }), pk = el('ellipse', { rx: 4.5, ry: 4.5, fill: '#fff', stroke: '#F2A33A', 'stroke-width': 2.2 });
+  const cross = el('line', { y1: T, y2: H - B, stroke: '#2F6FED', 'stroke-dasharray': '3 3', opacity: 0 }), cur = el('ellipse', { rx: 4.5, ry: 4.5, fill: '#fff', stroke: '#2F6FED', 'stroke-width': 2, opacity: 0 });
+  const view = () => data.slice(N - span);
+  function draw() {
+    const v = view(), n = v.length, pts = v.map((d, i) => [X(i, n), Y(d)]), d = path(pts);
+    line.setAttribute('d', d); glow.setAttribute('d', d); area.setAttribute('d', d + ` L ${X(n - 1, n)} ${H - B} L ${X(0, n)} ${H - B} Z`);
+    let mi = 0; v.forEach((q, i) => { if (q > v[mi]) mi = i; });
+    [halo, pk].forEach(c => { c.setAttribute('cx', X(mi, n)); c.setAttribute('cy', Y(v[mi])); });
+    const now = v[n - 1]; $('#total').textContent = now.toFixed(1);  }
+  svg.addEventListener('mousemove', e => {
+    const r = svg.getBoundingClientRect(), v = view(), n = v.length, sx = (e.clientX - r.left) * W / r.width;
+    const i = Math.max(0, Math.min(n - 1, Math.round((sx - L) / (W - L - R) * (n - 1)))), px = X(i, n), py = Y(v[i]);
+    cross.setAttribute('x1', px); cross.setAttribute('x2', px); cross.setAttribute('opacity', 1); cur.setAttribute('cx', px); cur.setAttribute('cy', py); cur.setAttribute('opacity', 1);
+    $('#tip').innerHTML = '<b>' + v[i].toFixed(1) + ' MB</b><span>' + (n - 1 - i) + ' 秒前</span>';
+    const h = svg.parentElement.getBoundingClientRect(); $('#tip').style.left = Math.min(px * r.width / W + 12, h.width - 100) + 'px'; $('#tip').style.top = Math.max(0, py * r.height / H - 52) + 'px'; $('#tip').classList.add('show');
+  });
+  svg.addEventListener('mouseleave', () => { cross.setAttribute('opacity', 0); cur.setAttribute('opacity', 0); $('#tip').classList.remove('show'); });
+  document.querySelectorAll('#range button').forEach((b, k) => b.onclick = () => { document.querySelectorAll('#range button').forEach(x => x.classList.remove('on')); b.classList.add('on'); span = [60, 120][k]; draw(); });
+  setInterval(() => { data.shift(); data.push(3.2 + (Math.random() < .04 ? 40 + Math.random() * 80 : Math.max(0, data[data.length - 1] - 3.2 - 3) * .85)); draw(); }, 1000);
+  function all() { mine(); rank(); draw(); }
+  all();
+})();
+</script>
+</body>
+</html>

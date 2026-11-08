@@ -1,6 +1,5 @@
 //! On-demand worker process. It receives the frozen frame captured by the daemon and provides the
-//! selection overlay and editor, text recognition, translation through plugins, the plugin
-//! manager, the pinned-picture host and the command-line modes used by the MCP bridge.
+//! selection overlay and editor, text recognition (the system OCR) and the pinned-picture host.
 
 #[cfg(any(windows, test))]
 mod bmp;
@@ -21,8 +20,6 @@ mod chrome;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod icons;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod mgr;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod raster;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod select;
@@ -33,9 +30,7 @@ mod snap;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toolbar;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod uiext;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod mcp;
+mod ext;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pinreq;
 

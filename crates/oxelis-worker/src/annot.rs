@@ -10,16 +10,18 @@ pub enum Kind {
     /// A shape in the box spanned by two corners; the last number rounds the corners of a rectangle (0..1).
     Shape(ShapeKind, Pt, Pt, f32),
     /// A line from `a` to `b` with 0, 1 (at `b`) or 2 arrow heads.
-    Line { a: Pt, b: Pt, heads: u8 },
+    /// `bend`: how far the middle of the line is pulled off the straight line ((0, 0) is straight).
+    Line { a: Pt, b: Pt, heads: u8, bend: Pt },
     /// A free hand stroke.
     Pen(Vec<Pt>),
     /// A free hand closed shape.
     Freeform(Vec<Pt>),
     /// A translucent marker stroke.
     Marker(Vec<Pt>),
-    /// Text, rendered to a coverage mask when it was typed; `at` is the top-left corner. With `border` a
-/// rectangle (as thick as the annotation's `width`) is drawn round it.
-    Text { at: Pt, mask: Mask, border: bool },
+    /// Text, rendered to a coverage mask when it was typed (`text` is kept so it can be typed again);
+    /// `at` is the top-left corner. With `border` a rectangle (as thick as the annotation's `width`) is
+    /// drawn round it.
+    Text { at: Pt, text: String, mask: Mask, border: bool },
     /// A numbered disc: `at` is its centre, `mask` the digits (drawn white on the disc).
     Number { at: Pt, n: u32, radius: f32, mask: Mask },
     /// The picture under the box, blocked into squares of `block` pixels.
@@ -46,6 +48,10 @@ pub struct Annotation {
 enum Action {
     Add,
     Clear(Vec<Annotation>),
+    /// Item `i` was changed: holds what to put back (undo and redo swap it with the current one).
+    Edit(usize, Annotation),
+    /// Item `i` was deleted: undo puts it back, redo deletes it again.
+    Remove(usize, Annotation),
 }
 
 /// What the user drew, and what he took back.
@@ -70,9 +76,35 @@ impl Document {
         !self.undone.is_empty()
     }
 
-    /// How many numbered discs there are: the next one is this plus one.
+    /// The highest number on a disc (0 without any): the next one is this plus one.
     pub fn numbers(&self) -> u32 {
-        self.items.iter().filter(|a| matches!(a.kind, Kind::Number { .. })).count() as u32
+        self.items.iter().filter_map(|a| if let Kind::Number { n, .. } = a.kind { Some(n) } else { None }).max().unwrap_or(0)
+    }
+
+    /// Replaces item `i` without a step of its own (while it is being dragged); `commit_edit` records it.
+    pub fn set_live(&mut self, i: usize, a: Annotation) {
+        if let Some(slot) = self.items.get_mut(i) {
+            *slot = a;
+        }
+    }
+
+    /// Records that item `i` was changed from `before` (by `set_live`) as one undoable step.
+    pub fn commit_edit(&mut self, i: usize, before: Annotation) {
+        if self.items.get(i).is_some_and(|now| *now != before) {
+            self.done.push(Action::Edit(i, before));
+            self.undone.clear();
+        }
+    }
+
+    /// Deletes item `i`; undo brings it back.
+    pub fn remove(&mut self, i: usize) -> bool {
+        if i >= self.items.len() {
+            return false;
+        }
+        let a = self.items.remove(i);
+        self.done.push(Action::Remove(i, a));
+        self.undone.clear();
+        true
     }
 
     pub fn add(&mut self, a: Annotation) {
@@ -92,21 +124,47 @@ impl Document {
                 self.items = all.clone();
                 self.undone.push((Action::Clear(all), None));
             }
+            Action::Edit(i, other) => {
+                if let Some(slot) = self.items.get_mut(i) {
+                    let now = std::mem::replace(slot, other);
+                    self.undone.push((Action::Edit(i, now), None));
+                }
+            }
+            Action::Remove(i, a) => {
+                let at = i.min(self.items.len());
+                self.items.insert(at, a.clone());
+                self.undone.push((Action::Remove(at, a), None));
+            }
         }
         true
     }
 
     pub fn redo(&mut self) -> bool {
         let Some((action, item)) = self.undone.pop() else { return false };
-        match &action {
+        match action {
             Action::Add => {
                 if let Some(a) = item {
                     self.items.push(a);
                 }
+                self.done.push(Action::Add);
             }
-            Action::Clear(_) => self.items.clear(),
+            Action::Clear(all) => {
+                self.items.clear();
+                self.done.push(Action::Clear(all));
+            }
+            Action::Edit(i, other) => {
+                if let Some(slot) = self.items.get_mut(i) {
+                    let now = std::mem::replace(slot, other);
+                    self.done.push(Action::Edit(i, now));
+                }
+            }
+            Action::Remove(i, a) => {
+                if i < self.items.len() {
+                    self.items.remove(i);
+                }
+                self.done.push(Action::Remove(i, a));
+            }
         }
-        self.done.push(action);
         true
     }
 
@@ -142,22 +200,24 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
             let outline = shapes::outline_with(*kind, local(*p, origin), local(*q, origin), *corner);
             raster::stroke(s, &outline, true, a.width, a.color, dash);
         }
-        Kind::Line { a: p, b: q, heads } => {
+        Kind::Line { a: p, b: q, heads, bend } => {
             let (mut p0, mut q0) = (local(*p, origin), local(*q, origin));
+            // the heads point along the curve where it leaves the ends: towards the control point
+            let ctrl = control(p0, q0, *bend);
             let mut head_polys = Vec::new();
             if *heads >= 1 {
-                if let Some((poly, end)) = shapes::arrow_head(q0, p0, a.width) {
+                if let Some((poly, end)) = shapes::arrow_head(q0, ctrl, a.width) {
                     head_polys.push(poly);
                     q0 = end;
                 }
             }
             if *heads >= 2 {
-                if let Some((poly, end)) = shapes::arrow_head(p0, q0, a.width) {
+                if let Some((poly, end)) = shapes::arrow_head(p0, ctrl, a.width) {
                     head_polys.push(poly);
                     p0 = end;
                 }
             }
-            raster::stroke(s, &[p0, q0], false, a.width, a.color, dash);
+            raster::stroke(s, &curve(p0, q0, *bend), false, a.width, a.color, dash);
             for poly in head_polys {
                 raster::fill(s, &poly, a.color);
                 raster::stroke(s, &poly, true, 1.0, a.color, None); // a hair of outline: no gap at the edge
@@ -166,7 +226,7 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
         Kind::Pen(pts) => raster::stroke(s, &shift(pts, origin), false, a.width, a.color, dash),
         Kind::Freeform(pts) => raster::stroke(s, &shift(pts, origin), true, a.width, a.color, dash),
         Kind::Marker(pts) => raster::stroke_alpha(s, &shift(pts, origin), false, a.width, a.color, None, 0.4),
-        Kind::Text { at, mask, border } => {
+        Kind::Text { at, mask, border, .. } => {
             let p = local(*at, origin);
             raster::blend_mask(s, p.0.round() as i32, p.1.round() as i32, mask, a.color);
             if *border {
@@ -188,6 +248,27 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
         Kind::Magnifier { at, radius, zoom } => raster::magnify(s, local(*at, origin), *radius, *zoom),
         Kind::Erase(_) => {} // needs the picture underneath: see `render`
     }
+}
+
+/// The control point of the quadratic curve from `p` to `q` whose middle is `bend` off the chord.
+fn control(p: Pt, q: Pt, bend: Pt) -> Pt {
+    ((p.0 + q.0) / 2.0 + 2.0 * bend.0, (p.1 + q.1) / 2.0 + 2.0 * bend.1)
+}
+
+/// The points of a line from `p` to `q`: two when straight, a smooth curve when bent.
+pub fn curve(p: Pt, q: Pt, bend: Pt) -> Vec<Pt> {
+    if bend == (0.0, 0.0) {
+        return vec![p, q];
+    }
+    let c = control(p, q, bend);
+    (0..=32)
+        .map(|i| {
+            let t = i as f32 / 32.0;
+            let (u, w) = ((1.0 - t) * (1.0 - t), t * t);
+            let m = 2.0 * t * (1.0 - t);
+            (u * p.0 + m * c.0 + w * q.0, u * p.1 + m * c.1 + w * q.1)
+        })
+        .collect()
 }
 
 /// Draws all annotations, in the order they were made, then `extra` (the stroke being drawn). An eraser stroke gives back the original
@@ -252,11 +333,192 @@ fn erase(s: &mut Surface, base: &[u8], pts: &[Pt], diameter: f32, origin: (i32, 
 pub fn bbox(a: &Annotation) -> (f32, f32, f32, f32) {
     let pts = |v: &[Pt]| v.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)));
     match &a.kind {
-        Kind::Shape(_, p, q, _) | Kind::Mosaic { a: p, b: q, .. } | Kind::Focus { a: p, b: q } | Kind::Line { a: p, b: q, .. } => shapes::bounds(*p, *q),
+        Kind::Shape(_, p, q, _) | Kind::Mosaic { a: p, b: q, .. } | Kind::Focus { a: p, b: q } => shapes::bounds(*p, *q),
+        Kind::Line { a: p, b: q, bend, .. } => pts(&curve(*p, *q, *bend)),
         Kind::Pen(v) | Kind::Freeform(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
         Kind::Text { at, mask, .. } => (at.0 - 3.0, at.1 - 1.0, at.0 + mask.w as f32 + 3.0, at.1 + mask.h as f32 + 1.0),
         Kind::Number { at, radius, .. } | Kind::Magnifier { at, radius, .. } => (at.0 - radius, at.1 - radius, at.0 + radius, at.1 + radius),
     }
+}
+
+/// A handle on a selected annotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grip {
+    /// A side or a corner of the box: -1 the left/top side, 1 the right/bottom side, 0 neither.
+    Edge(i8, i8),
+    /// An end of a line (false: where it starts).
+    End(bool),
+    /// The dot that rounds the corners of a rectangle.
+    Radius,
+    /// The dot in the middle of a line that bends it.
+    Bend,
+    /// The handle on a lens that changes its size.
+    Lens,
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+fn seg_dist(p: Pt, a: Pt, b: Pt) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 < 1e-6 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
+    ((p.0 - (a.0 + t * dx)).powi(2) + (p.1 - (a.1 + t * dy)).powi(2)).sqrt()
+}
+
+fn poly_dist(p: Pt, pts: &[Pt], closed: bool) -> f32 {
+    if pts.len() == 1 {
+        return ((p.0 - pts[0].0).powi(2) + (p.1 - pts[0].1).powi(2)).sqrt();
+    }
+    let mut best = f32::MAX;
+    for w in pts.windows(2) {
+        best = best.min(seg_dist(p, w[0], w[1]));
+    }
+    if closed && pts.len() > 2 {
+        best = best.min(seg_dist(p, pts[pts.len() - 1], pts[0]));
+    }
+    best
+}
+
+fn inside_box(p: Pt, b: (f32, f32, f32, f32), pad: f32) -> bool {
+    p.0 >= b.0 - pad && p.0 <= b.2 + pad && p.1 >= b.1 - pad && p.1 <= b.3 + pad
+}
+
+/// Is `p` on the annotation (within `tol` pixels)? Outlines and strokes count where they are drawn,
+/// boxes of text and mosaics, discs and lenses count all over; the eraser is never hit.
+pub fn hit(a: &Annotation, p: Pt, tol: f32) -> bool {
+    let reach = tol + a.width.max(1.0) / 2.0;
+    match &a.kind {
+        Kind::Shape(kind, q, r, corner) => poly_dist(p, &shapes::outline_with(*kind, *q, *r, *corner), true) <= reach,
+        Kind::Line { a: q, b: r, bend, .. } => poly_dist(p, &curve(*q, *r, *bend), false) <= reach,
+        Kind::Pen(v) | Kind::Marker(v) => poly_dist(p, v, false) <= reach,
+        Kind::Freeform(v) => poly_dist(p, v, true) <= reach,
+        Kind::Text { .. } | Kind::Mosaic { .. } => inside_box(p, bbox(a), 2.0),
+        Kind::Number { at, radius, .. } | Kind::Magnifier { at, radius, .. } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= radius + tol / 2.0,
+        Kind::Focus { a: q, b: r } => {
+            let (l, t, rt, b) = shapes::bounds(*q, *r);
+            poly_dist(p, &[(l, t), (rt, t), (rt, b), (l, b)], true) <= tol
+        }
+        Kind::Erase(_) => false,
+    }
+}
+
+/// Moves the annotation by (`dx`, `dy`).
+pub fn translate(a: &mut Annotation, dx: f32, dy: f32) {
+    map_points(a, &|p| (p.0 + dx, p.1 + dy));
+}
+
+fn map_points(a: &mut Annotation, f: &dyn Fn(Pt) -> Pt) {
+    match &mut a.kind {
+        Kind::Shape(_, p, q, _) | Kind::Mosaic { a: p, b: q, .. } | Kind::Focus { a: p, b: q } | Kind::Line { a: p, b: q, .. } => {
+            *p = f(*p);
+            *q = f(*q);
+        }
+        Kind::Pen(v) | Kind::Freeform(v) | Kind::Marker(v) | Kind::Erase(v) => v.iter_mut().for_each(|p| *p = f(*p)),
+        Kind::Text { at, .. } | Kind::Number { at, .. } | Kind::Magnifier { at, .. } => *at = f(*at),
+    }
+}
+
+/// Can the box of this annotation be dragged to another size? Text and numbers get their size from
+/// the options, lines and lenses have handles of their own, the eraser is not edited.
+pub fn resizable(a: &Annotation) -> bool {
+    !matches!(a.kind, Kind::Text { .. } | Kind::Number { .. } | Kind::Erase(_) | Kind::Line { .. } | Kind::Magnifier { .. })
+}
+
+/// Where the dot that rounds the corners sits: this far inside the corner, plus the radius. A
+/// rectangle shorter than `RADIUS_MIN_SIDE` has no room for it.
+const RADIUS_DOT_INSET: f32 = 16.0;
+const RADIUS_MIN_SIDE: f32 = 56.0;
+
+/// The handles of a selected annotation and where they are.
+pub fn grips(a: &Annotation) -> Vec<(Grip, Pt)> {
+    let (l, t, r, b) = bbox(a);
+    let (cx, cy) = ((l + r) / 2.0, (t + b) / 2.0);
+    let mut v = Vec::new();
+    match &a.kind {
+        Kind::Line { a: p, b: q, bend, .. } => {
+            v.push((Grip::End(false), *p));
+            v.push((Grip::End(true), *q));
+            v.push((Grip::Bend, ((p.0 + q.0) / 2.0 + bend.0, (p.1 + q.1) / 2.0 + bend.1)));
+        }
+        Kind::Magnifier { at, radius, .. } => v.push((Grip::Lens, (at.0 + radius, at.1))),
+        _ if resizable(a) => {
+            for (sx, sy) in [(-1, -1), (1, -1), (1, 1), (-1, 1), (0, -1), (1, 0), (0, 1), (-1, 0)] {
+                let x = match sx {
+                    -1 => l,
+                    1 => r,
+                    _ => cx,
+                };
+                let y = match sy {
+                    -1 => t,
+                    1 => b,
+                    _ => cy,
+                };
+                v.push((Grip::Edge(sx, sy), (x, y)));
+            }
+            if let Kind::Shape(ShapeKind::Rect, _, _, corner) = &a.kind {
+                if (r - l).min(b - t) >= RADIUS_MIN_SIDE {
+                    let rad = (r - l).min(b - t) / 2.0 * corner;
+                    v.push((Grip::Radius, (l + RADIUS_DOT_INSET + rad, t + RADIUS_DOT_INSET + rad)));
+                }
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+/// What `before` becomes when `grip` is dragged to `to`.
+pub fn drag_grip(before: &Annotation, grip: Grip, to: Pt) -> Annotation {
+    let mut a = before.clone();
+    match grip {
+        Grip::End(second) => {
+            if let Kind::Line { a: p, b: q, .. } = &mut a.kind {
+                if second {
+                    *q = to;
+                } else {
+                    *p = to;
+                }
+            }
+        }
+        Grip::Bend => {
+            if let Kind::Line { a: p, b: q, bend, .. } = &mut a.kind {
+                let b = (to.0 - (p.0 + q.0) / 2.0, to.1 - (p.1 + q.1) / 2.0);
+                *bend = if b.0.abs() < 4.0 && b.1.abs() < 4.0 { (0.0, 0.0) } else { b }; // near the chord: straight again
+            }
+        }
+        Grip::Lens => {
+            if let Kind::Magnifier { at, radius, .. } = &mut a.kind {
+                *radius = ((to.0 - at.0).powi(2) + (to.1 - at.1).powi(2)).sqrt().max(20.0);
+            }
+        }
+        Grip::Radius => {
+            let (l, t, r, b) = bbox(before);
+            let rmax = ((r - l).min(b - t) / 2.0).max(1.0);
+            let rad = (((to.0 - l) + (to.1 - t)) / 2.0 - RADIUS_DOT_INSET).clamp(0.0, rmax);
+            let c = (rad / rmax * 100.0).round() / 100.0;
+            if let Kind::Shape(_, _, _, corner) = &mut a.kind {
+                *corner = if c < 0.03 { 0.0 } else { c };
+            }
+        }
+        Grip::Edge(sx, sy) => {
+            let (l, t, r, b) = bbox(before);
+            let min = 4.0;
+            let (mut nl, mut nt, mut nr, mut nb) = (l, t, r, b);
+            match sx {
+                -1 => nl = to.0.min(r - min),
+                1 => nr = to.0.max(l + min),
+                _ => {}
+            }
+            match sy {
+                -1 => nt = to.1.min(b - min),
+                1 => nb = to.1.max(t + min),
+                _ => {}
+            }
+            let sw = if r - l > 1e-3 { (nr - nl) / (r - l) } else { 1.0 };
+            let sh = if b - t > 1e-3 { (nb - nt) / (b - t) } else { 1.0 };
+            map_points(&mut a, &|p| (nl + (p.0 - l) * sw, nt + (p.1 - t) * sh));
+        }
+    }
+    a
 }
 
 #[cfg(test)]
@@ -268,11 +530,98 @@ mod tests {
     }
 
     fn line(a: Pt, b: Pt) -> Annotation {
-        Annotation { kind: Kind::Line { a, b, heads: 0 }, color: 0, width: 2.0, dashed: false }
+        Annotation { kind: Kind::Line { a, b, heads: 0, bend: (0.0, 0.0) }, color: 0, width: 2.0, dashed: false }
     }
 
     fn colors(d: &Document) -> Vec<Rgb> {
         d.items().iter().map(|a| a.color).collect()
+    }
+
+    #[test]
+    fn items_can_be_changed_and_deleted_with_a_step_each() {
+        let mut d = Document::default();
+        d.add(rect(1));
+        d.add(rect(2));
+        // changing item 0 is one undoable step, redo repeats it
+        let before = d.items()[0].clone();
+        let mut after = before.clone();
+        after.color = 9;
+        d.set_live(0, after);
+        d.commit_edit(0, before);
+        assert_eq!(colors(&d), vec![9, 2]);
+        assert!(d.undo());
+        assert_eq!(colors(&d), vec![1, 2]);
+        assert!(d.redo());
+        assert_eq!(colors(&d), vec![9, 2]);
+        // deleting the first: undo puts it back where it was
+        assert!(d.remove(0));
+        assert_eq!(colors(&d), vec![2]);
+        assert!(d.undo());
+        assert_eq!(colors(&d), vec![9, 2]);
+        assert!(d.redo());
+        assert_eq!(colors(&d), vec![2]);
+        // nothing changed: no step
+        let same = d.items()[0].clone();
+        let steps = d.done.len();
+        d.commit_edit(0, same);
+        assert_eq!(d.done.len(), steps);
+    }
+
+    #[test]
+    fn a_rectangle_is_hit_on_its_outline_not_inside() {
+        let r = rect(0); // (10,10)-(30,30), 2 px wide
+        assert!(hit(&r, (20.0, 10.0), 4.0));
+        assert!(hit(&r, (13.0, 10.0), 4.0));
+        assert!(!hit(&r, (20.0, 20.0), 4.0));
+        assert!(!hit(&r, (60.0, 60.0), 4.0));
+        assert!(hit(&line((0.0, 0.0), (100.0, 0.0)), (50.0, 3.0), 4.0));
+    }
+
+    #[test]
+    fn a_dragged_edge_scales_the_shape_and_the_dot_rounds_the_corners() {
+        let big = Annotation { kind: Kind::Shape(ShapeKind::Rect, (0.0, 0.0), (100.0, 80.0), 0.0), color: 0, width: 2.0, dashed: false };
+        let wider = drag_grip(&big, Grip::Edge(1, 0), (150.0, 40.0));
+        assert_eq!(bbox(&wider), (0.0, 0.0, 150.0, 80.0));
+        let moved = drag_grip(&big, Grip::Edge(-1, -1), (10.0, 20.0));
+        assert_eq!(bbox(&moved), (10.0, 20.0, 100.0, 80.0));
+        // the dot sits inside the top-left corner and follows the corner radius
+        let dot = |a: &Annotation| grips(a).into_iter().find(|g| g.0 == Grip::Radius).unwrap().1;
+        assert_eq!(dot(&big), (16.0, 16.0));
+        let round = drag_grip(&big, Grip::Radius, (16.0 + 20.0, 16.0 + 20.0));
+        let Kind::Shape(_, _, _, c) = round.kind else { panic!() };
+        assert!((c - 0.5).abs() < 0.02, "20 of 40 px: {c}");
+        // dragged back to the corner it is square again
+        let Kind::Shape(_, _, _, c) = drag_grip(&round, Grip::Radius, (0.0, 0.0)).kind else { panic!() };
+        assert_eq!(c, 0.0);
+        // a small rectangle has no dot
+        assert!(grips(&rect(0)).iter().all(|g| g.0 != Grip::Radius));
+    }
+
+    #[test]
+    fn a_line_bends_by_its_middle_dot_and_straightens_near_the_chord() {
+        let l = line((0.0, 0.0), (100.0, 0.0));
+        let bent = drag_grip(&l, Grip::Bend, (50.0, 30.0));
+        let Kind::Line { bend, .. } = bent.kind else { panic!() };
+        assert_eq!(bend, (0.0, 30.0));
+        // the curve passes through the dot and the box grows to hold it
+        let mid = curve((0.0, 0.0), (100.0, 0.0), bend)[16];
+        assert!((mid.0 - 50.0).abs() < 0.01 && (mid.1 - 30.0).abs() < 0.01, "{mid:?}");
+        assert!(bbox(&bent).3 >= 29.9);
+        assert!(hit(&bent, (50.0, 30.0), 4.0) && !hit(&bent, (50.0, 0.0), 4.0));
+        assert!(grips(&bent).iter().any(|g| g.0 == Grip::Bend && g.1 == (50.0, 30.0)));
+        let Kind::Line { bend, .. } = drag_grip(&bent, Grip::Bend, (50.0, 2.0)).kind else { panic!() };
+        assert_eq!(bend, (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_line_is_changed_by_its_ends_and_text_only_moves() {
+        let l = line((0.0, 0.0), (50.0, 0.0));
+        let l2 = drag_grip(&l, Grip::End(true), (50.0, 30.0));
+        assert!(matches!(l2.kind, Kind::Line { b: (50.0, 30.0), a: (0.0, 0.0), .. }));
+        let mut t = Annotation { kind: Kind::Text { at: (5.0, 5.0), text: "x".into(), mask: Mask { w: 4, h: 4, cov: vec![0; 16] }, border: false }, color: 0, width: 1.0, dashed: false };
+        assert!(grips(&t).is_empty());
+        translate(&mut t, 10.0, 20.0);
+        assert!(matches!(t.kind, Kind::Text { at: (15.0, 25.0), .. }));
     }
 
     #[test]
@@ -316,8 +665,8 @@ mod tests {
 
     #[test]
     fn an_arrow_has_a_head_at_its_tip_and_two_heads_when_asked() {
-        let one = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 1 }, color: 0, width: 3.0, dashed: false };
-        let two = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 2 }, color: 0, width: 3.0, dashed: false };
+        let one = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 1, bend: (0.0, 0.0) }, color: 0, width: 3.0, dashed: false };
+        let two = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 2, bend: (0.0, 0.0) }, color: 0, width: 3.0, dashed: false };
         let ink = |a: &Annotation, x: i32, y: i32| {
             let mut buf = vec![255u8; 80 * 40 * 4];
             draw(&mut Surface { data: &mut buf, w: 80, h: 40 }, a, (0, 0));
@@ -425,8 +774,8 @@ mod tests {
     fn text_has_no_border_unless_asked_for() {
         let mask = Mask { w: 20, h: 10, cov: vec![0; 200] }; // nothing to draw: only a border could change a pixel
         let at = (20.0, 12.0);
-        let plain = Annotation { kind: Kind::Text { at, mask: mask.clone(), border: false }, color: 0, width: 2.0, dashed: false };
-        let boxed = Annotation { kind: Kind::Text { at, mask, border: true }, color: 0, width: 2.0, dashed: false };
+        let plain = Annotation { kind: Kind::Text { at, text: String::new(), mask: mask.clone(), border: false }, color: 0, width: 2.0, dashed: false };
+        let boxed = Annotation { kind: Kind::Text { at, text: String::new(), mask, border: true }, color: 0, width: 2.0, dashed: false };
         assert!(rendered(&[plain]).chunks(4).all(|p| p[0] == 255), "no border: the picture is untouched");
         let buf = rendered(&[boxed]);
         assert!(px(&buf, 100, 20, 11) < 100 || px(&buf, 100, 19, 11) < 100, "the left edge of the border");

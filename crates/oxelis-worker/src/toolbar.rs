@@ -1,5 +1,5 @@
 //! The toolbar under the selection (docs/design.md 31.3): five groups of icon buttons. The items
-//! are data, so that core and plugins register theirs the same way; only the placement and the hit
+//! are data; only the placement and the hit
 //! test are code, and they are tested without a screen.
 
 use crate::select::Rect;
@@ -15,7 +15,7 @@ pub struct Item {
     pub group: usize,
     /// False: drawn grey and does nothing yet.
     pub enabled: bool,
-    /// The one highlighted button (the translate button is purple).
+    /// The one highlighted button (the recognize button is purple).
     pub primary: bool,
 }
 
@@ -23,8 +23,38 @@ const fn item(id: &'static str, tip: &'static str, glyph: &'static str, group: u
     Item { id, tip, glyph, group, enabled, primary }
 }
 
-/// The built-in buttons, in the order of the five groups: draw, history, local and colour, recognize, output.
+/// Marks where the plugin buttons go in `items`.
+const PLUGINS_HERE: Item = item("ext:", "", "", 3, false, false);
+
+/// One button per installed plugin. The strings live as long as the process: the worker is short-lived
+/// and there are few plugins.
+fn plugin_items() -> Vec<Item> {
+    crate::ext::installed()
+        .iter()
+        .map(|p| {
+            let id: &'static str = Box::leak(format!("ext:{}", p.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).into_boxed_str());
+            let tip: &'static str = Box::leak(p.name.clone().into_boxed_str());
+            let glyph: &'static str = Box::leak(p.name.chars().next().map(String::from).unwrap_or_else(|| "+".into()).into_boxed_str());
+            item(id, tip, glyph, 3, true, false)
+        })
+        .collect()
+}
+
+/// The buttons, in the order of the five groups: draw, history, local and colour, recognize (and
+/// plugins), output.
 pub fn items() -> Vec<Item> {
+    let mut all = Vec::new();
+    for it in base_items() {
+        if it == PLUGINS_HERE {
+            all.extend(plugin_items());
+        } else {
+            all.push(it);
+        }
+    }
+    all
+}
+
+fn base_items() -> Vec<Item> {
     vec![
         item("shape", "tb.shape", "□", 0, true, false),
         item("text", "tb.text", "T", 0, true, false),
@@ -38,8 +68,9 @@ pub fn items() -> Vec<Item> {
         item("clear", "tb.clear", "⌧", 1, true, false),
         item("local", "tb.local", "▦", 2, true, false),
         item("pick", "tb.pick", "⌖", 2, true, false),
-        item("translate", "tb.translate", "tb.glyph.translate", 3, true, true),
-        item("ocr", "tb.ocr", "tb.glyph.ocr", 3, true, false),
+        item("ocr", "tb.ocr", "tb.glyph.ocr", 3, true, true),
+        // installed plugins (src/ext.rs) sit beside the recognize button; the core ships none
+        PLUGINS_HERE,
         item("help", "tb.help", "?", 4, true, false),
         item("pin", "tb.pin", "tb.glyph.pin", 4, true, false),
         item("copy", "tb.copy", "⧉", 4, true, false),
@@ -51,7 +82,6 @@ pub fn items() -> Vec<Item> {
 /// The buttons of the second row for the tool that is active (docs/design.md 31.4). Shapes and
 /// lines first, then the three cells every drawing tool shares: solid or dashed, colour, width.
 pub fn options(tool: &str, sub: &str) -> Vec<Item> {
-    let rect_selected = sub == "rect";
     let mut v = Vec::new();
     match tool {
         "shape" => {
@@ -60,10 +90,6 @@ pub fn options(tool: &str, sub: &str) -> Vec<Item> {
             v.push(item("shape:triangle", "opt.triangle", "△", 0, true, false));
             v.push(item("shape:star", "opt.star", "☆", 0, true, false));
             v.push(item("shape:free", "opt.free", "〰", 0, true, false));
-            if rect_selected {
-                // the rounded square is the square with a corner: a slider, not another shape
-                v.push(item("corner", "opt.corner", "", 1, true, false));
-            }
         }
         "line" => {
             v.push(item("line:plain", "opt.line_plain", "╱", 0, true, false));
@@ -149,18 +175,13 @@ pub fn layout(items: &[Item]) -> (Vec<Rect>, i32, i32) {
 /// Where the bar goes: under the selection, left edges aligned; above it when there is no room
 /// below; inside the selection's bottom when there is none above either. Always inside the frame.
 pub fn place(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32) -> (i32, i32) {
-    place_with(sel, bar_w, bar_h, width, height, false)
-}
-
-/// `place`, with the choice of trying above the selection first (a plugin's layout preference).
-pub fn place_with(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32, above_first: bool) -> (i32, i32) {
     let margin = 10;
     let fits_below = sel.bottom() + margin + bar_h <= height;
     let fits_above = sel.y - margin - bar_h >= 0;
-    let y = if fits_below && !(above_first && fits_above) {
-        sel.bottom() + margin
-    } else if fits_above {
+    let y = if fits_above && (crate::chrome::bar_above() || !fits_below) {
         sel.y - margin - bar_h
+    } else if fits_below {
+        sel.bottom() + margin
     } else {
         (sel.bottom() - bar_h - margin).max(0)
     };
@@ -220,7 +241,7 @@ mod tests {
         assert!(groups.windows(2).all(|w| w[0] <= w[1]), "{groups:?}");
         assert_eq!(*groups.last().unwrap(), 4);
         assert_eq!(it.iter().filter(|i| i.primary).count(), 1);
-        assert!(it.iter().find(|i| i.primary).unwrap().id == "translate");
+        assert!(it.iter().find(|i| i.primary).unwrap().id == "ocr");
         let mut ids: Vec<&str> = it.iter().map(|i| i.id).collect();
         ids.sort();
         ids.dedup();
@@ -252,11 +273,6 @@ mod tests {
         // near the right edge the bar moves left to stay in the frame
         let right = place(Rect { x: 1800, y: 100, w: 100, h: 100 }, bw, bh, 1920, 1080);
         assert_eq!(right.0, 1920 - bw);
-        // a plugin may prefer the bar above; it still falls back below when there is no room above
-        let sel = Rect { x: 100, y: 300, w: 200, h: 100 };
-        assert_eq!(place_with(sel, bw, bh, 1920, 1080, true), (100, 300 - 10 - bh));
-        assert_eq!(place_with(sel, bw, bh, 1920, 1080, false), (100, 410));
-        assert_eq!(place_with(Rect { x: 100, y: 5, w: 200, h: 100 }, bw, bh, 1920, 1080, true), (100, 115));
     }
 
     #[test]
@@ -265,18 +281,17 @@ mod tests {
             let ids: Vec<&str> = options(tool, "rect").iter().map(|i| i.id).collect();
             assert_eq!(&ids[ids.len() - 3..], ["dash", "color", "width"], "{tool}");
         }
-        // one rectangle (with a corner slider when it is the one selected), no separate rounded square
-        assert_eq!(options("shape", "rect").len(), 5 + 1 + 3);
+        // one rectangle: its corners are rounded by the handle on it, no separate rounded square
+        assert_eq!(options("shape", "rect").len(), 5 + 3);
         assert_eq!(options("shape", "").len(), 5 + 3);
         assert!(!options("shape", "rect").iter().any(|i| i.id == "shape:round"));
-        assert!(options("shape", "rect").iter().any(|i| i.id == "corner"));
-        assert!(!options("shape", "").iter().any(|i| i.id == "corner"));
+        assert!(!options("shape", "rect").iter().any(|i| i.id == "corner"));
         assert_eq!(options("line", "").len(), 6);
         assert_eq!(options("pen", "").len(), 3);
         let mut ids: Vec<&str> = options("shape", "rect").iter().map(|i| i.id).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 9);
+        assert_eq!(ids.len(), 8);
     }
 
     #[test]

@@ -88,82 +88,6 @@ pub fn show_icons(line: &str, show: bool) -> String {
     }
 }
 
-fn is_marker(text: &str) -> bool {
-    // bullets, dashes and list numbers are text, not pictures
-    text.chars().all(|c| matches!(c, '•' | '·' | '-' | '*' | '–' | '—' | '>' | '<' | '›' | '»' | '‹' | '«' | '.' | ')' | '(') || c.is_ascii_digit())
-}
-
-/// Turns boxes that are pictures rather than text into the `ICON` placeholder (whole-line boxes
-/// only, see `LayoutMode::Lines`):
-///  - a one or two character box standing left of a label on the same row, roughly square; a
-///    letter or CJK character only counts if another such box sits in the same column (a menu
-///    icon column), because on its own it may well be a real one-letter word;
-///  - a one or two character box of symbols or noise far right of a label (the arrow of a submenu
-///    that the recognizer read as `.M`).
-pub fn mark_icons(words: &mut [Word]) {
-    let typ = typical_height(words);
-    if typ <= 0.0 {
-        return;
-    }
-    let tiny = |w: &Word| {
-        let t = w.text.trim();
-        let n = t.chars().count();
-        (1..=2).contains(&n) && w.w <= 3.5 * w.h.max(typ * 0.6) && !is_marker(t)
-    };
-    let is_label = |w: &Word| cells(w.text.trim()) >= 3 && w.h >= 0.6 * typ;
-    let same_row = |a: &Word, b: &Word| (center(a) - center(b)).abs() <= 0.5 * typ;
-    // an arrow is often boxed half a line off its row; it still belongs to the nearest label
-    let near_row = |a: &Word, b: &Word| (center(a) - center(b)).abs() <= 0.95 * typ;
-
-    // (index, needs a partner in its column)
-    let mut left: Vec<(usize, bool)> = Vec::new();
-    let mut right: Vec<(usize, f32)> = Vec::new();
-    for (i, w) in words.iter().enumerate() {
-        if !tiny(w) {
-            continue;
-        }
-        let t = w.text.trim();
-        let after = words.iter().enumerate().any(|(j, l)| {
-            j != i && is_label(l) && same_row(w, l) && l.x >= w.x + w.w - 0.2 * typ && l.x - (w.x + w.w) <= 3.0 * typ
-        });
-        if after {
-            // a label right beside it decides: this is the icon of that label, whatever stands to its left
-            if w.w <= 1.8 * w.h.max(typ * 0.6) {
-                let plain = t.chars().all(|c| c.is_ascii_alphanumeric()) || t.chars().any(|c| (c as u32) >= 0x2E80);
-                left.push((i, plain));
-            }
-            continue;
-        }
-        let before = words
-            .iter()
-            .enumerate()
-            .filter(|(j, l)| *j != i && is_label(l) && near_row(w, l) && l.x + l.w <= w.x + 0.2 * typ && w.x - (l.x + l.w) >= 1.5 * typ)
-            .min_by(|a, b| (center(a.1) - center(w)).abs().total_cmp(&(center(b.1) - center(w)).abs()))
-            .map(|(_, l)| center(l));
-        if let Some(row_center) = before {
-            // only noise or symbols count as a picture there
-            if t.chars().any(|c| !c.is_alphanumeric()) {
-                right.push((i, row_center));
-            }
-            continue;
-        }
-    }
-    for (i, row_center) in right {
-        words[i].y = row_center - words[i].h / 2.0; // join the row of its label
-        words[i].text = ICON.to_string();
-    }
-    let mut icons: Vec<usize> = Vec::new();
-    for &(i, needs_partner) in &left {
-        let partner = left.iter().any(|&(j, _)| j != i && (words[j].x - words[i].x).abs() <= 0.6 * typ && (center(&words[j]) - center(&words[i])).abs() > 0.5 * typ);
-        if !needs_partner || partner {
-            icons.push(i);
-        }
-    }
-    for i in icons {
-        words[i].text = ICON.to_string();
-    }
-}
-
 pub fn cells(s: &str) -> usize {
     s.chars().map(|c| if is_cjk(c) { 2 } else { 1 }).sum()
 }
@@ -414,6 +338,7 @@ pub type Mark = (usize, usize, f32);
 pub const DOUBTFUL: f32 = 0.93;
 
 /// Rebuilds the text with the original indentation, column gaps and block separation.
+#[cfg(test)]
 pub fn layout(words: &[Word], mode: LayoutMode) -> Vec<String> {
     layout_marked(words, mode).0
 }
@@ -529,15 +454,39 @@ fn overlaps(a: &Word, b: &Word) -> bool {
 /// engine already read: where English is really there, a stray "毛" from the Chinese engine must
 /// not replace "4.6%". Latin words from the Chinese engine are ignored.
 pub fn merge_languages(en: Vec<Word>, zh: Vec<Word>) -> Vec<Word> {
-    let mut out: Vec<Word> = en.into_iter().filter(|w| !w.text.chars().any(is_cjk)).collect();
-    let latin = out.len();
-    let extra: Vec<Word> = zh
-        .into_iter()
-        .filter(|w| w.text.chars().any(is_cjk))
-        .filter(|w| !out[..latin].iter().any(|e| overlaps(e, w)))
-        .collect();
-    out.extend(extra);
+    let en: Vec<Word> = en.into_iter().filter(|w| !w.text.chars().any(is_cjk)).collect();
+    let cjk: Vec<Word> = zh.into_iter().filter(|w| w.text.chars().any(is_cjk)).collect();
+    // Chinese glyphs read by the English engine come out as short strings of mixed letters and
+    // symbols ("519b:", "L-hs", "?fijG"): where the Chinese engine read CJK on the same spot, it wins
+    let mut taken = vec![false; en.len()];
+    let mut out_zh: Vec<Word> = Vec::new();
+    for z in cjk {
+        let on: Vec<usize> = (0..en.len()).filter(|&i| overlaps(&en[i], &z)).collect();
+        if on.is_empty() {
+            out_zh.push(z);
+        } else if on.iter().all(|&i| garbled(&en[i].text)) {
+            on.iter().for_each(|&i| taken[i] = true);
+            out_zh.push(z);
+        }
+    }
+    let mut out: Vec<Word> = en.into_iter().zip(taken).filter(|(_, t)| !t).map(|(w, _)| w).collect();
+    out.extend(out_zh);
     out
+}
+
+/// A short word that is no word: letters mixed with digits or symbols, or capitals inside lower case.
+/// Plain numbers ("4.6%") and ordinary words are not.
+fn garbled(t: &str) -> bool {
+    let n = t.chars().count();
+    if n > 8 || !t.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    let body = t.trim_matches(|c: char| !c.is_alphanumeric());
+    let odd_inside = body.chars().any(|c| !c.is_alphanumeric());
+    let digit_and_letter = t.chars().any(|c| c.is_ascii_digit()) && t.chars().any(|c| c.is_alphabetic());
+    let bumpy = body.chars().zip(body.chars().skip(1)).any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    let outer_symbols = t.chars().count() - body.chars().count() > 1 || t.starts_with(|c: char| !c.is_alphanumeric() && c != '(' && c != '"');
+    odd_inside || digit_and_letter || bumpy || outer_symbols
 }
 
 /// Box-averages a BGRA image down by an integer factor (engines cap the image size).
@@ -563,6 +512,35 @@ pub fn downscale(bgra: &[u8], w: usize, h: usize, factor: usize) -> (Vec<u8>, us
             let o = (y * nw + x) * 4;
             for c in 0..4 {
                 out[o + c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    (out, nw, nh)
+}
+
+/// Bilinear enlargement by an integer factor. Small text (code in an editor, a tooltip) is below
+/// what the engine can read; at two or three times the size its strokes are wide enough.
+pub fn upscale(bgra: &[u8], w: usize, h: usize, factor: usize) -> (Vec<u8>, usize, usize) {
+    if factor <= 1 || w == 0 || h == 0 {
+        return (bgra.to_vec(), w, h);
+    }
+    let (nw, nh) = (w * factor, h * factor);
+    let mut out = vec![0u8; nw * nh * 4];
+    let f = factor as f32;
+    for y in 0..nh {
+        let sy = ((y as f32 + 0.5) / f - 0.5).clamp(0.0, (h - 1) as f32);
+        let (y0, fy) = (sy as usize, sy.fract());
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..nw {
+            let sx = ((x as f32 + 0.5) / f - 0.5).clamp(0.0, (w - 1) as f32);
+            let (x0, fx) = (sx as usize, sx.fract());
+            let x1 = (x0 + 1).min(w - 1);
+            let o = (y * nw + x) * 4;
+            for c in 0..4 {
+                let p = |yy: usize, xx: usize| bgra[(yy * w + xx) * 4 + c] as f32;
+                let top = p(y0, x0) + (p(y0, x1) - p(y0, x0)) * fx;
+                let bot = p(y1, x0) + (p(y1, x1) - p(y1, x0)) * fx;
+                out[o + c] = (top + (bot - top) * fy + 0.5) as u8;
             }
         }
     }
@@ -743,6 +721,16 @@ mod tests {
     }
 
     #[test]
+    fn chinese_wins_where_english_read_its_glyphs_as_garbage() {
+        let en = [word("519b:", 0.0, 0.0), word("L-hs", 100.0, 0.0), word("model", 200.0, 0.0)];
+        let zh = [cjk("例外", 0.0, 0.0), cjk("上方", 100.0, 0.0), cjk("某", 200.0, 0.0)];
+        let merged = merge_languages(en.to_vec(), zh.to_vec());
+        let texts: Vec<&str> = merged.iter().map(|w| w.text.as_str()).collect();
+        // an ordinary word stays English even when the Chinese engine claims the spot
+        assert_eq!(texts, ["model", "例外", "上方"]);
+    }
+
+    #[test]
     fn chinese_text_comes_from_the_chinese_engine() {
         let en: [Word; 0] = []; // the English engine reads nothing where there is only Chinese
         let zh = [cjk("精度", 0.0, 0.0), cjk("提升", 40.0, 0.0)];
@@ -813,50 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn real_ppocr_menu_noise_beside_labels_becomes_icon_placeholders() {
-        let mut words = ppocr_words("user_menu");
-        mark_icons(&mut words);
-        let out = layout(&words, LayoutMode::Lines);
-        println!("{}", out.join("\n"));
-        // the labels survive, in one column
-        let col = |label: &str| out.iter().find(|l| l.contains(label)).map(|l| l.find(label).unwrap()).unwrap();
-        assert_eq!(col("Search this tab"), col("Translate..."));
-        assert_eq!(col("Search this tab"), col("More tools"));
-        // the noise to the right of the menu ("· M", ".M", ":8") is no text any more
-        assert!(!out.iter().any(|l| l.contains(".M") || l.contains(":8") || l.contains('業')), "{}", out.join("\n"));
-    }
-
-    #[test]
-    fn real_ppocr_full_menu_has_one_label_column_and_one_icon_column() {
-        let mut words = ppocr_words("user_menu_full");
-        mark_icons(&mut words);
-        let out = layout(&words, LayoutMode::Lines);
-        println!("{}", out.join("\n"));
-        let col = |label: &str| out.iter().find(|l| l.contains(label)).map(|l| cells(&l[..l.find(label).unwrap()])).unwrap();
-        let labels = ["New tab", "New window", "Passwords and autofill", "History", "Downloads", "Bookmarks and lists", "Tab groups", "Extensions", "Zoom", "Print...", "Search this tab"];
-        let first = col(labels[0]);
-        for l in labels {
-            assert_eq!(col(l), first, "{l} is not in the label column:\n{}", out.join("\n"));
-        }
-        // the icons of those rows stand in front of the labels, in one column
-        let icon_cols: Vec<usize> = out.iter().filter_map(|l| l.find(ICON).map(|i| cells(&l[..i]))).collect();
-        assert!(icon_cols.len() >= 8, "{} icons", icon_cols.len());
-        assert!(icon_cols.iter().filter(|&&c| c == 0).count() >= 8, "icons not in one column: {icon_cols:?}");
-    }
-
-    #[test]
-    fn real_ppocr_menu_beside_a_paragraph_shares_its_lines() {
-        let mut words = ppocr_words("user_wide");
-        mark_icons(&mut words);
-        let out = layout(&words, LayoutMode::Lines);
-        println!("{}", out.join("\n"));
-        let line_of = |s: &str| out.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s} missing:\n{}", out.join("\n")));
-        assert_eq!(line_of("Print"), line_of("Capture a scrolling"));
-        assert_eq!(line_of("Search this tab"), line_of("Crop pinned"));
-        assert!(out.len() <= 8, "{} lines:\n{}", out.len(), out.join("\n"));
-    }
-
-    #[test]
     fn a_merged_row_keeps_left_to_right_order_whichever_row_came_first() {
         // the menu item (right) is a little higher than the paragraph line (left): it is the first row
         let w = vec![line("Cast, save, and share", 500.0, 0.0, 150.0, 18.0), line("second line of the bullet", 0.0, 10.0, 300.0, 18.0)];
@@ -895,50 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn real_ppocr_paragraph_and_menu_share_every_line() {
-        for name in ["user_wide2", "user_wide3"] {
-            let mut words = ppocr_words(name);
-            mark_icons(&mut words);
-            let out = layout(&words, LayoutMode::Lines);
-            println!("{name}\n{}", out.join("\n"));
-            let line_of = |s: &str| out.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s} missing in {name}:\n{}", out.join("\n")));
-            assert_eq!(line_of("Print"), line_of("Capture a scrolling"), "{name}:\n{}", out.join("\n"));
-            assert_eq!(line_of("Search this tab"), line_of("Crop pinned"), "{name}:\n{}", out.join("\n"));
-            assert_eq!(line_of("Find and edit"), line_of("Open images"), "{name}:\n{}", out.join("\n"));
-            // an icon stands on the line of its label, not on the line above
-            let label_line = &out[line_of("Search this tab")];
-            assert!(label_line.contains(ICON), "{name}: no icon with its label:\n{}", out.join("\n"));
-        }
-    }
-
-    #[test]
-    fn real_ppocr_text_translates_block_by_block_and_lines_up() {
-        use oxelis_translate::{translate_lines, EchoEngine};
-        for name in ["user_wide2", "user_wide3", "user_code2", "user_menu_full"] {
-            let mut words = ppocr_words(name);
-            mark_icons(&mut words);
-            let lines = layout(&words, LayoutMode::Lines);
-            let out = translate_lines(&lines, "zh-CN", &mut EchoEngine, 200).unwrap();
-            if std::env::var_os("OXELIS_DEBUG_BLOCKS").is_some() {
-                for b in oxelis_translate::split(&lines, "zh-CN") {
-                    println!("  block line {} x{} col {} translate={} {:?}", b.first_line, b.lines, b.col, b.translate, b.text.chars().take(60).collect::<String>());
-                }
-            }
-            println!("== {name}\n{}", out.join("\n"));
-            assert!(!out.is_empty(), "{name}");
-        }
-        // the menu next to the paragraph: every entry translated on the row of its original
-        let mut words = ppocr_words("user_wide3");
-        mark_icons(&mut words);
-        let lines = layout(&words, LayoutMode::Lines);
-        let out = translate_lines(&lines, "zh-CN", &mut EchoEngine, 200).unwrap();
-        let row = |s: &str| out.iter().position(|r| r.contains(s)).unwrap_or_else(|| panic!("{s} missing:\n{}", out.join("\n")));
-        assert_eq!(row("Search this tab"), lines.iter().position(|l| l.contains("Search this tab")).unwrap());
-        // the Chinese half of the bilingual bullets is not translated again
-        assert!(!out.iter().any(|r| r.contains("支持滚动区域截图")), "{}", out.join("\n"));
-    }
-
-    #[test]
     fn a_menu_half_a_line_off_a_paragraph_pairs_up_line_by_line() {
         // paragraph lines every 28 px, menu items every 28 px, half a line lower
         let mut w = Vec::new();
@@ -968,26 +868,6 @@ mod tests {
         // a short line followed by an indented one far to the right must stay two lines
         let w = vec![line("fn f()", 0.0, 0.0, 60.0, 20.0), line("let value = compute(arguments);", 200.0, 20.0, 300.0, 20.0)];
         assert_eq!(layout(&w, LayoutMode::Lines).len(), 2);
-    }
-
-    #[test]
-    fn a_lone_letter_left_of_a_label_is_an_icon_only_in_an_icon_column() {
-        let label = |t: &str, y: f32| line(t, 40.0, y, 120.0, 18.0);
-        // two letters in one column left of two labels: icons
-        let mut both = vec![line("C", 10.0, 0.0, 14.0, 18.0), label("Cast, save", 0.0), line("F", 10.0, 24.0, 14.0, 18.0), label("Find and edit", 24.0)];
-        mark_icons(&mut both);
-        assert_eq!((both[0].text.as_str(), both[2].text.as_str()), ("\u{25A2}", "\u{25A2}"));
-        // one letter alone could be a word ("A list")
-        let mut single = vec![line("A", 10.0, 0.0, 14.0, 18.0), label("list of things", 0.0)];
-        mark_icons(&mut single);
-        assert_eq!(single[0].text, "A");
-    }
-
-    #[test]
-    fn bullets_and_numbers_are_never_icons() {
-        let mut w = vec![line("•", 10.0, 0.0, 12.0, 18.0), line("Pin a live view", 40.0, 0.0, 200.0, 18.0), line("1.", 10.0, 24.0, 16.0, 18.0), line("Second item", 40.0, 24.0, 120.0, 18.0)];
-        mark_icons(&mut w);
-        assert_eq!((w[0].text.as_str(), w[2].text.as_str()), ("•", "1."));
     }
 
     #[test]

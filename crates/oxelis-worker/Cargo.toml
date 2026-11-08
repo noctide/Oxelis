@@ -1,32 +1,24 @@
 [package]
 name = "oxelis-worker"
-description = "On-demand Oxelis process: receives a frozen frame, runs OCR/translation/UI, then exits"
+description = "On-demand Oxelis process: receives a frozen frame, runs the system OCR and the overlay UI, then exits"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 oxelis-ipc.workspace = true
-oxelis-translate.workspace = true
-oxelis-plugins.workspace = true
-oxelis-ml.workspace = true
 oxelis-i18n.workspace = true
-serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
-oxelis-ppocr.workspace = true
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
-  "Win32_Networking_WinHttp",
-  "Win32_Security_Cryptography",
   "Win32_System_Com",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_SystemInformation",
   "Win32_System_ProcessStatus",
-  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_Controls_Dialogs",
   "Win32_UI_HiDpi",

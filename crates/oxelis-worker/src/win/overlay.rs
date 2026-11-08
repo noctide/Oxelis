@@ -17,14 +17,13 @@ use crate::select::{self, Rect};
 use oxelis_ipc::FrameHeader;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    AlphaBlend, CreatePen, CreatePolygonRgn, CreateSolidBrush, DeleteDC, Polygon, SelectClipRgn, ALTERNATE, AC_SRC_OVER, BLENDFUNCTION, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
+    AlphaBlend, CreatePen, CreateSolidBrush, DeleteDC, Polygon, AC_SRC_OVER, BLENDFUNCTION, DeleteObject, Ellipse, GetStockObject, NULL_BRUSH, PS_SOLID, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT,
     DT_CENTER, DT_END_ELLIPSIS, DT_EXPANDTABS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
@@ -51,41 +50,16 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// Which recognizer(s) to use.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EngineChoice {
-    /// PP-OCR when its files are present, shown after a quick Windows OCR result; else Windows OCR.
-    Auto,
-    PpOcr,
-    Windows,
-}
-
-/// Where a recognition result came from. `Fast` (Windows OCR) is shown at once and replaced by
-/// `Accurate` (PP-OCR) when that finishes; with a single engine its result is `Accurate`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Source {
-    Fast,
-    Accurate,
-}
-
 pub struct OcrOptions {
     pub enabled: bool,
-    pub engine: EngineChoice,
-    /// Folder holding `models/ppocr/*` and `onnxruntime.dll`; default: next to the executable.
-    pub models_dir: Option<PathBuf>,
     /// Windows OCR language: "auto" (English + Chinese merged), "profile", or a BCP-47 tag.
     pub lang: Option<String>,
 }
 
 /// Posted by the OCR thread; `lparam` carries a `Box<OcrPayload>`.
 const WM_OCR_DONE: u32 = WM_APP + 1;
-/// Posted by the translation thread; `lparam` carries a `Box<Result<(String, Vec<String>), String>>` (engine used, grid).
-const WM_TRANSLATE_DONE: u32 = WM_APP + 2;
-/// A recognition result kept for Tab: lines (or the error), time taken, engine, doubtful stretches.
-type Recognition = (Result<Vec<String>, String>, u128, Source, Vec<Vec<crate::ocr::Mark>>);
-
 /// Lines of recognized text (or the error) and how long recognition took.
-type OcrPayload = (Source, Result<Vec<String>, String>, u128, Vec<Vec<crate::ocr::Mark>>);
+type OcrPayload = (Result<Vec<String>, String>, Vec<Vec<crate::ocr::Mark>>, u128);
 const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,8 +92,6 @@ struct ToolOptions {
     hsv: picker::Hsv,
     width: f32,
     dashed: bool,
-    /// How round the corners of a rectangle are, 0 (square) to 1.
-    corner: f32,
     /// The sub-tool of "local": mosaic, lens, focus, marker.
     local: &'static str,
     /// Sizes: text height, numbered disc radius, eraser radius, mosaic block, lens radius, marker width.
@@ -136,7 +108,7 @@ struct ToolOptions {
 impl Default for ToolOptions {
     fn default() -> Self {
         let color = toolbar::PALETTE[0];
-        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, corner: 0.0, local: "mosaic", text_px: 24.0, text_border: false, number_r: 14.0, erase_r: 16.0, block: 10.0, lens_r: 70.0, marker_w: 18.0 }
+        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, local: "mosaic", text_px: 24.0, text_border: false, number_r: 14.0, erase_r: 16.0, block: 10.0, lens_r: 70.0, marker_w: 18.0 }
     }
 }
 
@@ -144,7 +116,7 @@ impl Default for ToolOptions {
 enum PopupKind {
     /// The colour square, hue bar and ready-made colours.
     Color(picker::ColorLayout),
-    /// A slider with a preview: the width of the stroke (`"width"`) or the corner of a rectangle (`"corner"`).
+    /// A slider with a preview: the size of what the tool draws.
     Slider { which: &'static str, layout: picker::SliderLayout },
 }
 
@@ -177,6 +149,16 @@ struct Typing {
     high: Option<u16>,
 }
 
+/// A selected annotation held by the mouse: by a handle, or (no handle) by its body.
+struct ItemDrag {
+    index: usize,
+    grip: Option<annot::Grip>,
+    /// Where the mouse went down, and where the handle was.
+    from: (f32, f32),
+    anchor: (f32, f32),
+    before: Annotation,
+}
+
 /// The colour picker's settings.
 struct PickState {
     format: pick::Format,
@@ -199,7 +181,6 @@ struct Editing {
     hidden: bool,
 }
 
-const ACCENT: u32 = rgb(0x60, 0x78, 0xFE);
 const WHITE: u32 = rgb(0xFF, 0xFF, 0xFF);
 const MIN_SELECTION: i32 = 4;
 
@@ -238,23 +219,6 @@ unsafe fn blend_rect(dc: HDC, r: Rect, color: u32, alpha: u8) {
     DeleteObject(bmp);
     DeleteObject(brush);
     DeleteDC(src);
-}
-
-/// Like `chrome_box`, but see-through: the palette colour at `alpha` (0..255) over what is behind, so
-/// that a list can be read without hiding the screen.
-unsafe fn chrome_glass(dc: HDC, st: &State, r: Rect, alpha: u8) {
-    let pts = crate::chrome::cut_outline(r.x, r.y, r.right(), r.bottom(), 6).map(|(x, y)| POINT { x, y });
-    let region = CreatePolygonRgn(pts.as_ptr(), pts.len() as i32, ALTERNATE);
-    SelectClipRgn(dc, region);
-    blend_rect(dc, r, st.pal.bg, alpha);
-    SelectClipRgn(dc, null_mut());
-    DeleteObject(region);
-    let pen = CreatePen(PS_SOLID, 1, cr(st.pal.line));
-    let (op, ob) = (SelectObject(dc, pen), SelectObject(dc, GetStockObject(NULL_BRUSH)));
-    Polygon(dc, pts.as_ptr(), pts.len() as i32);
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(pen);
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -306,17 +270,8 @@ struct State {
     chosen: Option<Chosen>,
     /// `None` until recognition has finished; then the lines (or the error) and the time taken.
     text: Option<(Result<Vec<String>, String>, u128)>,
-    /// The other engine's result, kept when the accurate one replaced the quick one, so Tab can
-    /// switch back and forth: the accurate result is not always the better one.
-    alt: Option<Recognition>,
-    /// Uncertain stretches of `text`, per line (cell ranges and scores), tinted in the panel.
+    /// Per line of the text: the stretches (in cells) the recognition was not sure about.
     marks: Vec<Vec<crate::ocr::Mark>>,
-    /// Which engine produced `text`.
-    source: Option<Source>,
-    /// The accurate engine has been asked and has not answered yet.
-    accurate_pending: bool,
-    /// PP-OCR engine thread, if its files were found.
-    ppocr: Option<Sender<super::ppocr::Job>>,
     /// Show the placeholder for pictures (`ocr::ICON`) or leave their cells blank. Key `I`.
     icons: bool,
     /// Draw the character grid behind the text (key `G`).
@@ -337,16 +292,8 @@ struct State {
     /// The eraser is down.
     /// Guide lines to draw while a shape is dragged.
     guides: Vec<snap::Guide>,
-    /// Translate as soon as the recognition is done (the translate button of the toolbar).
-    translate_after_ocr: bool,
     /// Where the panels were drawn last (a click on them is no click outside the selection).
     panel_rects: std::cell::RefCell<Vec<Rect>>,
-    /// The translation as a grid of its own, once it has arrived (or why it failed).
-    translation: Option<Result<(String, Vec<String>), String>>,
-    /// A translation request is running.
-    translating: bool,
-    /// Show the translation panel (key `T`).
-    show_translation: bool,
     /// Short feedback such as "copied", shown in the panel.
     notice: Option<&'static str>,
     /// First visible line of the result panel (mouse wheel).
@@ -355,21 +302,22 @@ struct State {
     visible: Cell<usize>,
     /// Width of one character cell of the panel font, as measured when it was last drawn.
     cell_w: Cell<i32>,
-    /// Plugins that add to the editor (loaded when the selection becomes editable).
-    ui: Option<super::uihost::UiHost>,
-    /// Plugin panels that are switched on, and the lines they showed when last rendered.
-    open_panels: Vec<String>,
-    panel_lines: std::collections::HashMap<String, Vec<String>>,
-    /// Feedback text from a plugin (`oxelis.app.notify`).
-    plugin_notice: Option<String>,
+    /// A one-line hint over the picture (toolbars hidden, colour picker on).
+    hint: Option<String>,
+    /// The annotation whose handles are shown: it can be moved, resized and restyled.
+    selected: Option<usize>,
+    /// A selected annotation being moved or resized with the mouse.
+    item_drag: Option<ItemDrag>,
+    /// What the selected annotation was before the options changed it (one undo step when they stop).
+    style_before: Option<(usize, Annotation)>,
+    /// Typed text that is being typed again: the annotation as it was.
+    retyping: Option<(usize, Annotation)>,
     /// The text caret is in its visible half of the blink.
     caret_on: bool,
     /// The list of shortcut keys is shown (F1 or ?).
     help: bool,
     /// The mouse is on the shortcut card (it gets its grey frame then).
     help_hover: bool,
-    /// Where the plugin buttons of the result screen were drawn last.
-    strip_rects: std::cell::RefCell<Vec<(Rect, String)>>,
 }
 
 thread_local! {
@@ -441,19 +389,6 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             -18, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
             face.as_ptr(),
         );
-        let ppocr = if ocr.enabled && ocr.engine != EngineChoice::Windows {
-            match super::ppocr::find_assets(ocr.models_dir.as_deref()) {
-                Some(assets) => Some(super::ppocr::start(assets)),
-                None => {
-                    if ocr.engine == EngineChoice::PpOcr {
-                        eprintln!("no OCR model pack found (install the paddleocr plugin into plugins\\official); using Windows OCR");
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let mono_face = wide("Consolas");
         let mono = CreateFontW(
             -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
@@ -463,18 +398,10 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
             face.as_ptr(),
         );
-        let config = oxelis_plugins::appconfig::load(&super::translate::plugins_root());
         let luma = crate::chrome::mean_luma(std::slice::from_raw_parts(orig.bits, (w * h * 4) as usize), w, h);
-        let pal = match config.theme.as_str() {
-            "light" => crate::chrome::LIGHT,
-            "dark" => crate::chrome::DARK,
-            _ => crate::chrome::for_luma(luma),
-        };
-        let calm = match config.motion.as_str() {
-            "reduce" => true,
-            "full" => false,
-            _ => reduced_motion(),
-        };
+        crate::chrome::load_runtime();
+        let pal = crate::chrome::for_luma(luma);
+        let calm = reduced_motion();
         let state = State {
             width: w,
             height: h,
@@ -484,7 +411,7 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             font,
             mono,
             cjk,
-            accent: CreateSolidBrush(ACCENT),
+            accent: CreateSolidBrush(cr(crate::chrome::accent())),
             pal,
             scan: 0,
             slide: 0,
@@ -501,10 +428,6 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             ocr,
             chosen: None,
             text: None,
-            source: None,
-            accurate_pending: false,
-            ppocr,
-            alt: None,
             marks: Vec::new(),
             icons: true,
             grid: true,
@@ -518,23 +441,19 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             typing: None,
             pick: PickState { format: pick::Format::Hex, sample: pick::Sample::One, copied: None },
             guides: Vec::new(),
-            translate_after_ocr: false,
             panel_rects: std::cell::RefCell::new(Vec::new()),
-            translation: None,
-            translating: false,
-            show_translation: false,
             notice: None,
             scroll: 0,
             visible: Cell::new(1),
             cell_w: Cell::new(9),
-            ui: None,
-            open_panels: Vec::new(),
-            panel_lines: std::collections::HashMap::new(),
-            plugin_notice: None,
+            hint: None,
+            selected: None,
+            item_drag: None,
+            style_before: None,
+            retyping: None,
             caret_on: true,
             help: false,
             help_hover: false,
-            strip_rects: std::cell::RefCell::new(Vec::new()),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
@@ -740,7 +659,7 @@ unsafe fn ime_follow(typing: bool) {
     });
 }
 
-/// Back to choosing a region on the same frozen picture: whatever was recognized or translated
+/// Back to choosing a region on the same frozen picture: whatever was recognized
 /// belonged to the old region and goes.
 fn reset_to_selecting(st: &mut State, p: (i32, i32)) {
     st.typing = None;
@@ -751,14 +670,7 @@ fn reset_to_selecting(st: &mut State, p: (i32, i32)) {
     st.editing = None;
     st.chosen = None;
     st.text = None;
-    st.source = None;
-    st.alt = None;
-    st.marks = Vec::new();
-    st.translation = None;
-    st.show_translation = false;
-    st.translating = false;
-    st.accurate_pending = false;
-    st.translate_after_ocr = false;
+    st.marks.clear();
     st.notice = None;
     st.scroll = 0;
     st.shown = None;
@@ -787,7 +699,7 @@ fn outcome_now(st: &mut State) -> Outcome {
     }
 }
 
-/// The shortcut card has no background until the mouse is on it: then a grey frame appears, so that
+/// The shortcut card has no background until the mouse is on it: then an opaque frame appears, so that
 /// the list can be read, and goes again when the mouse leaves.
 unsafe fn help_hover(hwnd: HWND, p: (i32, i32)) {
     let area = STATE.with(|s| {
@@ -937,10 +849,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if st.ocr.enabled {
                             // the selection stays editable: handles and a toolbar; recognition starts
                             // with its button
-                            let host = super::uihost::UiHost::load();
-                            let items = host.toolbar(toolbar::items());
-                            apply_theme(st, &host);
-                            st.ui = (!host.is_empty()).then_some(host);
+                            let items = toolbar::items();
                             st.slide = if st.calm { 0 } else { 6 };
                             st.editing = Some(Editing {
                                 rect: r,
@@ -951,7 +860,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 pressed: None,
                                 items,
                             });
-                            ui_notify(st, "selection", None);
                             st.phase = Phase::Editing;
                             st.shown = None;
                             Action::Repaint
@@ -975,7 +883,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     DestroyWindow(hwnd);
                 }
                 Action::Repaint => {
-                    run_pending(hwnd);
                     InvalidateRect(hwnd, null(), 0);
                 }
                 Action::None => {}
@@ -1016,6 +923,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ed.drag = Some((handle, p, ed.rect));
                 } else if inside(ed.rect, p) || (st.tool == Some("pick") && inside(Rect { x: 0, y: 0, w, h }, p)) {
                     let at = (p.0 as f32, p.1 as f32);
+                    if item_press(st, p) {
+                        return true;
+                    }
+                    deselect(st);
                     match st.tool {
                         Some("text") => {
                             // a click puts the text where it is clicked; what was typed before is kept
@@ -1085,6 +996,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     popup_drag(st, p);
                     return vec![Rect { x: 0, y: 0, w, h }];
                 }
+                if st.item_drag.is_some() {
+                    item_drag_to(st, p);
+                    return vec![Rect { x: 0, y: 0, w, h }];
+                }
                 if st.tool == Some("eraser") {
                     st.cursor = p; // the ring follows the mouse while the stroke grows
                 }
@@ -1119,12 +1034,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let before = edit_area(ed, w, h).union(&second.as_ref().map_or(ed.rect, |(o, _, _, bw, bh)| Rect { x: o.0 - 4, y: o.1 - 60, w: bw + 8, h: bh + 120 }));
                 let mut tail: Vec<Rect> = if let Some((handle, from, start)) = ed.drag {
                     ed.rect = handles::drag(start, handle, p.0 - from.0, p.1 - from.1, shift, w, h);
-                    if st.open_panels.is_empty() {
-                        vec![before.union(&edit_area(ed, w, h))]
-                    } else {
-                        // a plugin panel moves with the selection: repaint everything
-                        vec![Rect { x: 0, y: 0, w, h }]
-                    }
+                    vec![before.union(&edit_area(ed, w, h))]
                 } else if ed.pressed.is_some() {
                     Vec::new()
                 } else {
@@ -1161,6 +1071,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let st = b.as_mut()?;
                 let (w, h) = (st.width, st.height);
                 if st.grab.take().is_some() {
+                    commit_style(st);
+                    return None;
+                }
+                if let Some(d) = st.item_drag.take() {
+                    st.doc.commit_edit(d.index, d.before);
                     return None;
                 }
                 // a stroke is finished: it becomes an annotation
@@ -1168,11 +1083,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     commit_draft(st);
                     return None;
                 }
-                let dragged = st.editing.as_ref()?.drag.is_some();
                 st.editing.as_mut()?.drag = None;
-                if dragged {
-                    refresh_panels(st);
-                }
                 let ed = st.editing.as_mut()?;
                 let pressed = ed.pressed.take()?;
                 let (origin, rects, _, _) = bar_geometry(ed, w, h);
@@ -1185,7 +1096,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(id) = action {
                 run_action(hwnd, id);
             }
-            run_pending(hwnd);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1206,18 +1116,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
-            // a plugin's button under the result panel
-            let clicked = STATE.with(|s| s.borrow().as_ref().and_then(|st| st.strip_rects.borrow().iter().find(|(r, _)| inside(*r, p)).map(|(_, id)| id.clone())));
-            if let Some(id) = clicked {
-                plugin_click(hwnd, &id);
-                InvalidateRect(hwnd, null(), 0);
-                return 0;
-            }
             let restarted = STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return false };
-                let on_something = st.chosen.as_ref().is_some_and(|c| inside(c.rect, p)) || st.panel_rects.borrow().iter().any(|r| inside(*r, p))
-                    || st.strip_rects.borrow().iter().any(|(r, _)| inside(*r, p));
+                let on_something = st.chosen.as_ref().is_some_and(|c| inside(c.rect, p)) || st.panel_rects.borrow().iter().any(|r| inside(*r, p));
                 if on_something {
                     return false;
                 }
@@ -1340,89 +1242,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_OCR_DONE => {
             // SAFETY: lparam is the pointer `post_result` leaked with Box::into_raw, delivered once.
-            let (source, result, ms, marks) = *Box::from_raw(lparam as *mut OcrPayload);
-            let translate_now = STATE.with(|s| {
+            let (result, marks, ms) = *Box::from_raw(lparam as *mut OcrPayload);
+            STATE.with(|s| {
                 let mut b = s.borrow_mut();
-                let Some(st) = b.as_mut() else { return false };
+                let Some(st) = b.as_mut() else { return };
                 if st.chosen.is_none() {
-                    return false; // the region was dropped while this was running
+                    return; // the region was dropped while this was running
                 }
-                println!("ocr ({source:?}) finished in {ms} ms");
-                let (result, marks) = ui_transform_ocr(st, source, result, marks);
-                match source {
-                    // a late quick result never replaces an accurate one
-                    Source::Fast if st.source == Some(Source::Accurate) => {
-                        if result.is_ok() {
-                            st.alt = Some((result, ms, Source::Fast, marks)); // still reachable with Tab
-                        }
-                    }
-                    Source::Fast => {
-                        st.text = Some((result, ms));
-                        st.marks = marks;
-                        st.source = Some(Source::Fast);
-                        st.phase = Phase::Result;
-                    }
-                    Source::Accurate => {
-                        st.accurate_pending = false;
-                        match (&result, &st.text) {
-                            (Err(e), Some((Ok(_), _))) => {
-                                eprintln!("accurate OCR failed, keeping the quick result: {e}");
-                                st.notice = Some("ov.notice.accurate_failed");
-                            }
-                            _ => {
-                                let replaced = st.source == Some(Source::Fast);
-                                if let (true, Some((Ok(old), old_ms))) = (replaced, st.text.take()) {
-                                    st.alt = Some((Ok(old), old_ms, Source::Fast, std::mem::take(&mut st.marks)));
-                                }
-                                st.text = Some((result, ms));
-                                st.marks = marks;
-                                st.translation = None; // it belonged to the text that was just replaced
-                                st.show_translation = false;
-                                st.source = Some(Source::Accurate);
-                                st.phase = Phase::Result;
-                                st.scroll = 0;
-                                st.notice = replaced.then_some("ov.notice.accurate_updated");
-                            }
-                        }
-                    }
-                }
-                // the translate button of the toolbar: translate as soon as the accurate text is there
-                if source == Source::Accurate && st.translate_after_ocr {
-                    st.translate_after_ocr = false;
-                    matches!(&st.text, Some((Ok(l), _)) if !l.is_empty())
-                } else {
-                    false
-                }
+                println!("ocr finished in {ms} ms");
+                st.text = Some((result, ms));
+                st.marks = marks;
+                st.phase = Phase::Result;
             });
-            if translate_now {
-                start_translation(hwnd);
-            }
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    refresh_panels(st);
-                }
-            });
-            run_pending(hwnd);
-            InvalidateRect(hwnd, null(), 0);
-            0
-        }
-        WM_TRANSLATE_DONE => {
-            // SAFETY: lparam is the pointer `post_translation` leaked with Box::into_raw, delivered once.
-            let result = *Box::from_raw(lparam as *mut Result<(String, Vec<String>), String>);
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    if st.chosen.is_none() {
-                        return; // the region was dropped while this was running
-                    }
-                    st.translating = false;
-                    st.show_translation = true;
-                    st.notice = Some(if result.is_ok() { "ov.notice.translation_ready" } else { "ov.notice.translation_failed" });
-                    st.translation = Some(result);
-                    ui_notify(st, "translated", None);
-                    refresh_panels(st);
-                }
-            });
-            run_pending(hwnd);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1490,7 +1321,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                         if done {
                             commit_typing(st);
                         } else {
-                            st.typing = None;
+                            cancel_typing(st);
                         }
                     }
                 });
@@ -1545,6 +1376,10 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                     st.help = false;
                     return true;
                 }
+                if st.selected.is_some() {
+                    deselect(st);
+                    return true;
+                }
                 if st.tool == Some("pick") && st.phase == Phase::Editing {
                     st.tool = None;
                     st.pick.copied = None;
@@ -1552,7 +1387,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                         ed.hidden = false;
                     }
                     st.slide = if st.calm { 0 } else { 6 };
-                    st.plugin_notice = None;
+                    st.hint = None;
                     return true;
                 }
                 false
@@ -1562,6 +1397,25 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
             } else {
                 cancel(hwnd);
             }
+        } else if key == 0x2E && editing() {
+            // Delete: the selected annotation goes (Ctrl+Z brings it back)
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    if let Some(i) = st.selected.take() {
+                        commit_style(st);
+                        st.doc.remove(i);
+                    }
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
+        } else if key == 0x71 && editing() {
+            // F2: the selected text is typed again
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    retype_selected(st);
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
         } else if key == 0x70 || (key == 0xBF && GetKeyState(VK_SHIFT as i32) < 0) {
             // F1 or ?: the list of shortcut keys
             STATE.with(|s| {
@@ -1580,28 +1434,10 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                     }
                     st.slide = if st.calm || now { 0 } else { 6 };
                     st.popup = None;
-                    st.plugin_notice = now.then(|| oxelis_i18n::t("ov.bar_hidden"));
+                    st.hint = now.then(|| oxelis_i18n::t("ov.bar_hidden"));
                 }
             });
             InvalidateRect(hwnd, null(), 0);
-        } else if key == VK_TAB {
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    if let (Some((alt, alt_ms, alt_source, alt_marks)), Some(cur), Some(src)) = (st.alt.take(), st.text.take(), st.source) {
-                        st.alt = Some((cur.0, cur.1, src, std::mem::take(&mut st.marks)));
-                        st.marks = alt_marks;
-                        st.text = Some((alt, alt_ms));
-                        st.translation = None;
-                        st.show_translation = false;
-                        st.source = Some(alt_source);
-                        st.scroll = 0;
-                        st.notice = Some(if alt_source == Source::Fast { "ov.notice.switched_fast" } else { "ov.notice.switched_accurate" });
-                    }
-                }
-            });
-            InvalidateRect(hwnd, null(), 0);
-        } else if key == b'T' as u16 && !ctrl && editing() {
-            run_action(hwnd, "translate");
         } else if key == b'R' as u16 && !ctrl && editing() {
             run_action(hwnd, "ocr");
         } else if key == VK_RETURN && editing() {
@@ -1615,8 +1451,6 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
             run_action(hwnd, "redo");
         } else if key == b'S' as u16 && ctrl && editing() {
             run_action(hwnd, "save");
-        } else if key == b'T' as u16 && !ctrl {
-            start_translation(hwnd);
         } else if key == b'I' as u16 && !ctrl {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
@@ -1633,10 +1467,6 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                 }
             });
             InvalidateRect(hwnd, null(), 0);
-        } else if (key == b'Y' as u16 && !ctrl) || (key == b'C' as u16 && ctrl && GetKeyState(VK_SHIFT as i32) < 0) {
-            // Y: another program may own the global hotkey Ctrl+Shift+C, and then the overlay never
-            // sees it
-            copy_translation(hwnd);
         } else if key == b'C' as u16 && ctrl {
             copy_result(hwnd);
         } else if key == VK_RETURN && copy_result(hwnd) {
@@ -1655,63 +1485,6 @@ unsafe fn cancel(hwnd: HWND) {
         }
     });
     DestroyWindow(hwnd);
-}
-
-/// Key `T`: translates the recognized text (first press), then shows or hides the translation.
-unsafe fn start_translation(hwnd: HWND) {
-    let job = STATE.with(|s| {
-        let mut b = s.borrow_mut();
-        let st = b.as_mut()?;
-        if st.translating {
-            return None;
-        }
-        if st.translation.as_ref().is_some_and(|t| t.is_ok()) {
-            st.show_translation = !st.show_translation;
-            return Some(None);
-        }
-        let lines: Vec<String> = match &st.text {
-            Some((Ok(l), _)) if !l.is_empty() => l.iter().map(|l| crate::ocr::show_icons(l, false)).collect(),
-            _ => return None,
-        };
-        st.translating = true;
-        st.translation = None;
-        st.notice = Some("ov.notice.translating");
-        // the room the screen leaves for the translation panel, in character cells
-        let max_cells = ((st.width - 60) / st.cell_w.get().max(6)).max(40) as usize;
-        Some(Some((lines, max_cells)))
-    });
-    if let Some(Some((lines, max_cells))) = job {
-        super::translate::spawn(hwnd as isize, lines, max_cells);
-    }
-    InvalidateRect(hwnd, null(), 0);
-}
-
-/// Delivers a translation to the overlay's message loop (callable from any thread).
-pub(super) fn post_translation(hwnd: isize, result: Result<(String, Vec<String>), String>) {
-    let raw = Box::into_raw(Box::new(result));
-    // SAFETY: plain message post; if the window is already gone, take the allocation back.
-    unsafe {
-        if PostMessageW(hwnd as HWND, WM_TRANSLATE_DONE, 0, raw as LPARAM) == 0 {
-            drop(Box::from_raw(raw));
-        }
-    }
-}
-
-/// Copies the translation (Ctrl+Shift+C).
-unsafe fn copy_translation(hwnd: HWND) -> bool {
-    let text = STATE.with(|s| match s.borrow().as_ref().and_then(|st| st.translation.as_ref()) {
-        Some(Ok((_, lines))) if !lines.is_empty() => Some(lines.join("\r\n")),
-        _ => None,
-    });
-    let Some(text) = text else { return false };
-    let ok = copy_text(hwnd, &text);
-    STATE.with(|s| {
-        if let Some(st) = s.borrow_mut().as_mut() {
-            st.notice = Some(if ok { "ov.notice.translation_copied" } else { "ov.notice.copy_failed" });
-        }
-    });
-    InvalidateRect(hwnd, null(), 0);
-    ok
 }
 
 /// Copies the recognized text to the clipboard. `true` if there was text and it was copied.
@@ -1758,8 +1531,8 @@ unsafe fn copy_text(hwnd: HWND, text: &str) -> bool {
 }
 
 /// Delivers a recognition result to the overlay's message loop (callable from any thread).
-pub(super) fn post_result(hwnd: isize, source: Source, lines: Result<Vec<String>, String>, marks: Vec<Vec<crate::ocr::Mark>>, ms: u128) {
-    let raw = Box::into_raw(Box::new((source, lines, ms, marks)));
+fn post_result(hwnd: isize, lines: Result<Vec<String>, String>, marks: Vec<Vec<crate::ocr::Mark>>, ms: u128) {
+    let raw = Box::into_raw(Box::new((lines, marks, ms)));
     // SAFETY: plain message post; if the window is already gone, take the allocation back.
     unsafe {
         if PostMessageW(hwnd as HWND, WM_OCR_DONE, 0, raw as LPARAM) == 0 {
@@ -1769,12 +1542,17 @@ pub(super) fn post_result(hwnd: isize, source: Source, lines: Result<Vec<String>
 }
 
 /// Windows OCR off the UI thread (the overlay must stay responsive).
-fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>, source: Source) {
+fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let lines = super::ocr_win::recognize_for(&bgra, w as usize, h as usize, lang.as_deref())
-            .map(|words| crate::ocr::layout(&words, crate::ocr::LayoutMode::Words));
-        post_result(hwnd, source, lines, Vec::new(), started.elapsed().as_millis());
+        let (lines, marks) = match super::ocr_win::recognize_for(&bgra, w as usize, h as usize, lang.as_deref()) {
+            Ok(words) => {
+                let (lines, marks) = crate::ocr::layout_marked(&words, crate::ocr::LayoutMode::Words);
+                (Ok(lines), marks)
+            }
+            Err(e) => (Err(e), Vec::new()),
+        };
+        post_result(hwnd, lines, marks, started.elapsed().as_millis());
     });
 }
 
@@ -1788,11 +1566,7 @@ fn options_geometry(st: &State) -> Option<OptionsRow> {
         return None;
     }
     let tool = st.tool?;
-    let sub = match tool {
-        "shape" if !st.opts.free && st.opts.shape == ShapeKind::Rect => "rect",
-        "local" => st.opts.local,
-        _ => "",
-    };
+    let sub = if tool == "local" { st.opts.local } else { "" };
     let items = toolbar::options(tool, sub);
     let (rects, w, h) = toolbar::layout(&items);
     let (origin, _, _, bar_h) = bar_geometry(ed, st.width, st.height);
@@ -1808,7 +1582,7 @@ fn item_enabled(st: &State, id: &str) -> bool {
         "undo" => st.doc.can_undo(),
         "redo" => st.doc.can_redo(),
         "clear" => !st.doc.items().is_empty(),
-        // a plugin's button is always usable; a built-in one is as the table says
+        // an item the table does not list is usable
         other => toolbar::items().iter().find(|i| i.id == other).is_none_or(|i| i.enabled),
     }
 }
@@ -1846,6 +1620,9 @@ fn apply_option(st: &mut State, id: &str) {
     match id {
         "shape:rect" | "shape:ellipse" | "shape:triangle" | "shape:star" | "shape:free" => {
             st.opts.free = id == "shape:free";
+            if st.opts.free {
+                deselect(st); // a free outline is another kind of thing: it is for the next one drawn
+            }
             st.opts.shape = match id {
                 "shape:ellipse" => ShapeKind::Ellipse,
                 "shape:triangle" => ShapeKind::Triangle,
@@ -1853,12 +1630,24 @@ fn apply_option(st: &mut State, id: &str) {
                 _ => ShapeKind::Rect,
             };
             st.popup = None;
+            restyle(st, Change::Shape);
         }
-        "line:plain" => st.opts.heads = 0,
-        "line:arrow" => st.opts.heads = 1,
-        "line:double" => st.opts.heads = 2,
-        "dash" => st.opts.dashed = !st.opts.dashed,
-        "border" => st.opts.text_border = !st.opts.text_border,
+        "line:plain" | "line:arrow" | "line:double" => {
+            st.opts.heads = match id {
+                "line:arrow" => 1,
+                "line:double" => 2,
+                _ => 0,
+            };
+            restyle(st, Change::Heads);
+        }
+        "dash" => {
+            st.opts.dashed = !st.opts.dashed;
+            restyle(st, Change::Dash);
+        }
+        "border" => {
+            st.opts.text_border = !st.opts.text_border;
+            restyle(st, Change::Border);
+        }
         "local:mosaic" | "local:lens" | "local:focus" | "local:marker" => {
             st.opts.local = match id {
                 "local:lens" => "lens",
@@ -1875,14 +1664,13 @@ fn apply_option(st: &mut State, id: &str) {
         }
         "pick:format" => st.pick.format = st.pick.format.next(),
         "pick:sample" => st.pick.sample = st.pick.sample.next(),
-        "color" | "width" | "size" | "corner" => {
+        "color" | "width" | "size" => {
             if let Some((origin, items, rects, _, _)) = options_geometry(st) {
                 if let Some(k) = items.iter().position(|i| i.id == id) {
                     let anchor = Rect { x: origin.0 + rects[k].x, y: origin.1 + rects[k].y, w: rects[k].w, h: rects[k].h };
                     let kind = match id {
                         "color" => PopupKind::Color(picker::color_layout(anchor, toolbar::PALETTE.len(), st.width, st.height)),
-                        "width" | "size" => PopupKind::Slider { which: "size", layout: picker::slider_layout(anchor, st.width, st.height) },
-                        _ => PopupKind::Slider { which: "corner", layout: picker::slider_layout(anchor, st.width, st.height) },
+                        _ => PopupKind::Slider { which: "size", layout: picker::slider_layout(anchor, st.width, st.height) },
                     };
                     st.popup = Some(Popup { kind });
                 }
@@ -1922,6 +1710,8 @@ fn popup_press(st: &mut State, p: (i32, i32)) -> bool {
     if let Some(rgb) = preset {
         st.opts.color = rgb;
         st.opts.hsv = picker::rgb_to_hsv(rgb);
+        restyle(st, Change::Color);
+        commit_style(st);
     }
     let _ = set;
     if close {
@@ -1944,22 +1734,228 @@ fn popup_drag(st: &mut State, p: (i32, i32)) {
             let (s, v) = picker::sv_at(l.sv, p);
             st.opts.hsv = (st.opts.hsv.0, s, v);
             st.opts.color = picker::hsv_to_rgb(st.opts.hsv);
+            restyle(st, Change::Color);
         }
         (PopupKind::Color(l), Grab::Hue) => {
             st.opts.hsv.0 = picker::hue_at(l.hue, p);
             st.opts.color = picker::hsv_to_rgb(st.opts.hsv);
+            restyle(st, Change::Color);
         }
-        (PopupKind::Slider { which, layout }, Grab::Slider) => {
-            if *which == "size" {
-                let (min, max, _) = size_spec(st);
-                let v = picker::slider_value(layout.track, p, min, max);
-                set_size(st, v);
-            } else {
-                st.opts.corner = (picker::slider_value(layout.track, p, 0.0, 1.0) * 20.0).round() / 20.0;
+        (PopupKind::Slider { layout, .. }, Grab::Slider) => {
+            let (min, max, _) = size_spec(st);
+            let v = picker::slider_value(layout.track, p, min, max);
+            set_size(st, v);
+            restyle(st, Change::Size);
+        }
+        _ => {}
+    }
+}
+
+/// What an option changed, to be applied to the selected annotation.
+#[derive(Clone, Copy)]
+enum Change {
+    Color,
+    Dash,
+    Size,
+    Shape,
+    Heads,
+    Border,
+}
+
+/// Selects annotation `i`: its handles show, and the options row takes its settings.
+fn select_item(st: &mut State, i: usize) {
+    commit_style(st);
+    let Some(a) = st.doc.items().get(i).cloned() else { return };
+    let o = &mut st.opts;
+    let tool = match &a.kind {
+        Kind::Shape(kind, ..) => {
+            o.free = false;
+            o.shape = *kind;
+            o.width = a.width;
+            o.dashed = a.dashed;
+            "shape"
+        }
+        Kind::Freeform(_) => {
+            o.free = true;
+            o.width = a.width;
+            o.dashed = a.dashed;
+            "shape"
+        }
+        Kind::Line { heads, .. } => {
+            o.heads = *heads;
+            o.width = a.width;
+            o.dashed = a.dashed;
+            "line"
+        }
+        Kind::Pen(_) => {
+            o.width = a.width;
+            o.dashed = a.dashed;
+            "pen"
+        }
+        Kind::Marker(_) => {
+            o.local = "marker";
+            o.marker_w = a.width;
+            "local"
+        }
+        Kind::Mosaic { block, .. } => {
+            o.local = "mosaic";
+            o.block = *block as f32;
+            "local"
+        }
+        Kind::Focus { .. } => {
+            o.local = "focus";
+            "local"
+        }
+        Kind::Magnifier { radius, .. } => {
+            o.local = "lens";
+            o.lens_r = *radius;
+            "local"
+        }
+        Kind::Text { border, .. } => {
+            o.text_border = *border;
+            "text"
+        }
+        Kind::Number { radius, .. } => {
+            o.number_r = *radius;
+            "number"
+        }
+        Kind::Erase(_) => return,
+    };
+    if !matches!(a.kind, Kind::Mosaic { .. } | Kind::Focus { .. } | Kind::Magnifier { .. }) {
+        o.color = a.color;
+        let hsv = picker::rgb_to_hsv(a.color);
+        // a grey has no hue: the hue the colour square had stays
+        o.hsv = if hsv.1 > 0.0 { hsv } else { (o.hsv.0, hsv.1, hsv.2) };
+    }
+    st.tool = Some(tool);
+    st.popup = None;
+    st.selected = Some(i);
+}
+
+fn deselect(st: &mut State) {
+    commit_style(st);
+    st.selected = None;
+    st.item_drag = None;
+}
+
+/// Applies what an option just changed to the selected annotation (live; `commit_style` makes it one step).
+fn restyle(st: &mut State, change: Change) {
+    let Some(i) = st.selected else { return };
+    let Some(cur) = st.doc.items().get(i).cloned() else { return };
+    let before = cur.clone();
+    let mut a = cur;
+    let o = st.opts;
+    match change {
+        Change::Color if !matches!(a.kind, Kind::Mosaic { .. } | Kind::Focus { .. } | Kind::Magnifier { .. }) => a.color = o.color,
+        Change::Dash if matches!(a.kind, Kind::Shape(..) | Kind::Line { .. } | Kind::Freeform(_) | Kind::Pen(_)) => a.dashed = o.dashed,
+        Change::Size => match &mut a.kind {
+            Kind::Shape(..) | Kind::Line { .. } | Kind::Freeform(_) | Kind::Pen(_) => a.width = o.width,
+            Kind::Marker(_) => a.width = o.marker_w,
+            Kind::Mosaic { block, .. } => *block = o.block as i32,
+            Kind::Magnifier { radius, .. } => *radius = o.lens_r,
+            Kind::Number { radius, mask, n, .. } => {
+                *radius = o.number_r;
+                *mask = textmask::render(&n.to_string(), (o.number_r * 1.15) as i32, true);
+            }
+            Kind::Text { text, mask, .. } => {
+                *mask = textmask::render(text, o.text_px as i32, false);
+                a.width = text_border_width(st);
+            }
+            _ => {}
+        },
+        Change::Shape => {
+            if let Kind::Shape(kind, ..) = &mut a.kind {
+                *kind = o.shape;
+            }
+        }
+        Change::Heads => {
+            if let Kind::Line { heads, .. } = &mut a.kind {
+                *heads = o.heads;
+            }
+        }
+        Change::Border => {
+            if let Kind::Text { border, .. } = &mut a.kind {
+                *border = o.text_border;
             }
         }
         _ => {}
     }
+    if a != before {
+        if st.style_before.is_none() {
+            st.style_before = Some((i, before));
+        }
+        st.doc.set_live(i, a);
+    }
+}
+
+/// The options stopped changing the selected annotation: that was one step to undo.
+fn commit_style(st: &mut State) {
+    if let Some((i, before)) = st.style_before.take() {
+        st.doc.commit_edit(i, before);
+    }
+}
+
+/// The mouse went down at `p`: on a handle of the selected annotation, or on an annotation, which
+/// is selected and can be dragged. False when it hit none (a new one is drawn then).
+fn item_press(st: &mut State, p: (i32, i32)) -> bool {
+    let Some(rect) = st.editing.as_ref().map(|e| e.rect) else { return false };
+    let at = (p.0 as f32, p.1 as f32);
+    if let Some(i) = st.selected {
+        if let Some(a) = st.doc.items().get(i) {
+            for (grip, pos) in annot::grips(a) {
+                if (at.0 - pos.0).abs() <= 7.0 && (at.1 - pos.1).abs() <= 7.0 {
+                    st.item_drag = Some(ItemDrag { index: i, grip: Some(grip), from: at, anchor: pos, before: a.clone() });
+                    return true;
+                }
+            }
+        }
+    }
+    if !inside(rect, p) || matches!(st.tool, Some("eraser") | Some("pick")) {
+        return false;
+    }
+    // with a pen in hand a stroke over another stroke is a new stroke, not a grab
+    let drawing_strokes = st.tool == Some("pen") || (st.tool == Some("local") && st.opts.local == "marker");
+    let found = st.doc.items().iter().enumerate().rev().find(|(_, a)| annot::hit(a, at, 6.0) && !(drawing_strokes && matches!(a.kind, Kind::Pen(_) | Kind::Marker(_)))).map(|(i, _)| i);
+    let Some(i) = found else { return false };
+    commit_typing(st);
+    select_item(st, i);
+    let before = st.doc.items()[i].clone();
+    st.item_drag = Some(ItemDrag { index: i, grip: None, from: at, anchor: at, before });
+    true
+}
+
+/// The mouse moves while it holds a selected annotation.
+fn item_drag_to(st: &mut State, p: (i32, i32)) {
+    let Some(d) = &st.item_drag else { return };
+    let (dx, dy) = (p.0 as f32 - d.from.0, p.1 as f32 - d.from.1);
+    let new = match d.grip {
+        None => {
+            let mut a = d.before.clone();
+            annot::translate(&mut a, dx, dy);
+            a
+        }
+        Some(g) => annot::drag_grip(&d.before, g, (d.anchor.0 + dx, d.anchor.1 + dy)),
+    };
+    let i = d.index;
+    st.doc.set_live(i, new);
+}
+
+/// Typed text is edited again: the annotation goes back into the text box, and its text is typed anew.
+fn retype_selected(st: &mut State) {
+    let Some(i) = st.selected else { return };
+    let Some(a) = st.doc.items().get(i).cloned() else { return };
+    let Kind::Text { at, text, .. } = &a.kind else { return };
+    st.typing = Some(Typing { at: *at, text: text.clone(), high: None });
+    // the old text is not drawn under the new
+    let mut hidden = a.clone();
+    if let Kind::Text { text, mask, .. } = &mut hidden.kind {
+        text.clear();
+        *mask = textmask::render("", st.opts.text_px as i32, false);
+    }
+    st.doc.set_live(i, hidden);
+    st.selected = None;
+    st.retyping = Some((i, a.clone()));
+    st.caret_on = true;
 }
 
 /// The stroke being drawn (or just finished) as an annotation.
@@ -1970,8 +1966,8 @@ fn draft_annotation(st: &State) -> Option<Annotation> {
     let plain = |kind: Kind| Annotation { kind, color: o.color, width: o.width, dashed: o.dashed };
     Some(match st.tool? {
         "shape" if o.free => plain(Kind::Freeform(pts.clone())),
-        "shape" => plain(Kind::Shape(o.shape, first, last, if o.shape == ShapeKind::Rect { o.corner } else { 0.0 })),
-        "line" => plain(Kind::Line { a: first, b: last, heads: o.heads }),
+        "shape" => plain(Kind::Shape(o.shape, first, last, 0.0)),
+        "line" => plain(Kind::Line { a: first, b: last, heads: o.heads, bend: (0.0, 0.0) }),
         "pen" => plain(Kind::Pen(pts.clone())),
         "eraser" => Annotation { kind: Kind::Erase(pts.clone()), color: 0, width: o.erase_r * 2.0, dashed: false },
         "local" => match o.local {
@@ -1997,6 +1993,7 @@ fn commit_draft(st: &mut State) {
     if long_enough {
         if let Some(a) = draft_annotation(st) {
             st.doc.add(a);
+            select_last(st);
         }
     }
     st.draft = None;
@@ -2008,7 +2005,7 @@ fn commit_draft(st: &mut State) {
 fn typing_annotation(st: &State) -> Option<Annotation> {
     let t = st.typing.as_ref()?;
     let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
-    Some(Annotation { kind: Kind::Text { at: t.at, mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false })
+    Some(Annotation { kind: Kind::Text { at: t.at, text: t.text.clone(), mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false })
 }
 
 /// How thick the border of typed text is: a thin line that grows with the letters.
@@ -2032,10 +2029,39 @@ fn caret_rect(st: &State) -> Option<Rect> {
 /// Makes the text typed so far a part of the picture.
 fn commit_typing(st: &mut State) {
     if let Some(t) = st.typing.take() {
-        if !t.text.trim().is_empty() {
-            let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
-            st.doc.add(Annotation { kind: Kind::Text { at: t.at, mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false });
+        let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
+        let new = Annotation { kind: Kind::Text { at: t.at, text: t.text.clone(), mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false };
+        if let Some((i, before)) = st.retyping.take() {
+            // typed again: one step that changes the text, or removes it when nothing is left
+            if t.text.trim().is_empty() {
+                st.doc.set_live(i, before);
+                st.doc.remove(i);
+            } else {
+                st.doc.set_live(i, new);
+                st.doc.commit_edit(i, before);
+                st.selected = Some(i);
+            }
+        } else if !t.text.trim().is_empty() {
+            st.doc.add(new);
+            select_last(st);
         }
+    }
+}
+
+/// Typing is given up: text typed again is as it was.
+fn cancel_typing(st: &mut State) {
+    st.typing = None;
+    if let Some((i, before)) = st.retyping.take() {
+        st.doc.set_live(i, before);
+        st.selected = Some(i);
+    }
+}
+
+/// What was just drawn is selected, to be moved or changed at once (strokes of a pen and the eraser are not).
+fn select_last(st: &mut State) {
+    let n = st.doc.items().len();
+    if n > 0 && !matches!(st.doc.items()[n - 1].kind, Kind::Pen(_) | Kind::Marker(_) | Kind::Erase(_)) {
+        st.selected = Some(n - 1);
     }
 }
 
@@ -2045,6 +2071,7 @@ fn add_number(st: &mut State, p: (f32, f32)) {
     let r = st.opts.number_r;
     let mask = textmask::render(&n.to_string(), (r * 1.15) as i32, true);
     st.doc.add(Annotation { kind: Kind::Number { at: p, n, radius: r, mask }, color: st.opts.color, width: 1.0, dashed: false });
+    select_last(st);
 }
 
 /// Where a dragged corner may snap to: the edges and middles of the selection and of what is drawn.
@@ -2112,8 +2139,8 @@ fn edit_area(ed: &Editing, width: i32, height: i32) -> Rect {
     handles::paint_area(ed.rect).union(&select::dirty_rect(ed.rect, width)).union(&bar)
 }
 
-/// Starts recognition of the selection being edited (and the translation after it, if asked).
-unsafe fn begin_recognition(hwnd: HWND, translate: bool) {
+/// Starts recognition of the selection being edited.
+unsafe fn begin_recognition(hwnd: HWND) {
     let hwnd_val = hwnd as isize;
     STATE.with(|s| {
         let mut b = s.borrow_mut();
@@ -2123,22 +2150,34 @@ unsafe fn begin_recognition(hwnd: HWND, translate: bool) {
         let total = st.width as usize * 4 * st.height as usize;
         let all = std::slice::from_raw_parts(st.orig.bits, total);
         let bgra = select::crop(all, st.width as usize * 4, r);
-        // Auto: both, Windows OCR first. PP-OCR alone when asked for. No PP-OCR files: Windows OCR
-        // is the only (and so the accurate) result.
-        let use_accurate = st.ppocr.is_some();
-        if !use_accurate || st.ocr.engine == EngineChoice::Auto {
-            let source = if use_accurate { Source::Fast } else { Source::Accurate };
-            spawn_windows_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone(), source);
-        }
-        if let Some(tx) = &st.ppocr {
-            let job = super::ppocr::Job { hwnd: hwnd_val, bgra: bgra.clone(), w: r.w as usize, h: r.h as usize };
-            if tx.send(job).is_ok() {
-                st.accurate_pending = true;
-            }
-        }
+        spawn_windows_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone());
         st.chosen = Some(Chosen { rect: r, bgra });
         st.phase = Phase::Recognizing;
-        st.translate_after_ocr = translate;
+        st.shown = None;
+    });
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// Hands the selection (with its annotations) to a plugin; what the plugin prints is shown in the
+/// result panel, like recognized text.
+unsafe fn begin_plugin(hwnd: HWND, id: &str) {
+    let Some(plugin) = crate::ext::installed().iter().find(|p| format!("ext:{}", p.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) == id).cloned() else { return };
+    let hwnd_val = hwnd as isize;
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let Some(st) = b.as_mut() else { return };
+        let Some(ed) = st.editing.take() else { return };
+        let r = ed.rect;
+        let bgra = compose(st, r);
+        let png = crate::png::encode_bgra(r.w as u32, r.h as u32, &bgra);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = crate::ext::run(&plugin, png);
+            let marks = result.as_ref().map(|l| vec![Vec::new(); l.len()]).unwrap_or_default();
+            post_result(hwnd_val, result, marks, started.elapsed().as_millis());
+        });
+        st.chosen = Some(Chosen { rect: r, bgra });
+        st.phase = Phase::Recognizing;
         st.shown = None;
     });
     InvalidateRect(hwnd, null(), 0);
@@ -2175,7 +2214,7 @@ unsafe fn pin_selection(hwnd: HWND) {
 
 /// What a toolbar button does.
 unsafe fn run_action(hwnd: HWND, id: &str) {
-    if matches!(id, "copy" | "save" | "pin" | "ocr" | "translate") {
+    if (matches!(id, "copy" | "save" | "pin" | "ocr") || id.starts_with("ext:")) {
         // what is being typed is part of the picture
         STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
@@ -2184,8 +2223,8 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
         });
     }
     match id {
-        "ocr" => begin_recognition(hwnd, false),
-        "translate" => begin_recognition(hwnd, true),
+        "ocr" => begin_recognition(hwnd),
+        _ if id.starts_with("ext:") => begin_plugin(hwnd, id),
         "copy" => {
             if let Some((r, bgra)) = selection_pixels(hwnd) {
                 if clip::copy_image(hwnd, &bgra, r.w, r.h) {
@@ -2220,6 +2259,7 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
                     _ => "pen",
                 };
                 commit_typing(st);
+                deselect(st);
                 st.tool = if st.tool == Some(tool) { None } else { Some(tool) };
                 st.popup = None;
                 st.pick.copied = None;
@@ -2229,7 +2269,7 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
                 if let Some(ed) = st.editing.as_mut() {
                     ed.hidden = picking;
                 }
-                st.plugin_notice = picking.then(|| oxelis_i18n::t("ov.pick_mode"));
+                st.hint = picking.then(|| oxelis_i18n::t("ov.pick_mode"));
             }
         }),
         "pin" => pin_selection(hwnd),
@@ -2240,6 +2280,7 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
         }),
         "undo" | "redo" | "clear" => STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
+                deselect(st); // indices change
                 match id {
                     "undo" => st.doc.undo(),
                     "redo" => st.doc.redo(),
@@ -2247,200 +2288,7 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
                 };
             }
         }),
-        other => plugin_click(hwnd, other),
-    }
-}
-
-thread_local! {
-    /// What plugins asked for, executed once the state is no longer borrowed.
-    static PENDING: RefCell<Vec<super::super::uiext::Request>> = const { RefCell::new(Vec::new()) };
-}
-
-fn ui_context(st: &State) -> super::uihost::Context {
-    let r = st.editing.as_ref().map(|e| e.rect).or(st.chosen.as_ref().map(|c| c.rect)).unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 });
-    super::uihost::Context {
-        selection: (r.x, r.y, r.w, r.h),
-        lines: match &st.text {
-            Some((Ok(l), _)) => Some(l.clone()),
-            _ => None,
-        },
-        translation: match &st.translation {
-            Some(Ok((_, l))) => Some(l.clone()),
-            _ => None,
-        },
-    }
-}
-
-fn queue(requests: Vec<(String, super::super::uiext::Request)>) {
-    PENDING.with(|p| p.borrow_mut().extend(requests.into_iter().map(|(_, r)| r)));
-}
-
-/// Tells the plugins that something happened.
-fn ui_notify(st: &State, event: &str, payload: Option<serde_json::Value>) {
-    let Some(ui) = &st.ui else { return };
-    let ctx = ui_context(st);
-    let payload = payload.unwrap_or_else(|| serde_json::json!({ "x": ctx.selection.0, "y": ctx.selection.1, "w": ctx.selection.2, "h": ctx.selection.3, "lines": ctx.lines, "translation": ctx.translation }));
-    queue(ui.notify(event, &payload, &ctx));
-}
-
-/// Lets plugins correct freshly recognised text; the marks are dropped when the lines changed in number.
-fn ui_transform_ocr(st: &State, source: Source, result: Result<Vec<String>, String>, marks: Vec<Vec<crate::ocr::Mark>>) -> (Result<Vec<String>, String>, Vec<Vec<crate::ocr::Mark>>) {
-    let (Some(ui), Ok(lines)) = (&st.ui, &result) else { return (result, marks) };
-    let name = if source == Source::Fast { "fast" } else { "accurate" };
-    let (new, requests) = ui.transform_ocr(lines, name, &ui_context(st));
-    queue(requests);
-    match new {
-        Some(new) if new.len() == lines.len() => (Ok(new), marks),
-        Some(new) => (Ok(new), Vec::new()),
-        None => (result, marks),
-    }
-}
-
-/// Renders the panels that are switched on again (their content depends on selection and text).
-fn refresh_panels(st: &mut State) {
-    let Some(ui) = &st.ui else { return };
-    let ctx = ui_context(st);
-    let mut lines = std::collections::HashMap::new();
-    for key in &st.open_panels {
-        if let Some(i) = ui.panels.iter().position(|p| &p.key == key) {
-            lines.insert(key.clone(), ui.render_panel(i, &ctx));
-        }
-    }
-    st.panel_lines = lines;
-}
-
-/// A button of a plugin was pressed: a panel toggles, anything else runs the plugin's handler.
-unsafe fn plugin_click(hwnd: HWND, id: &str) {
-    STATE.with(|s| {
-        let mut b = s.borrow_mut();
-        let Some(st) = b.as_mut() else { return };
-        st.plugin_notice = None;
-        let Some(ui) = &st.ui else {
-            eprintln!("button {id} does nothing");
-            return;
-        };
-        if ui.is_panel(id) {
-            if let Some(at) = st.open_panels.iter().position(|k| k == id) {
-                st.open_panels.remove(at);
-            } else {
-                st.open_panels.push(id.to_string());
-            }
-        } else if ui.owns(id) {
-            let requests = ui.click(id, &ui_context(st));
-            queue(requests);
-        }
-        refresh_panels(st);
-    });
-    run_pending(hwnd);
-}
-
-/// Carries out what plugins asked for: notices, text on the clipboard, built-in actions.
-unsafe fn run_pending(hwnd: HWND) {
-    use super::super::uiext::Request;
-    for _ in 0..8 {
-        let batch: Vec<Request> = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        if batch.is_empty() {
-            return;
-        }
-        for r in batch {
-            match r {
-                Request::Notify(text) => STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        st.plugin_notice = Some(text);
-                    }
-                }),
-                Request::Copy(text) => {
-                    if !copy_text(hwnd, &text) {
-                        eprintln!("a plugin asked to copy text; the clipboard refused");
-                    }
-                }
-                Request::Run(action) => {
-                    let id: &'static str = match action.as_str() {
-                        "copy" => "copy",
-                        "save" => "save",
-                        "pin" => "pin",
-                        "ocr" => "ocr",
-                        "translate" => "translate",
-                        _ => "cancel",
-                    };
-                    run_action(hwnd, id);
-                }
-            }
-        }
-    }
-    PENDING.with(|p| p.borrow_mut().clear()); // a plugin that keeps asking for more is cut off
-}
-
-/// Colours the plugins chose.
-fn apply_theme(st: &mut State, host: &super::uihost::UiHost) {
-    // SAFETY: plain GDI brush creation and deletion on brushes this state owns.
-    unsafe {
-        if let Some((r, g, b)) = host.theme.accent {
-            DeleteObject(st.accent);
-            st.accent = CreateSolidBrush(rgb(r, g, b));
-            st.pal.active = (r as u32) << 16 | (g as u32) << 8 | b as u32;
-        }
-        if let Some((r, g, b)) = host.theme.bar {
-            st.pal.bg = (r as u32) << 16 | (g as u32) << 8 | b as u32;
-        }
-    }
-}
-
-/// The plugins' buttons as a row under the result panel; returns the bottom edge of what was drawn.
-unsafe fn draw_plugin_strip(dc: HDC, st: &State, panel: Rect) -> i32 {
-    st.strip_rects.borrow_mut().clear();
-    let buttons = st.ui.as_ref().map(|u| u.strip()).unwrap_or_default();
-    if buttons.is_empty() {
-        return panel.bottom();
-    }
-    let old = SelectObject(dc, st.font);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, cr(st.pal.text));
-    let (w, h, gap) = (toolbar::BUTTON, toolbar::BUTTON, toolbar::GAP);
-    let y = (panel.bottom() + 6).min(st.height - h).max(0);
-    let active = CreateSolidBrush(cr(st.pal.active));
-    let mut x = panel.x;
-    let mut rects = st.strip_rects.borrow_mut();
-    for (id, glyph) in buttons {
-        if x + w > st.width {
-            break;
-        }
-        let r = Rect { x, y, w, h };
-        chrome_box(dc, st, r);
-        if st.open_panels.contains(&id) {
-            FillRect(dc, &to_rect(r), active);
-        }
-        let mut rc = to_rect(r);
-        DrawTextW(dc, wide(&glyph).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        rects.push((r, id));
-        x += w + gap;
-    }
-    DeleteObject(active);
-    SelectObject(dc, old);
-    y + h
-}
-
-/// Plugin panels: text boxes beside the selection (right, or below the toolbar), side by side.
-unsafe fn draw_plugin_panels(dc: HDC, st: &State, sel: Rect, below: i32) {
-    let Some(ui) = &st.ui else { return };
-    let (mut right_y, mut bottom_x) = (sel.y, sel.x);
-    for key in &st.open_panels {
-        let Some(def) = ui.panels.iter().find(|p| &p.key == key) else { continue };
-        let lines = st.panel_lines.get(key).cloned().unwrap_or_default();
-        let text = std::iter::once(def.title.clone()).chain(lines).collect::<Vec<_>>().join("\n");
-        let (wtext, lw, lh) = measure_label(dc, st, &text, (420, 480));
-        let (x, y) = if def.bottom {
-            let p = (bottom_x, (below + 6).min(st.height - lh).max(0));
-            bottom_x += lw + 6;
-            p
-        } else {
-            let x = if sel.right() + 8 + lw <= st.width { sel.right() + 8 } else { (sel.x - 8 - lw).max(0) };
-            let p = (x, right_y.min(st.height - lh).max(0));
-            right_y += lh + 6;
-            p
-        };
-        paint_label(dc, st, &wtext, x.min(st.width - lw).max(0), y, lw, lh);
-        st.panel_rects.borrow_mut().push(Rect { x, y, w: lw, h: lh });
+        other => eprintln!("button {other} does nothing"),
     }
 }
 
@@ -2507,6 +2355,31 @@ unsafe fn draw_handles(dc: HDC, st: &State, ed: &Editing) {
 }
 
 
+/// The frame and the handles of the selected annotation: squares, and a round dot for the corners of a rectangle.
+unsafe fn draw_item_handles(dc: HDC, st: &State) {
+    let Some(a) = st.selected.and_then(|i| st.doc.items().get(i)) else { return };
+    let (l, t, r, b) = annot::bbox(a);
+    let pad = 3;
+    let frame = RECT { left: l as i32 - pad, top: t as i32 - pad, right: r as i32 + pad + 1, bottom: b as i32 + pad + 1 };
+    if !matches!(a.kind, Kind::Line { .. }) {
+        FrameRect(dc, &frame, st.accent);
+    }
+    for (grip, (x, y)) in annot::grips(a) {
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        if matches!(grip, annot::Grip::Radius | annot::Grip::Bend) {
+            let old_pen = SelectObject(dc, CreatePen(PS_SOLID, 2, cr(crate::chrome::accent())));
+            let old_brush = SelectObject(dc, CreateSolidBrush(cr(crate::chrome::accent())));
+            Ellipse(dc, x - 6, y - 6, x + 6, y + 6);
+            DeleteObject(SelectObject(dc, old_pen));
+            DeleteObject(SelectObject(dc, old_brush));
+        } else {
+            let hr = RECT { left: x - 4, top: y - 4, right: x + 5, bottom: y + 5 };
+            FillRect(dc, &hr, st.white);
+            FrameRect(dc, &hr, st.accent);
+        }
+    }
+}
+
 /// Draws the icon `id` centred in `rc`, in `fg` on the button colour `bg` (both 0xRRGGBB); false when
 /// there is none.
 unsafe fn draw_icon(dc: HDC, id: &str, rc: RECT, fg: u32, bg: u32) -> bool {
@@ -2536,7 +2409,7 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
         if it.primary {
             FillRect(dc, &rc, purple);
             (bg, fg) = (st.pal.active, st.pal.on_active);
-        } else if st.tool == Some(it.id) || st.open_panels.iter().any(|k| k == it.id) {
+        } else if st.tool == Some(it.id) {
             FillRect(dc, &rc, active);
             (bg, fg) = (st.pal.active, st.pal.on_active);
         } else if ed.hover_item == Some(i) && enabled {
@@ -2696,7 +2569,8 @@ unsafe fn draw_help(dc: HDC, st: &State) {
     // no background; the grey frame only while the mouse is on the card
     let framed = st.help_hover;
     if framed {
-        chrome_glass(dc, st, card, 0xD0);
+        // opaque: the screen behind (other text) must not show through the list being read
+        chrome_box(dc, st, card);
     }
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
@@ -2876,7 +2750,6 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
             }
             _ => {
                 let id = match it.id {
-                    "corner" if st.opts.corner > 0.01 => "corner:round",
                     "dash" if st.opts.dashed => "dash:dashed",
                     other => other,
                 };
@@ -2952,9 +2825,9 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
                 DeleteObject(b);
             }
         }
-        PopupKind::Slider { which, layout } => {
+        PopupKind::Slider { layout, .. } => {
             let t = layout.track;
-            let (min, max, value) = if *which == "size" { size_spec(st) } else { (0.0, 1.0, st.opts.corner) };
+            let (min, max, value) = size_spec(st);
             let knob = picker::slider_knob(t, value, min, max);
             let groove = CreateSolidBrush(cr(st.pal.line));
             let mid = t.y + t.h / 2;
@@ -2963,37 +2836,30 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             DeleteObject(groove);
             FillRect(dc, &RECT { left: knob - 4, top: t.y, right: knob + 5, bottom: t.bottom() }, st.dark);
             FillRect(dc, &RECT { left: knob - 3, top: t.y + 1, right: knob + 4, bottom: t.bottom() - 1 }, st.white);
-            // the preview: the stroke as it will be drawn, or a rectangle with this corner
+            // the preview: the stroke as it will be drawn
             let (pw, ph) = (layout.preview.w, layout.preview.h);
             let mut buf = vec![0u8; (pw * ph * 4) as usize];
             for px in buf.chunks_exact_mut(4) {
                 px.copy_from_slice(&[st.pal.bg as u8, (st.pal.bg >> 8) as u8, (st.pal.bg >> 16) as u8, 255]); // the panel colour, as BGRA
             }
             let mut surface = Surface { data: &mut buf, w: pw, h: ph };
-            let a = if *which == "size" && matches!(st.tool, Some("text") | Some("number") | Some("eraser") | Some("local")) && st.opts.local != "marker" {
+            let a = if matches!(st.tool, Some("text") | Some("number") | Some("eraser") | Some("local")) && st.opts.local != "marker" {
                 // not a line: a disc as big as the size says, or the text itself
                 if st.tool == Some("text") {
                     let mask = textmask::render(&oxelis_i18n::t("ov.text_sample"), (st.opts.text_px as i32).min(ph - 6), false);
-                    Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), mask, border: false }, color: st.opts.color, width: 1.0, dashed: false }
+                    Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), text: String::new(), mask, border: false }, color: st.opts.color, width: 1.0, dashed: false }
                 } else {
                     let r = (value / 2.0).clamp(2.0, ph as f32 / 2.0 - 2.0);
                     let pts: Vec<(f32, f32)> = (0..40).map(|i| (pw as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).cos(), ph as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).sin())).collect();
                     Annotation { kind: Kind::Freeform(pts), color: if st.tool == Some("eraser") { 0xFFFFFF } else { st.opts.color }, width: 2.0, dashed: false }
                 }
-            } else if *which == "size" {
+            } else {
                 let w = if st.tool == Some("local") { value / 2.0 } else { value };
-                let mut a = Annotation { kind: Kind::Line { a: (14.0, ph as f32 / 2.0), b: (pw as f32 - 14.0, ph as f32 / 2.0), heads: 0 }, color: st.opts.color, width: w.min(ph as f32 - 4.0), dashed: st.opts.dashed && st.tool != Some("local") };
+                let mut a = Annotation { kind: Kind::Line { a: (14.0, ph as f32 / 2.0), b: (pw as f32 - 14.0, ph as f32 / 2.0), heads: 0, bend: (0.0, 0.0) }, color: st.opts.color, width: w.min(ph as f32 - 4.0), dashed: st.opts.dashed && st.tool != Some("local") };
                 if st.tool == Some("local") {
                     a.kind = Kind::Marker(vec![(14.0, ph as f32 / 2.0), (pw as f32 - 14.0, ph as f32 / 2.0)]);
                 }
                 a
-            } else {
-                Annotation {
-                    kind: Kind::Shape(ShapeKind::Rect, (14.0, 5.0), (pw as f32 - 14.0, ph as f32 - 5.0), st.opts.corner),
-                    color: st.opts.color,
-                    width: st.opts.width.min(6.0),
-                    dashed: st.opts.dashed,
-                }
             };
             annot::draw(&mut surface, &a, (0, 0));
             blit(dc, layout.preview.x, layout.preview.y, pw, ph, &buf);
@@ -3001,7 +2867,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             let old = SelectObject(dc, st.font);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, cr(st.pal.text));
-            let label = if *which == "size" { format!("{}", value as i32) } else { format!("{}%", (st.opts.corner * 100.0).round() as i32) };
+            let label = format!("{}", value as i32);
             let mut lr = RECT { left: layout.frame.x, top: layout.preview.y, right: layout.frame.right() - 12, bottom: layout.preview.bottom() };
             DrawTextW(dc, wide(&label).as_ptr(), -1, &mut lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old);
@@ -3014,7 +2880,7 @@ unsafe fn paint(hwnd: HWND) {
     let typing = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some()));
     ime_follow(typing);
     caret_timer(hwnd, typing);
-    let scanning = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| !st.calm && st.chosen.is_some() && (st.phase == Phase::Recognizing || st.accurate_pending)));
+    let scanning = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| !st.calm && st.chosen.is_some() && st.phase == Phase::Recognizing));
     scan_timer(hwnd, scanning);
     let sliding = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.slide > 0 || st.flash > 0));
     slide_timer(hwnd, sliding);
@@ -3061,11 +2927,9 @@ unsafe fn paint(hwnd: HWND) {
                         draw_label(mem, st, &select::label_text(ed.rect, st.origin), Some(ed.rect));
                         draw_extras(mem, st, ed);
                         draw_handles(mem, st, ed);
+                        draw_item_handles(mem, st);
                         draw_toolbar(mem, st, ed);
-                        let (origin, _, _, bar_h) = bar_geometry(ed, st.width, st.height);
-                        let below = if ed.hidden { ed.rect.bottom() } else { origin.1 + bar_h + options_geometry(st).map_or(0, |o| o.4 + 2) };
                         st.panel_rects.borrow_mut().clear();
-                        draw_plugin_panels(mem, st, ed.rect, below);
                         // the picker's panel last: nothing may cover it
                         if st.tool == Some("pick") {
                             draw_loupe(mem, st);
@@ -3075,15 +2939,12 @@ unsafe fn paint(hwnd: HWND) {
                 Phase::Recognizing | Phase::Result => {
                     if let Some(c) = &st.chosen {
                         reveal(c.rect);
-                        if !st.calm && (st.phase == Phase::Recognizing || st.accurate_pending) {
+                        if !st.calm && st.phase == Phase::Recognizing {
                             draw_scan(mem, st, c.rect);
                         }
                         draw_label(mem, st, &select::label_text(c.rect, st.origin), Some(c.rect));
                         let panel = draw_panel(mem, st, c.rect);
-                        let second = draw_translation(mem, st, panel);
-                        *st.panel_rects.borrow_mut() = std::iter::once(panel).chain(second).collect();
-                        let strip_bottom = draw_plugin_strip(mem, st, panel);
-                        draw_plugin_panels(mem, st, c.rect, strip_bottom + 6);
+                        *st.panel_rects.borrow_mut() = vec![panel];
                     }
                 }
             }
@@ -3091,7 +2952,7 @@ unsafe fn paint(hwnd: HWND) {
             if st.help && st.phase != Phase::Selecting {
                 draw_help(mem, st);
             }
-            if let (Some(text), true) = (&st.plugin_notice, st.phase != Phase::Selecting) {
+            if let (Some(text), true) = (&st.hint, st.phase != Phase::Selecting) {
                 draw_label(mem, st, text, None);
             }
             BitBlt(hdc, pr.left, pr.top, pw, ph, mem, pr.left, pr.top, SRCCOPY);
@@ -3139,12 +3000,12 @@ unsafe fn draw_scan(dc: HDC, st: &State, sel: Rect) {
         let band = Rect { x: sel.x, y: y - 3 * (k + 1), w: sel.w, h: 3 };
         let (top, bottom) = (band.y.max(sel.y), band.bottom().min(sel.bottom()));
         if bottom > top {
-            blend_rect(dc, Rect { y: top, h: bottom - top, ..band }, crate::chrome::ACCENT, (0x58 - k * 7) as u8);
+            blend_rect(dc, Rect { y: top, h: bottom - top, ..band }, crate::chrome::accent(), (0x58 - k * 7) as u8);
         }
     }
     let (top, bottom) = (y.max(sel.y), (y + 2).min(sel.bottom()));
     if bottom > top {
-        blend_rect(dc, Rect { x: sel.x, y: top, w: sel.w, h: bottom - top }, crate::chrome::ACCENT, 0xE0);
+        blend_rect(dc, Rect { x: sel.x, y: top, w: sel.w, h: bottom - top }, crate::chrome::accent(), 0xE0);
     }
 }
 
@@ -3159,48 +3020,80 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     };
     let old = SelectObject(dc, st.mono);
     let line_h = text_size(dc, "Ag").1.max(14) + 2;
-    let max_lines = (((st.height - 160) / line_h).max(3)) as usize;
-    st.visible.set(max_lines);
+    // the panel is as tall as the selection it is compared with (the wheel scrolls what does not fit)
+    let default_lines = (((sel.h - 22) / line_h).max(3)) as usize;
+    // the panel is a grid: every character sits in a cell of this width, a CJK character in two
+    let cell_w = text_size(dc, "M").0.max(6);
+    st.cell_w.set(cell_w);
     let total = body.len();
+    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
+    SelectObject(dc, st.font);
+    let hint_h = text_size(dc, "Ag").1;
+    // The key list is not repeated on the panel (F1 shows it): its line would make the panel as
+    // wide as the sentence. Only a short line shows: a notice, "recognizing", the scroll position.
+    let hint_w = [oxelis_i18n::t("ov.panel.hint_close"), st.notice.map(oxelis_i18n::t).unwrap_or_default()]
+        .iter()
+        .map(|h| text_size(dc, h).0)
+        .max()
+        .unwrap_or(0);
+    // as wide as the selection, wider only for text that would not fit
+    let pw = (body_w.max(hint_w) + 28).max(sel.w).clamp(200, st.width - 20);
+    let hint_row = if st.notice.is_some() || !ready || total > default_lines { hint_h + 8 } else { 0 };
+    let overhead = hint_row + 22;
+
+    // Where the panel goes: never over the selection, which is what the text is compared with.
+    // Below, above, right, left of it; failing that, below or above with fewer lines (the wheel
+    // scrolls the rest); only when nothing else is left, over it.
+    let mut lines = default_lines.min(total).max(1);
+    if overhead + lines as i32 * line_h > sel.h {
+        lines = (((sel.h - overhead) / line_h).max(3) as usize).min(lines);
+    }
+    let mut min_h = sel.h;
+    let full_h = (overhead + lines as i32 * line_h).max(min_h);
+    let side_y = sel.y.clamp(10, (st.height - full_h - 10).max(10));
+    let (x, y) = if sel.bottom() + 12 + full_h <= st.height - 10 {
+        (sel.x.clamp(10, (st.width - pw - 10).max(10)), sel.bottom() + 12)
+    } else if sel.y - 12 - full_h >= 10 {
+        (sel.x.clamp(10, (st.width - pw - 10).max(10)), sel.y - 12 - full_h)
+    } else if sel.right() + 12 + pw <= st.width - 10 {
+        (sel.right() + 12, side_y)
+    } else if sel.x - 12 - pw >= 10 {
+        (sel.x - 12 - pw, side_y)
+    } else {
+        let below = st.height - 10 - (sel.bottom() + 12);
+        let above = sel.y - 12 - 10;
+        let (room, at_bottom) = if below >= above { (below, true) } else { (above, false) };
+        let fit = ((room - overhead) / line_h).max(0) as usize;
+        let x = sel.x.clamp(10, (st.width - pw - 10).max(10));
+        if fit >= 4 {
+            lines = fit.min(lines);
+            min_h = 0;
+            let h = overhead + lines as i32 * line_h;
+            (x, if at_bottom { sel.bottom() + 12 } else { sel.y - 12 - h })
+        } else {
+            (x, (st.height - full_h - 10).max(10)) // no room anywhere: overlay the selection
+        }
+    };
+    let max_lines = lines.max(1);
+    st.visible.set(max_lines);
     let start = if total > max_lines { st.scroll.min(total - max_lines) } else { 0 };
     if total > max_lines {
         body = body[start..start + max_lines].to_vec();
     }
-    let tag = match (st.source, st.accurate_pending) {
-        (Some(Source::Fast), true) => oxelis_i18n::t("ov.panel.tag_quick"),
-        (Some(Source::Accurate), _) if st.ppocr.is_some() => oxelis_i18n::t("ov.panel.tag_accurate"),
-        _ => String::new(),
-    };
     let hint = match (st.notice, ready, total > max_lines) {
         (Some(n), _, _) => oxelis_i18n::t(n),
         (None, true, true) => {
             oxelis_i18n::tf("ov.panel.hint_scroll", &[&(start + 1), &(start + max_lines), &total])
         }
-        (None, true, false) => oxelis_i18n::tf("ov.panel.hint_main", &[&if st.alt.is_some() { oxelis_i18n::t("ov.panel.hint_tab") } else { String::new() }]),
+        (None, true, false) => String::new(),
         (None, false, _) => oxelis_i18n::t("ov.panel.hint_close"),
     };
-    // the panel is a grid: every character sits in a cell of this width, a CJK character in two
-    let cell_w = text_size(dc, "M").0.max(6);
-    st.cell_w.set(cell_w);
-    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
-    SelectObject(dc, st.font);
-    let hint = format!("{tag}{hint}");
-    let (hint_w, hint_h) = text_size(dc, &hint);
-
-    let pw = (body_w.max(hint_w) + 28).clamp(200, st.width - 20);
-    let ph = hint_h + 8 + body.len() as i32 * line_h + 22;
-    let x = sel.x.clamp(10, (st.width - pw - 10).max(10));
-    let y = if sel.bottom() + 12 + ph <= st.height - 10 {
-        sel.bottom() + 12
-    } else if sel.y - 12 - ph >= 10 {
-        sel.y - 12 - ph
-    } else {
-        (st.height - ph - 10).max(10) // no room on either side: overlay the selection
-    };
+    let ph = (overhead + body.len() as i32 * line_h).max(min_h);
     let panel = Rect { x, y, w: pw, h: ph };
     chrome_box(dc, st, panel);
+    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
 
-    let top = y + 8 + hint_h + 8;
+    let top = y + 8 + hint_row;
     if st.grid && !body.is_empty() {
         // one cell per character (a CJK character spans two): the layout's own grid made visible
         let gb = CreateSolidBrush(cr(st.pal.grid));
@@ -3216,32 +3109,21 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
         DeleteObject(gb);
     }
 
-    // stretches the engine was unsure about get a tinted cell background: amber for "check this",
-    // red for "probably wrong"
-    if st.source == Some(Source::Accurate) || !st.marks.is_empty() {
-        let (amber, red) = (CreateSolidBrush(cr(st.pal.amber)), CreateSolidBrush(cr(st.pal.red)));
-        for (i, _) in body.iter().enumerate() {
-            let Some(marks) = st.marks.get(start + i) else { continue };
-            for &(c0, c1, score) in marks {
-                let r = RECT {
-                    left: x + 14 + c0 as i32 * cell_w,
-                    top: top + i as i32 * line_h,
-                    right: x + 14 + c1 as i32 * cell_w,
-                    bottom: top + (i as i32 + 1) * line_h,
-                };
-                FillRect(dc, &r, if score < 0.75 { red } else { amber });
-            }
-        }
-        DeleteObject(amber);
-        DeleteObject(red);
-    }
-
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, cr(st.pal.dim));
-    let wh = wide(&hint);
-    let mut hr = RECT { left: x + 14, top: y + 8, right: x + pw - 14, bottom: y + 8 + hint_h };
-    DrawTextW(dc, wh.as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_NOPREFIX);
+    if !hint.is_empty() {
+        let wh = wide(&hint);
+        let mut hr = RECT { left: x + 14, top: y + 8, right: x + pw - 14, bottom: y + 8 + hint_h };
+        DrawTextW(dc, wh.as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_NOPREFIX);
+    }
 
+    // the stretches the recognition was not sure about are backed with amber, under the text
+    for i in 0..body.len() {
+        for &(c0, c1, _) in st.marks.get(start + i).map(|m| m.as_slice()).unwrap_or(&[]) {
+            let cell = Rect { x: x + 14 + c0 as i32 * cell_w - 1, y: top + i as i32 * line_h, w: (c1 - c0) as i32 * cell_w + 2, h: line_h };
+            blend_rect(dc, cell, 0xF2A900, 0x8C);
+        }
+    }
     SelectObject(dc, st.mono);
     SetTextColor(dc, cr(st.pal.text));
     for (i, line) in body.iter().enumerate() {
@@ -3249,81 +3131,6 @@ unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
     }
     SelectObject(dc, old);
     panel
-}
-
-/// The translation next to the original: to its right if there is room, else below, else above.
-/// Rows line up with the original's rows (same row height, same scroll position).
-unsafe fn draw_translation(dc: HDC, st: &State, original: Rect) -> Option<Rect> {
-    if !st.show_translation && !st.translating {
-        return None;
-    }
-    let (title, mut body): (String, Vec<String>) = match &st.translation {
-        None => (oxelis_i18n::t("ov.tr.title"), vec![oxelis_i18n::t("ov.tr.working")]),
-        Some(Ok((_, lines))) if lines.is_empty() => (oxelis_i18n::t("ov.tr.title"), vec![oxelis_i18n::t("ov.tr.nothing")]),
-        Some(Ok((engine, lines))) => (oxelis_i18n::tf("ov.tr.title_engine", &[&engine]), lines.clone()),
-        Some(Err(e)) => {
-            // a message is text like any other: break it to the room the screen has
-            // no wider than the original panel: a message is no reason for a panel across the screen
-            let room = (((original.w - 28).min(st.width - 80)) / st.cell_w.get().max(6)).max(30) as usize;
-            (oxelis_i18n::t("ov.tr.failed"), oxelis_translate::render::wrap(e, room))
-        }
-    };
-    // the news of the copy command belongs to this panel
-    let title = match st.notice {
-        Some(n) if n.starts_with("ov.notice.translation_") => format!("{title}   {}", oxelis_i18n::t(n)),
-        _ => title,
-    };
-    let old = SelectObject(dc, st.mono);
-    let line_h = text_size(dc, "Ag").1.max(14) + 2;
-    let cell_w = text_size(dc, "M").0.max(6);
-    let max_lines = st.visible.get().max(3);
-    let total = body.len();
-    let start = if total > max_lines { st.scroll.min(total - max_lines) } else { 0 };
-    if total > max_lines {
-        body = body[start..start + max_lines].to_vec();
-    }
-    SelectObject(dc, st.font);
-    let (title_w, title_h) = text_size(dc, &title);
-    SelectObject(dc, st.mono);
-    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
-    let tw = (body_w.max(title_w) + 28).clamp(160, st.width - 20);
-    let th = title_h + 8 + body.len() as i32 * line_h + 22;
-    let (x, y) = if original.right() + 10 + tw <= st.width - 10 {
-        (original.right() + 10, original.y)
-    } else if original.bottom() + 10 + th <= st.height - 10 {
-        (original.x, original.bottom() + 10)
-    } else if original.y - 10 - th >= 10 {
-        (original.x, original.y - 10 - th)
-    } else {
-        (original.x, (st.height - th - 10).max(10))
-    };
-    let panel = Rect { x, y, w: tw, h: th };
-    chrome_box(dc, st, panel);
-    let top = y + 8 + title_h + 8;
-    if st.grid && !body.is_empty() {
-        let gb = CreateSolidBrush(cr(st.pal.grid));
-        let (gx, cols) = (x + 14, body_w / cell_w);
-        for c in 0..=cols {
-            FillRect(dc, &RECT { left: gx + c * cell_w, top, right: gx + c * cell_w + 1, bottom: top + body.len() as i32 * line_h }, gb);
-        }
-        for l in 0..=body.len() as i32 {
-            FillRect(dc, &RECT { left: gx, top: top + l * line_h, right: gx + cols * cell_w + 1, bottom: top + l * line_h + 1 }, gb);
-        }
-        DeleteObject(gb);
-    }
-    SetBkMode(dc, TRANSPARENT as i32);
-    SelectObject(dc, st.font);
-    SetTextColor(dc, cr(st.pal.dim));
-    let wt = wide(&title);
-    let mut tr = RECT { left: x + 14, top: y + 8, right: x + tw - 14, bottom: y + 8 + title_h };
-    DrawTextW(dc, wt.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, st.mono);
-    SetTextColor(dc, cr(st.pal.text));
-    for (i, line) in body.iter().enumerate() {
-        draw_grid_line(dc, line, (x + 14, top + i as i32 * line_h), (cell_w, line_h), (st.mono, st.cjk));
-    }
-    SelectObject(dc, old);
-    Some(panel)
 }
 
 /// Measures a (possibly multi-line) label and returns `(text, width, height)` including padding.

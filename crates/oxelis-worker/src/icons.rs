@@ -65,7 +65,7 @@ fn sq(x: f32, y: f32, s: f32) -> Vec<(f32, f32)> {
     vec![(x, y), (x + s, y), (x + s, y + s), (x, y + s)]
 }
 
-/// The parts of the icon `id`, or None for an id without one (a plugin's button keeps its own text).
+/// The parts of the icon `id`, or None for an id without one.
 fn parts(id: &str) -> Option<Vec<Part>> {
     let p = match id {
         "shape" => vec![Line(rrect(3.5, 5.5, 11.0, 11.0, 1.5), true), Line(circle(15.0, 14.5, 5.5), true)],
@@ -119,16 +119,6 @@ fn parts(id: &str) -> Option<Vec<Part>> {
             Line(vec![(6.5, 17.5), (4.2, 19.8)], false),
             Line(vec![(11.0, 6.5), (17.5, 13.0)], false),
         ],
-        "translate" => vec![
-            // a Latin letter and a CJK-style character, with one stroke that joins them
-            Line(vec![(3.5, 17.5), (7.5, 6.5), (11.5, 17.5)], false),
-            Line(vec![(5.0, 13.5), (10.0, 13.5)], false),
-            Line(vec![(13.5, 8.5), (21.0, 8.5)], false),
-            Line(vec![(17.2, 6.0), (17.2, 8.5)], false),
-            Line(vec![(15.0, 8.5), (16.0, 12.0), (19.0, 15.0), (21.0, 15.5)], false),
-            Line(vec![(20.0, 8.5), (18.5, 12.5), (15.0, 16.0)], false),
-            Line(vec![(12.5, 20.5), (21.0, 20.5)], false),
-        ],
         "ocr" => vec![
             Line(vec![(4.0, 9.0), (4.0, 4.0), (9.0, 4.0)], false),
             Line(vec![(15.0, 4.0), (20.0, 4.0), (20.0, 9.0)], false),
@@ -164,13 +154,6 @@ fn parts(id: &str) -> Option<Vec<Part>> {
         "border" => vec![Line(rrect(3.0, 6.0, 18.0, 12.0, 1.5), true), Line(vec![(9.0, 10.0), (15.0, 10.0)], false), Line(vec![(12.0, 10.0), (12.0, 15.0)], false)],
         "dash" => vec![Line(vec![(4.0, 12.0), (20.0, 12.0)], false)],
         "dash:dashed" => vec![Line(vec![(3.5, 12.0), (7.5, 12.0)], false), Line(vec![(10.0, 12.0), (14.0, 12.0)], false), Line(vec![(16.5, 12.0), (20.5, 12.0)], false)],
-        "corner" => vec![Line(vec![(5.0, 20.0), (5.0, 5.0), (20.0, 5.0)], false)],
-        "corner:round" => {
-            let mut v = vec![(5.0, 20.0)];
-            v.extend(arc(15.0, 15.0, 10.0, 180.0, 270.0));
-            v.push((20.0, 5.0));
-            vec![Line(v, false)]
-        }
         _ => return None,
     };
     Some(p)
@@ -228,8 +211,8 @@ mod tests {
     use super::*;
 
     const ALL: &[&str] = &[
-        "shape", "text", "number", "line", "pen", "eraser", "undo", "redo", "clear", "local", "pick", "translate", "ocr", "help", "pin", "copy", "save", "cancel", "shape:rect",
-        "shape:ellipse", "shape:triangle", "shape:star", "shape:free", "line:plain", "line:arrow", "line:double", "border", "dash", "dash:dashed", "corner", "corner:round",
+        "shape", "text", "number", "line", "pen", "eraser", "undo", "redo", "clear", "local", "pick", "ocr", "help", "pin", "copy", "save", "cancel", "shape:rect",
+        "shape:ellipse", "shape:triangle", "shape:star", "shape:free", "line:plain", "line:arrow", "line:double", "border", "dash", "dash:dashed",
         "local:mosaic", "local:lens", "local:focus", "local:marker",
     ];
 

@@ -1,6 +1,6 @@
 //! Interface languages (docs/design.md 30.20). Every text the user sees is looked up by a key in a
 //! catalog. Two catalogs are built in (`en`, the fallback, and `zh-CN`); further languages are
-//! language-pack plugins that bring a catalog of their own. A key missing from the chosen language
+//! added as one more catalog file. A key missing from the chosen language
 //! falls back to English, and a key missing there is shown as it is, so that a gap is visible and
 //! never blank.
 //!
@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 /// Catalog format, one entry per line: `key = value`. `#` starts a comment line. In values `\n` is
 /// a line break, `\s` a space (to keep leading or trailing spaces) and `\\` a backslash.
@@ -74,21 +74,19 @@ fn unescape(v: &str) -> String {
 pub const EN: &str = include_str!("../locales/en.lang");
 pub const ZH_CN: &str = include_str!("../locales/zh-CN.lang");
 
-/// A language supplied by a plugin.
-#[derive(Clone, Debug)]
-pub struct Pack {
-    /// BCP 47 code such as `ja` or `pt-BR`.
-    pub code: String,
-    pub text: String,
-}
-
 struct Active {
     code: String,
     chosen: Catalog,
     english: Catalog,
 }
 
-static ACTIVE: OnceLock<Active> = OnceLock::new();
+/// Swappable so the settings window can change language without a restart.
+static ACTIVE: Mutex<Option<Arc<Active>>> = Mutex::new(None);
+
+fn build(requested: &str) -> Active {
+    let code = choose(requested, &["en", "zh-CN"]).unwrap_or_else(|| "en".to_string());
+    Active { chosen: Catalog::parse(if code == "zh-CN" { ZH_CN } else { EN }), english: Catalog::parse(EN), code }
+}
 
 /// The language that serves `requested` (a locale name such as `zh-CN`, `zh_TW`, `ja-JP`) among
 /// `available` codes: the same code, else the same language (`ja-JP` -> `ja`, `pt` -> `pt-BR`), else none.
@@ -110,16 +108,13 @@ pub fn choose(requested: &str, available: &[&str]) -> Option<String> {
     available.iter().find(|a| norm(a) == lang).or_else(|| available.iter().find(|a| norm(a).split('-').next() == Some(lang))).map(|a| a.to_string())
 }
 
-/// Selects the interface language once per process. `requested` is `OXELIS_LANG` or the system
-/// language; `packs` are the installed language-pack plugins. Returns the code in use.
-pub fn init(requested: &str, packs: &[Pack]) -> String {
-    let mut codes: Vec<&str> = vec!["en", "zh-CN"];
-    codes.extend(packs.iter().map(|p| p.code.as_str()));
-    let code = choose(requested, &codes).unwrap_or_else(|| "en".to_string());
-    let text = packs.iter().find(|p| p.code == code).map(|p| p.text.as_str()).unwrap_or(if code == "zh-CN" { ZH_CN } else { EN });
-    let active = Active { code: code.clone(), chosen: Catalog::parse(text), english: Catalog::parse(EN) };
-    let _ = ACTIVE.set(active);
-    current()
+/// Selects the interface language. `requested` is `OXELIS_LANG`, the settings file or the system
+/// language. Returns the code in use.
+pub fn init(requested: &str) -> String {
+    let a = Arc::new(build(requested));
+    let code = a.code.clone();
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+    code
 }
 
 /// The language in use (initialising from the environment and the system when nobody did).
@@ -127,12 +122,13 @@ pub fn current() -> String {
     active().code.clone()
 }
 
-fn active() -> &'static Active {
-    ACTIVE.get_or_init(|| {
+fn active() -> Arc<Active> {
+    let mut g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| {
         let requested = std::env::var("OXELIS_LANG").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(system_language);
-        let code = choose(&requested, &["en", "zh-CN"]).unwrap_or_else(|| "en".to_string());
-        Active { chosen: Catalog::parse(if code == "zh-CN" { ZH_CN } else { EN }), english: Catalog::parse(EN), code }
+        Arc::new(build(&requested))
     })
+    .clone()
 }
 
 /// The text for `key`.
@@ -194,15 +190,6 @@ pub fn system_language() -> String {
         }
     }
     "en".to_string()
-}
-
-/// The language code to translate into by default: the interface language, as a translation code.
-pub fn default_target_language() -> String {
-    let code = current();
-    match code.as_str() {
-        "zh-CN" => "zh-CN".to_string(),
-        other => other.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -311,11 +298,8 @@ mod tests {
 
     #[test]
     fn lookups_fall_back_to_english_and_then_to_the_key() {
-        let packs = [Pack { code: "xx".into(), text: "only.here = Only\n".into() }];
-        let code = init("xx", &packs);
-        assert_eq!(code, "xx");
-        assert_eq!(t("only.here"), "Only");
-        // a key the pack lacks is served by English, and an unknown key shows itself
+        assert_eq!(init("en"), "en");
+        // an unknown key shows itself
         assert_eq!(t("no.such.key"), "no.such.key");
         assert_eq!(tf("no.such.key", &[&1]), "no.such.key");
     }

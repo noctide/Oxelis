@@ -1,0 +1,46 @@
+{
+  "id": "theme-amber",
+  "name": "Amber theme",
+  "version": "0.1.0",
+  "author": "Oxelis",
+  "description": "Amber selection frame and a dark warm toolbar. The toolbar is placed above the selection when space permits.",
+  "main": "main.js",
+  "provides": [
+    "theme",
+    "layout"
+  ],
+  "settings": [
+    {
+      "type": "heading",
+      "label": { "en": "Colours", "zh-CN": "颜色" }
+    },
+    {
+      "key": "accent",
+      "type": "color",
+      "label": { "en": "Selection frame", "zh-CN": "选区边框" },
+      "desc": { "en": "The colour of the frame, handles and active tools.", "zh-CN": "选区边框、控制点和当前工具的颜色。" },
+      "default": "#ffb300"
+    },
+    {
+      "key": "bar",
+      "type": "color",
+      "label": { "en": "Toolbar background", "zh-CN": "工具条背景" },
+      "default": "#2a1f0d"
+    },
+    {
+      "type": "heading",
+      "label": { "en": "Layout", "zh-CN": "布局" }
+    },
+    {
+      "key": "position",
+      "type": "select",
+      "label": { "en": "Toolbar position", "zh-CN": "工具条位置" },
+      "desc": { "en": "Where the toolbar goes when there is room.", "zh-CN": "空间足够时工具条放在哪里。" },
+      "options": [
+        { "value": "top", "label": { "en": "Above the selection", "zh-CN": "选区上方" } },
+        { "value": "bottom", "label": { "en": "Below the selection", "zh-CN": "选区下方" } }
+      ],
+      "default": "top"
+    }
+  ]
+}
