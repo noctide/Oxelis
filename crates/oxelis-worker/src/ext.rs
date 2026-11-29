@@ -29,6 +29,19 @@ pub struct Plugin {
     pub timeout: Duration,
 }
 
+/// A command inside the plugin folder: no absolute path, no drive letter and no `..`, in either
+/// separator. Checked by shape rather than by the host platform, because the worker is a Windows
+/// program but its tests also run on Linux.
+fn program(cmd: &str) -> Option<&Path> {
+    if cmd.starts_with('/') || cmd.starts_with('\\') || cmd.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    if cmd.split(['/', '\\']).any(|part| part == "..") {
+        return None;
+    }
+    Some(Path::new(cmd))
+}
+
 /// Reads a manifest: `key = value` lines, `#` starts a comment. `name` and `command` are required;
 /// `args` (separated by spaces) and `timeout` (seconds) are optional. A relative `command` is
 /// relative to the plugin folder, and may not climb out of it.
@@ -51,12 +64,8 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin, String> {
     }
     let name = name.filter(|s| !s.is_empty()).ok_or("name is missing")?;
     let command = command.filter(|s| !s.is_empty()).ok_or("command is missing")?;
-    let path = PathBuf::from(&command);
-    if !path.is_absolute() && path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        return Err("command may not leave the plugin folder".into());
-    }
-    let command = if path.is_absolute() { path } else { dir.join(path) };
-    Ok(Plugin { name, dir: dir.to_path_buf(), command, args, timeout: Duration::from_secs(timeout) })
+    let path = program(&command).ok_or("command may not leave the plugin folder")?;
+    Ok(Plugin { name, dir: dir.to_path_buf(), command: dir.join(path), args, timeout: Duration::from_secs(timeout) })
 }
 
 /// The plugins in `root`, by folder name. A folder that does not parse is skipped.
@@ -188,6 +197,10 @@ mod tests {
         assert!(parse("command = a", &dir()).unwrap_err().contains("name"));
         assert!(parse("name = a", &dir()).unwrap_err().contains("command"));
         assert!(parse("name = a\ncommand = ..\\evil.exe", &dir()).unwrap_err().contains("leave"));
+        assert!(parse("name = a\ncommand = C:\\evil.exe", &dir()).unwrap_err().contains("leave"));
+        assert!(parse("name = a\ncommand = /evil.exe", &dir()).unwrap_err().contains("leave"));
+        assert!(parse("name = a\ncommand = sub/../evil.exe", &dir()).unwrap_err().contains("leave"));
+        assert!(parse("name = a\ncommand = sub\\run.exe", &dir()).is_ok(), "a subfolder stays inside");
         assert!(parse("name = a\ncommand = b\ntimeout = soon", &dir()).is_err());
         assert!(parse("just words", &dir()).unwrap_err().contains("line 1"));
     }
