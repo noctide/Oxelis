@@ -10,4 +10,4 @@ prototype/tests/web.png
 tools/winocr-test/images/code.png
 tools/winocr-test/images/table.png
 tools/winocr-test/images/web.png
-crates/oxelis-ml/tests/data/*.onnx
+ecosystem/crates/oxelis-ml/tests/data/*.onnx

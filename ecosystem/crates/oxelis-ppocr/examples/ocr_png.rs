@@ -4,7 +4,7 @@
 //!   cargo run --release -p oxelis-ppocr --example ocr_png -- \
 //!       <det.onnx> <rec.onnx> <dict.txt> <libonnxruntime> <image.png>...
 // the product's own text layout (engine independent), reused so the example shows what the app shows
-#[path = "../../oxelis-worker/src/ocr.rs"]
+#[path = "../../../../crates/oxelis-worker/src/ocr.rs"]
 #[allow(dead_code)]
 mod ocr;
 
@@ -115,7 +115,7 @@ fn main() {
         if std::env::var("PPOCR_LAYOUT").is_ok() {
             let words: Vec<ocr::Word> = boxes.iter().map(|b| ocr::Word { text: b.text.clone(), x: b.x, y: b.y, w: b.w, h: b.h, score: b.score }).collect();
             eprintln!("--- layout of {path}");
-            for l in ocr::layout(&words, ocr::LayoutMode::Lines) {
+            for l in ocr::layout_marked(&words, ocr::LayoutMode::Lines).0 {
                 eprintln!("|{l}");
             }
         }

@@ -12,7 +12,8 @@ target machine; most PCs already have it. Without it the DLL fails to load and t
 to Windows OCR.
 
 Result: the folder of the OCR model-pack plugin `paddleocr` (docs/design.md 30.12), to be copied to
-plugins/official/paddleocr/ :
+ecosystem/plugins/official/paddleocr/ (the official plugin source) or to
+%APPDATA%\\Oxelis\\plugins\\paddleocr\\ (installed):
   manifest.json  det.onnx  rec.onnx  dict.txt  onnxruntime.dll  onnxruntime_providers_shared.dll
 
 Licenses: the PaddleOCR models are Apache-2.0, ONNX Runtime is MIT.
@@ -99,10 +100,10 @@ def main() -> None:
         )
         for member in ORT_DLLS:
             extract(ort, member, out / Path(member).name)
-    manifest = Path(__file__).resolve().parent.parent / "plugins/official/paddleocr/manifest.json"
+    manifest = Path(__file__).resolve().parent.parent / "ecosystem/plugins/official/paddleocr/manifest.json"
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_bytes(manifest.read_bytes())
-    print(f"done. Copy the folder {out} to plugins/official/paddleocr/ (next to oxelis-worker.exe).")
+    print(f"done. Copy the folder {out} to ecosystem/plugins/official/paddleocr/ (plugin source) or to %APPDATA%\\Oxelis\\plugins\\paddleocr\\ (installed).")
 
 
 if __name__ == "__main__":

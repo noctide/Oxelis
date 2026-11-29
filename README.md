@@ -2,23 +2,32 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A resident screen capture, text recognition and translation tool for Windows, built as a small container with a plugin host.
+A resident screen capture, text recognition and translation tool for Windows: a small capture core, with the plugin platform kept in a separate workspace.
 
-**Principles**: top performance, a minimal resident footprint, and plugins for everything else. The program itself contains only screen capture, the selection and editor, text layout reconstruction and the plugin host. It contains no translation or OCR model; those capabilities are provided by plugins that the user installs. Every work of others is named as its owner names it, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+**Principles**: top performance, a minimal resident footprint, and plugins for everything else. The capture core contains only screen capture, the selection and editor, text layout reconstruction, system OCR, and the interface for calling plugins. It contains no plugin runtime, translation engine or OCR model. The plugin host, the translation pipeline and the official plugins live in [`ecosystem/`](ecosystem/) and are installed separately by the user. Every work of others is named as its owner names it, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Components
+
+### Capture core (`crates/`, built by the root workspace)
 
 | Component | Purpose |
 |---|---|
 | `oxelis-daemon` | Resident process: tray icon, global hotkey (default Ctrl+Shift+Y), instant capture; starts the worker on demand |
-| `oxelis-worker` | On-demand process: selection overlay and editor, text recognition, translation, plugin manager, pinned-picture host, and the command-line modes used by the MCP bridge |
-| `oxelis-host` | MCP bridge: lets AI assistants read and translate on-screen text (requires the `mcp-server` plugin) |
-| `oxelis-plugins` | Plugin host: manifests, permissions, QuickJS sandbox, signed catalog and installation |
-| `oxelis-ml` | ONNX Runtime backend for `oxelis.ml` |
-| `oxelis-ppocr` | Inference runner for the PP-OCR models published with PaddleOCR (the models come from the `paddleocr` plugin) |
+| `oxelis-worker` | On-demand process: selection overlay and editor, system OCR, pinned-picture host |
+| `oxelis-settings` | Settings window: general, hotkey, extensions and About; native drawing with UI Automation |
 | `oxelis-i18n` | Interface language: built-in English and Simplified Chinese; other languages come from language-pack plugins |
+| `oxelis-ipc` | Configuration file and the frame format shared by the core processes |
+
+### Plugin platform (`ecosystem/`, a separate workspace and product)
+
+| Component | Purpose |
+|---|---|
+| `oxelis-plugins` | Plugin host, manager and `plugind`: manifests, permissions, QuickJS sandbox, signed catalog and installation |
 | `oxelis-translate` | Translation pipeline: text blocks, engine interface, side-by-side layout |
-| `oxelis-ipc` | Frame format shared by the daemon and the worker |
+| `oxelis-ml` | ONNX Runtime backend for `oxelis.ml` |
+| `oxelis-ort` | The one ONNX Runtime environment shared by OCR and plugin models |
+| `oxelis-ppocr` | Inference runner for the PP-OCR models published with PaddleOCR (the models come from the `paddleocr` plugin) |
+| `oxelis-host` | MCP bridge: lets AI assistants read and translate on-screen text (requires the `mcp-server` plugin) |
 
 The plugin hub with the official plugins: [oxelis-meadow](https://github.com/noctide/Oxelis-meadow).
 
@@ -26,10 +35,11 @@ The plugin hub with the official plugins: [oxelis-meadow](https://github.com/noc
 
 | Path | Contents |
 |---|---|
-| `docs/design.md` | Design document (Chinese): architecture, process layers, OCR and translation, the plugin system, editor specification, measurements |
+| `crates/` | Capture core: daemon, worker, settings, i18n, ipc |
+| `ecosystem/` | Plugin platform: host, manager, plugind, translate, ML, PP-OCR, MCP bridge, official plugins |
+| `docs/design.md` | Design document (Chinese): architecture, process layers, OCR, the plugin system, editor specification, measurements |
 | `docs/verification-checklist.md` | Checklist for verification on a real Windows machine (Chinese) |
-| `plugins/official/` | Source of the official plugins |
-| `tools/` | Fetching the OCR model pack, generating the third-party notices, the repository guard, test scripts |
+| `tools/` | Core guard, repository guard, OCR model fetch, notices generation, test scripts |
 | `prototype/` | Python prototypes for layout reconstruction and OCR engine comparison (development only) |
 | `assets/icons/` | Icon sketches (SVG) |
 | `THIRD_PARTY_NOTICES.md` | Every work, method and specification used, with authors and licenses |
@@ -38,16 +48,26 @@ The plugin hub with the official plugins: [oxelis-meadow](https://github.com/noc
 ## Build and test
 
 ```bash
-cargo test --workspace --release                          # unit and integration tests (any platform)
-cargo build --release --target x86_64-pc-windows-gnu      # cross-compile the Windows executables on Linux
-cargo build --release                                     # build directly on Windows
+# capture core (daemon, worker, settings)
+cargo test --workspace --release
+cargo build --release
+
+# plugin platform (separate workspace, not part of the core build)
+cd ecosystem
+cargo test --workspace --release
 ```
 
-Cross-compiling needs `rustup target add x86_64-pc-windows-gnu` and `gcc-mingw-w64-x86-64`. The real-inference test of `oxelis-ml` needs the environment variable `OXELIS_ORT_LIB` to point at an ONNX Runtime library; it is skipped when unset. The interface language follows Windows and can be forced with `OXELIS_LANG` (for example `en`, `zh-CN`, `zh-TW`).
+Cross-compiling the core from Linux needs `rustup target add x86_64-pc-windows-gnu` and `gcc-mingw-w64-x86-64`:
+
+```bash
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+The interface language follows Windows and can be forced with `OXELIS_LANG` (for example `en`, `zh-CN`, `zh-TW`). The real-inference test of `oxelis-ml` in `ecosystem/` needs the environment variable `OXELIS_ORT_LIB` to point at an ONNX Runtime library; it is skipped when unset.
 
 ## Status
 
-The core features are implemented and tested on Linux. The Windows user-interface parts (overlay, editor, plugin manager, pinned pictures, DPAPI, MCP) are cross-compiled but not yet verified on a real machine; the verification status of each part is in section 30 of `docs/design.md`, and `docs/verification-checklist.md` lists what remains to be checked.
+The capture core is implemented and its test suite passes on Windows and Linux. The Windows user-interface parts (tray, overlay, editor, pinned pictures, settings) have not yet been verified on a real machine; `docs/verification-checklist.md` lists what remains, and section 32 of `docs/design.md` records the current split and design. The plugin platform is a separate product and is not part of the first release.
 
 ## License
 

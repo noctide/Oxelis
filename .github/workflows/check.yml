@@ -22,6 +22,13 @@ jobs:
       - run: cargo test --workspace --release
       - name: Core guard (dependencies)
         run: python3 tools/check-core.py
+  ecosystem:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --release
+        working-directory: ecosystem
   windows:
     runs-on: windows-latest
     steps:

@@ -202,13 +202,17 @@ fn text(v: &Value, key: &str) -> Option<String> {
 /// A text the plugin may give per language: `"Name"`, or `{"en": "Name", "zh-CN": "名称"}`. The
 /// interface language wins, then its base language (`zh`), then English, then whatever is there.
 fn loc(v: &Value) -> Option<String> {
+    loc_in(v, &oxelis_i18n::current())
+}
+
+/// The text for an explicit language, so tests do not depend on the interface language of the machine.
+fn loc_in(v: &Value, lang: &str) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Object(map) => {
-            let lang = oxelis_i18n::current();
             let base = lang.split('-').next().unwrap_or("").to_string();
             let pick = |k: &str| map.get(k).and_then(Value::as_str).map(str::to_string);
-            pick(&lang).or_else(|| map.iter().find(|(k, _)| k.split('-').next() == Some(base.as_str())).and_then(|(_, v)| v.as_str().map(str::to_string))).or_else(|| pick("en")).or_else(|| map.values().find_map(|v| v.as_str().map(str::to_string)))
+            pick(lang).or_else(|| map.iter().find(|(k, _)| k.split('-').next() == Some(base.as_str())).and_then(|(_, v)| v.as_str().map(str::to_string))).or_else(|| pick("en")).or_else(|| map.values().find_map(|v| v.as_str().map(str::to_string)))
         }
         _ => None,
     }
@@ -502,8 +506,12 @@ mod tests {
     #[test]
     fn texts_may_be_given_per_language() {
         let v: Value = serde_json::from_str(r#"{"en":"Mode","zh-CN":"模式"}"#).unwrap();
-        // the test process has no interface language set: English
-        assert_eq!(loc(&v).as_deref(), Some("Mode"));
-        assert_eq!(loc(&Value::String("x".into())).as_deref(), Some("x"));
+        assert_eq!(loc_in(&v, "en").as_deref(), Some("Mode"));
+        assert_eq!(loc_in(&v, "zh-CN").as_deref(), Some("模式"));
+        assert_eq!(loc_in(&v, "fr").as_deref(), Some("Mode"), "English is the fallback");
+        assert_eq!(loc_in(&Value::String("x".into()), "zh-CN").as_deref(), Some("x"));
+
+        let base: Value = serde_json::from_str(r#"{"en":"Mode","zh":"模式"}"#).unwrap();
+        assert_eq!(loc_in(&base, "zh-TW").as_deref(), Some("模式"), "the base language serves a region");
     }
 }
