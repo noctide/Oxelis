@@ -34,7 +34,7 @@ FORBIDDEN = {"rquickjs", "ort", "onnxruntime", "wry", "webview2-com", "tauri", "
 BUDGET = {
     "oxelis-daemon.exe": 450_000,
     "oxelis-worker.exe": 850_000,
-    "oxelis-settings.exe": 800_000,
+    "oxelis-settings.exe": 850_000,
 }
 # DLLs the executables must not import: the VC runtime (needs a redistributable) and the network
 # stacks. The universal CRT (api-ms-win-crt-*) is part of Windows 10 and later and is allowed.

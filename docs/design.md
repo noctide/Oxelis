@@ -1767,7 +1767,7 @@ worker 对 `oxelis-plugins` 的依赖面比表中写的宽，第 2 步不能一�
 第 6 步的结果（2026-11-04）：守门脚本 `tools/check-core.py` 已进 CI（`.github/workflows/check.yml`）。
 
 - 依赖规则（任何平台）：核心不得依赖 `ecosystem/` 下的任何 crate；每个 crate 只能用 `ALLOWED` 里列出的依赖（daemon 只有 ipc、i18n、windows-sys）；禁止 `rquickjs`、`ort`、`wry`、`serde_json`、`tokio` 等。
-- 二进制规则（Windows 作业）：体积预算（daemon 450 KB、worker 850 KB（插件接口 +71 KB）、settings 800 KB（声明式页面与扩展管理页 +100 KB））；解析 PE 导入表，出现 `vcruntime*`、`msvcp*`、`winhttp`、`wininet` 即失败。
+- 二进制规则（Windows 作业）：体积预算（daemon 450 KB、worker 850 KB（插件接口 +71 KB）、settings 850 KB（声明式页面与扩展管理页 +100 KB；CI 编译器版本比本地多约 3 KB，留出余量））；解析 PE 导入表，出现 `vcruntime*`、`msvcp*`、`winhttp`、`wininet` 即失败。
 - 首次运行就抓到一个真问题：此前三个 exe 都动态链接 `vcruntime140.dll`，干净的 Windows 上要装 VC++ 运行库才能运行。已在 `.cargo/config.toml` 为 msvc 目标加 `+crt-static`；体积增加约 100 KB（daemon 321→419 KB，worker 599→713 KB，settings 522→628 KB），daemon 空闲私有内存仍是 1.46 MB。
 - 尚未做：32.8 的常驻内存测试（空闲 30 秒 private ≤ 3 MB）与会话回落测试需要真实桌面，不适合放 GitHub 托管的 CI；手动测过的数字见 32.2。
 

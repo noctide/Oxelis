@@ -40,6 +40,19 @@ fn key_ok(k: &str) -> bool {
     !k.is_empty() && k.len() <= 32 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// A program of the plugin folder only: no absolute path, no drive letter and no `..`, in either
+/// separator. Checked by shape rather than by the host platform, because pages are written for the
+/// Windows program and the tests also run on Linux.
+fn program(cmd: &str) -> Option<&Path> {
+    if cmd.starts_with('/') || cmd.starts_with('\\') || cmd.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    if cmd.split(['/', '\\']).any(|part| part == "..") {
+        return None;
+    }
+    Some(Path::new(cmd))
+}
+
 /// Reads a page description. Lines that cannot be understood are skipped; `Err` only when there is no title.
 pub fn parse(text: &str, dir: &Path) -> Result<Page, String> {
     let mut title = None;
@@ -72,10 +85,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Page, String> {
                 let cmdline = field(3);
                 let mut words = cmdline.split_whitespace().map(str::to_string);
                 let Some(cmd) = words.next() else { continue };
-                let path = PathBuf::from(&cmd);
-                if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-                    continue; // a program of the plugin folder only
-                }
+                let Some(path) = program(&cmd) else { continue }; // a program of the plugin folder only
                 items.push(Item::Button { label: field(1), desc: field(2), command: dir.join(path), args: words.collect() });
             }
             _ => {}
@@ -183,7 +193,7 @@ mod tests {
 
     #[test]
     fn bad_lines_are_skipped_and_a_title_is_required() {
-        let p = parse("page | P\ntoggle | bad key | L\nchoice | k | L | d | a | only\nbutton | B | d | ..\\evil.exe\nbutton | B | d | C:\\x.exe\nwhat | ever", Path::new(DIR)).unwrap();
+        let p = parse("page | P\ntoggle | bad key | L\nchoice | k | L | d | a | only\nbutton | B | d | ..\\evil.exe\nbutton | B | d | C:\\x.exe\nbutton | B | d | /abs/evil\nbutton | B | d | C:relative.exe\nwhat | ever", Path::new(DIR)).unwrap();
         assert!(p.items.is_empty(), "{:?}", p.items);
         assert!(parse("head | no title", Path::new(DIR)).is_err());
     }
