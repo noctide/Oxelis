@@ -41,7 +41,7 @@
 | `docs/verification-checklist.md` | Windows 实机验证清单 |
 | `tools/` | 核心守门、仓库守门、获取 OCR 模型、生成第三方清单、测试脚本 |
 | `prototype/` | 版式重建与 OCR 引擎对比的 Python 原型（仅供开发） |
-| `assets/icons/` | 图标草图（SVG） |
+| `assets/brand/` | 应用图标（SVG、ICO） |
 | `THIRD_PARTY_NOTICES.md` | 所有引用的作品、方法与规范，及其作者与许可 |
 | `CONTRIBUTING.md` | 贡献规则与防泄漏检查（提交前先运行 `sh tools/install-hooks.sh`） |
 

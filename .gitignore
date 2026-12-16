@@ -49,7 +49,6 @@ private/
 *.pkl
 *.onnx
 # synthetic images that are allowed (see tools/repo-allowlist.txt)
-!assets/icons/*.png
 !prototype/tests/code.png
 !prototype/tests/table.png
 !prototype/tests/web.png

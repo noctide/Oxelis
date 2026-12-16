@@ -41,7 +41,7 @@ The plugin hub with the official plugins: [oxelis-meadow](https://github.com/noc
 | `docs/verification-checklist.md` | Checklist for verification on a real Windows machine (Chinese) |
 | `tools/` | Core guard, repository guard, OCR model fetch, notices generation, test scripts |
 | `prototype/` | Python prototypes for layout reconstruction and OCR engine comparison (development only) |
-| `assets/icons/` | Icon sketches (SVG) |
+| `assets/brand/` | Application icon (SVG, ICO) |
 | `THIRD_PARTY_NOTICES.md` | Every work, method and specification used, with authors and licenses |
 | `CONTRIBUTING.md` | Contribution rules and the guard against leaking personal data (run `sh tools/install-hooks.sh` before the first commit) |
 
