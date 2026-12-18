@@ -4,7 +4,7 @@
 
 A resident screen capture, text recognition and translation tool for Windows: a small capture core, with the plugin platform kept in a separate workspace.
 
-**Principles**: top performance, a minimal resident footprint, and plugins for everything else. The capture core contains only screen capture, the selection and editor, text layout reconstruction, system OCR, and the interface for calling plugins. It contains no plugin runtime, translation engine or OCR model. The plugin host, the translation pipeline and the official plugins live in [`ecosystem/`](ecosystem/) and are installed separately by the user. Every work of others is named as its owner names it, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+**Principles**: top performance, a minimal resident footprint, and plugins for everything else. The capture core contains only screen capture, the selection and editor, text layout reconstruction, system OCR, and the interface for calling plugins. It contains no plugin runtime, translation engine or OCR model. The plugin host and the translation pipeline live in [`ecosystem/`](ecosystem/) and are installed separately by the user. Every work of others is named as its owner names it, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Components
 
@@ -36,7 +36,7 @@ The plugin hub with the official plugins: [oxelis-meadow](https://github.com/noc
 | Path | Contents |
 |---|---|
 | `crates/` | Capture core: daemon, worker, settings, i18n, ipc |
-| `ecosystem/` | Plugin platform: host, manager, plugind, translate, ML, PP-OCR, MCP bridge, official plugins |
+| `ecosystem/` | Plugin platform: host, manager, plugind, translate, ML, PP-OCR, MCP bridge |
 | `docs/design.md` | Design document (Chinese): architecture, process layers, OCR, the plugin system, editor specification, measurements |
 | `docs/verification-checklist.md` | Checklist for verification on a real Windows machine (Chinese) |
 | `tools/` | Core guard, repository guard, OCR model fetch, notices generation, test scripts |

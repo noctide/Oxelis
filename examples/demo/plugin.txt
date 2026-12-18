@@ -1,6 +1,0 @@
-# Demo extension: the toolbar gets a button "Demo"; it receives the selection as PNG on stdin
-# and prints what the settings page says. The program here is a batch file, any program works.
-name = Demo
-command = cmd
-args = /c .\run.cmd
-timeout = 10

@@ -1,8 +1,0 @@
-# The settings page of the demo extension
-page | Demo
-head | Result text
-text | These values reach the program as OXELIS_SETTING_SHOUT and OXELIS_SETTING_LANG.
-toggle | shout | Shout | Print the answer in capital letters | off
-choice | lang | Language | The language the answer is said in | en | en,zh,fr
-head | Try it
-button | Say hello | Writes last-run.txt with the current settings and opens it | hello.cmd

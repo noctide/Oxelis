@@ -30,10 +30,6 @@ const WM_INSTALLED: u32 = WM_APP + 6;
 /// back with `oxelis-settings.exe --install <file>` (docs/design.md, "Extension manager").
 const MANAGER_EXE: &str = "oxelis-plugins.exe";
 const MANAGER_URL: &str = "https://github.com/noctide/Oxelis-meadow";
-/// The official extensions of Oxelis-meadow, shown before anything is installed.
-const OFFICIAL: [&str; 9] = ["language-zh-tw", "mcp-server", "selection-stats", "text-tools", "theme-amber", "translate-deepl", "translate-mtran", "translate-mymemory", "translate-openai"];
-/// Posted by the thread that waits for the manager: wparam = index in `OFFICIAL`, lparam = exit code.
-const WM_GOT: u32 = WM_APP + 7;
 const TIMER_CHECK: usize = 2;
 const DEFAULT_HOTKEY: &str = "ctrl+shift+y";
 /// The name of an OCR language tag as its speakers write it.
@@ -95,10 +91,8 @@ enum Kind {
     MBrowse,
     /// the page of a manager plugin (settings, description) in the manager, by index in `installed`
     MOpen(usize),
-    /// tab of the extensions page: installed, official, community
+    /// tab of the extensions page: installed, community
     Tab(usize),
-    /// get the official extension of that index in `OFFICIAL`
-    MGet(usize),
     PToggle(usize),
     PChoice(usize, usize),
     PButton(usize),
@@ -603,53 +597,28 @@ impl App {
                             }
                         }
                     }
-                    let tabs: Vec<NodeId> = ["set.tab.installed", "set.tab.official", "set.tab.community"].iter().enumerate().map(|(i, k)| b.leaf(Some(100.0), 32.0, Kind::Tab(i), &tr(k))).collect();
+                    let tabs: Vec<NodeId> = ["set.tab.installed", "set.tab.community"].iter().enumerate().map(|(i, k)| b.leaf(Some(100.0), 32.0, Kind::Tab(i), &tr(k))).collect();
                     col.push(b.t.new_with_children(style(|x| x.gap = Size { width: pd(8.0), height: LengthPercentage::Length(0.0) }), &tabs).unwrap());
-                    if self.tab == 1 {
-                    // the official extensions are always listed; getting one is the manager's job
-                    col.push(b.text(13.0, true, true, &tr("set.head.official")));
-                    let plugins = oxelis_ipc::config::dir().join("plugins");
-                    for (oi, id) in OFFICIAL.iter().enumerate() {
-                        let mut left = vec![b.text(14.0, false, false, &tr(&format!("off.{id}")))];
-                        for line in tr(&format!("off.{id}.d")).split('|') {
-                            left.push(b.text(12.0, false, true, line));
+                    let mut any = false;
+                    for (i, e) in self.installed.iter().enumerate().filter(|(_, e)| self.tab == 0 || e.community) {
+                        any = true;
+                        let (mut title, sub) = (e.title.clone(), if e.about.is_empty() { e.folder.clone() } else { e.about.clone() });
+                        if !e.meta.is_empty() {
+                            title = format!("{title}   {}", e.meta);
                         }
-                        let right = if plugins.join("official").join(id).is_dir() || plugins.join(id).is_dir() {
-                            b.leaf(Some(96.0), 30.0, Kind::MGet(oi), &tr("set.ext.have"))
-                        } else {
-                            b.leaf(Some(96.0), 30.0, Kind::MGet(oi), &tr("set.ext.get"))
-                        };
-                        let r = b.row(left, right);
+                        let (t1, t2) = (b.text(14.0, false, false, &title), b.text(12.0, false, true, &sub));
+                        let sw = b.leaf(Some(44.0), 22.0, Kind::MToggle(i), &e.title);
+                        let rm = b.leaf(Some(96.0), 30.0, Kind::MRemove(i), &tr(if self.confirm == Some(i) { "set.ext.sure" } else { "set.ext.remove" }));
+                        let kids = if e.managed { vec![b.leaf(Some(80.0), 30.0, Kind::MOpen(i), &tr("set.ext.settings")), sw, rm] } else { vec![sw, rm] };
+                        let right = b.t.new_with_children(style(|x| {
+                            x.align_items = Some(AlignItems::Center);
+                            x.gap = Size { width: pd(12.0), height: LengthPercentage::Length(0.0) };
+                        }), &kids).unwrap();
+                        let r = b.row(vec![t1, t2], right);
                         col.push(b.card(vec![r]));
                     }
-                    } else {
-                        let mut any = false;
-                        for (i, e) in self.installed.iter().enumerate().filter(|(_, e)| self.tab == 0 || e.community) {
-                            any = true;
-                            // an official plugin is named and described in the language of the window
-                            let (mut title, mut sub) = (e.title.clone(), if e.about.is_empty() { e.folder.clone() } else { e.about.clone() });
-                            let key = format!("off.{}", e.folder);
-                            if OFFICIAL.contains(&e.folder.as_str()) {
-                                title = tr(&key);
-                                sub = tr(&format!("{key}.d")).split('|').next().unwrap_or("").to_string();
-                            }
-                            if !e.meta.is_empty() {
-                                title = format!("{title}   {}", e.meta);
-                            }
-                            let (t1, t2) = (b.text(14.0, false, false, &title), b.text(12.0, false, true, &sub));
-                            let sw = b.leaf(Some(44.0), 22.0, Kind::MToggle(i), &e.title);
-                            let rm = b.leaf(Some(96.0), 30.0, Kind::MRemove(i), &tr(if self.confirm == Some(i) { "set.ext.sure" } else { "set.ext.remove" }));
-                            let kids = if e.managed { vec![b.leaf(Some(80.0), 30.0, Kind::MOpen(i), &tr("set.ext.settings")), sw, rm] } else { vec![sw, rm] };
-                            let right = b.t.new_with_children(style(|x| {
-                                x.align_items = Some(AlignItems::Center);
-                                x.gap = Size { width: pd(12.0), height: LengthPercentage::Length(0.0) };
-                            }), &kids).unwrap();
-                            let r = b.row(vec![t1, t2], right);
-                            col.push(b.card(vec![r]));
-                        }
-                        if !any {
-                            col.push(b.text(14.0, false, true, &tr("set.ext.none")));
-                        }
+                    if !any {
+                        col.push(b.text(14.0, false, true, &tr("set.ext.none")));
                     }
                 }
             }
@@ -783,7 +752,7 @@ impl App {
                     rrect(&mut self.pm, cx - r, y + hh / 2.0 - r, r * 2.0, r * 2.0, r, if on { p.on_accent } else { p.off });
                     self.hits.push((x, y, ww, hh, k));
                 }
-                Kind::PButton(_) | Kind::MInstall | Kind::MBrowse | Kind::MOpen(_) | Kind::MGet(_) | Kind::MRemove(_) => {
+                Kind::PButton(_) | Kind::MInstall | Kind::MBrowse | Kind::MOpen(_) | Kind::MRemove(_) => {
                     rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, if hov { p.accent } else { p.border });
                     rrect(&mut self.pm, x + s, y + s, ww - 2.0 * s, hh - 2.0 * s, 5.0 * s, if hov { p.accent } else { p.bg });
                     let px = 13.0 * s;
@@ -832,7 +801,7 @@ impl App {
                 Kind::Nav(i) => items.push(mk(acc::Role::Nav, label, i, self.nav == i)),
                 Kind::Toggle => items.push(mk(acc::Role::Toggle, tr("set.autostart"), 0, self.autostart)),
                 Kind::MToggle(i) => items.push(mk(acc::Role::Toggle, label, 0, self.installed.get(i).is_some_and(|e| e.enabled))),
-                Kind::MInstall | Kind::MBrowse | Kind::MOpen(_) | Kind::MGet(_) | Kind::MRemove(_) => items.push(mk(acc::Role::Button, label, 0, false)),
+                Kind::MInstall | Kind::MBrowse | Kind::MOpen(_) | Kind::MRemove(_) => items.push(mk(acc::Role::Button, label, 0, false)),
                 Kind::ExtToggle => items.push(mk(acc::Role::Toggle, tr("set.ext"), 0, self.extensions)),
                 Kind::PToggle(ii) => items.push(mk(acc::Role::Toggle, label, 0, self.page_value(ii) == "on")),
                 Kind::PButton(_) => items.push(mk(acc::Role::Button, label, 0, false)),
@@ -956,29 +925,6 @@ impl App {
             Err(e) => (oxelis_i18n::tf("set.ext.fail", &[&e]), true),
         });
         self.load_extensions();
-    }
-
-    /// Has the manager download and install an official extension, without a window of its own.
-    fn get(&mut self, hwnd: HWND, i: usize) {
-        let Some(id) = OFFICIAL.get(i) else { return };
-        let Some(m) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(MANAGER_EXE))).filter(|m| m.is_file()) else {
-            open_url(MANAGER_URL);
-            self.ext_status = Some((oxelis_i18n::tf("set.ext.mgr.missing", &[&MANAGER_EXE]), true));
-            return;
-        };
-        let dir = oxelis_ipc::config::dir().join("plugins");
-        if dir.join("official").join(id).is_dir() || dir.join(id).is_dir() {
-            // already installed: its page in the manager (description, previews, switch, removal)
-            launch(&m, &["--show".to_string(), id.to_string()], m.parent().unwrap_or(std::path::Path::new(".")), Vec::new(), false);
-            return;
-        }
-        self.ext_status = Some((oxelis_i18n::tf("set.ext.getting", &[&tr(&format!("off.{id}"))]), false));
-        let h = hwnd as isize;
-        let args = ["--get".to_string(), id.to_string()];
-        std::thread::spawn(move || {
-            let code = launch(&m, &args, m.parent().unwrap_or(std::path::Path::new(".")), Vec::new(), true).unwrap_or(1);
-            unsafe { PostMessageW(h as HWND, WM_GOT, i, code as isize) };
-        });
     }
 
     /// Starts the plugin manager, or says where to get it.
@@ -1255,7 +1201,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         }
                         Some(Kind::Tab(i)) => app.tab = i,
-                        Some(Kind::MGet(i)) => app.get(hwnd, i),
                         Some(k @ (Kind::MToggle(_) | Kind::MRemove(_))) => app.manage_click(k),
                         Some(Kind::Seg(i)) => app.set_language(hwnd, i),
                         Some(Kind::Ocr(i)) => {
@@ -1370,15 +1315,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else {
                     app.ext_status = Some((tr("set.ext.dropoff"), true));
                 }
-            });
-            redraw(hwnd);
-            0
-        }
-        WM_GOT => {
-            with_app(|app| {
-                let name = tr(&format!("off.{}", OFFICIAL.get(wp).unwrap_or(&"")));
-                app.ext_status = Some(if lp == 0 { (oxelis_i18n::tf("set.ext.done", &[&name]), false) } else { (oxelis_i18n::tf("set.ext.fail", &[&name]), true) });
-                app.load_extensions();
             });
             redraw(hwnd);
             0

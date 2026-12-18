@@ -4,7 +4,7 @@
 
 常驻的 Windows 截屏、文字识别与翻译工具：一个很小的截屏核心，插件平台放在独立的工作区。
 
-**设计原则**：极致性能、常驻低占用、由插件承担其余功能。截屏核心只包含截屏、选区与编辑器、版面重建、系统 OCR，以及调用插件用的接口；不内置插件运行时、翻译引擎或 OCR 模型。插件宿主、翻译流水线和官方插件都在 [`ecosystem/`](ecosystem/) 中，由用户单独安装。他人的成果一律标明原名与来源，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+**设计原则**：极致性能、常驻低占用、由插件承担其余功能。截屏核心只包含截屏、选区与编辑器、版面重建、系统 OCR，以及调用插件用的接口；不内置插件运行时、翻译引擎或 OCR 模型。插件宿主和翻译流水线在 [`ecosystem/`](ecosystem/) 中，由用户单独安装。他人的成果一律标明原名与来源，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 组成
 
@@ -36,7 +36,7 @@
 | 路径 | 内容 |
 |---|---|
 | `crates/` | 截屏核心：daemon、worker、settings、i18n、ipc |
-| `ecosystem/` | 插件平台：宿主、管理器、plugind、翻译、ML、PP-OCR、MCP 桥、官方插件 |
+| `ecosystem/` | 插件平台：宿主、管理器、plugind、翻译、ML、PP-OCR、MCP 桥 |
 | `docs/design.md` | 设计文档：架构、进程分层、OCR、插件体系、编辑器规格、实测结果 |
 | `docs/verification-checklist.md` | Windows 实机验证清单 |
 | `tools/` | 核心守门、仓库守门、获取 OCR 模型、生成第三方清单、测试脚本 |

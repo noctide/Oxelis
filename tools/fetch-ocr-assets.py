@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the PP-OCR models and the ONNX Runtime DLL that oxelis-worker.exe loads at run time.
+"""Fetch PP-OCR models and ONNX Runtime DLLs for standalone inference tests.
 
 Everything comes from PyPI wheels, so no other host is needed:
   - PP-OCRv5 mobile detector                              <- the `onnxocr` wheel
@@ -8,13 +8,10 @@ Everything comes from PyPI wheels, so no other host is needed:
   - onnxruntime.dll (Windows x64)                         <- the `onnxruntime` wheel
 
 onnxruntime.dll needs the Microsoft Visual C++ 2015-2022 Redistributable (vc_redist.x64.exe) on the
-target machine; most PCs already have it. Without it the DLL fails to load and the worker falls back
-to Windows OCR.
+target machine.
 
-Result: the folder of the OCR model-pack plugin `paddleocr` (docs/design.md 30.12), to be copied to
-ecosystem/plugins/official/paddleocr/ (the official plugin source) or to
-%APPDATA%\\Oxelis\\plugins\\paddleocr\\ (installed):
-  manifest.json  det.onnx  rec.onnx  dict.txt  onnxruntime.dll  onnxruntime_providers_shared.dll
+Result:
+  det.onnx  rec.onnx  dict.txt  onnxruntime.dll  onnxruntime_providers_shared.dll
 
 Licenses: the PaddleOCR models are Apache-2.0, ONNX Runtime is MIT.
 
@@ -100,10 +97,7 @@ def main() -> None:
         )
         for member in ORT_DLLS:
             extract(ort, member, out / Path(member).name)
-    manifest = Path(__file__).resolve().parent.parent / "ecosystem/plugins/official/paddleocr/manifest.json"
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "manifest.json").write_bytes(manifest.read_bytes())
-    print(f"done. Copy the folder {out} to ecosystem/plugins/official/paddleocr/ (plugin source) or to %APPDATA%\\Oxelis\\plugins\\paddleocr\\ (installed).")
+    print(f"done. OCR inference assets are in {out}.")
 
 
 if __name__ == "__main__":
