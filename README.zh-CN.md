@@ -29,6 +29,8 @@
 | `oxelis-ppocr` | PaddleOCR 系列 PP-OCR 模型的推理运行器（模型由插件 `paddleocr` 提供） |
 | `oxelis-host` | MCP 桥：使 AI 助手可以读取屏幕文字并翻译（须先启用插件 `mcp-server`） |
 
+[插件使用指南与示例](docs/plugins.md) · [English](docs/plugins.en.md)
+
 插件库与官方插件：[oxelis-meadow](https://github.com/noctide/Oxelis-meadow)。
 
 ## 目录

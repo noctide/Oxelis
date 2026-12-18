@@ -1,0 +1,5 @@
+light.accent = #17685B
+light.on_accent = #FFFFFF
+dark.accent = #92D6C4
+dark.on_accent = #142D29
+radius = 6

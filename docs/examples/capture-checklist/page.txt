@@ -1,0 +1,5 @@
+page | 截屏清单
+head | 分享前检查
+text | 导出前检查账号、通知和个人信息。
+toggle | checked | 已检查敏感信息 | 手动记录检查状态 | off
+choice | purpose | 用途 | 记录这张图的用途 | 反馈 | 反馈,教程,归档

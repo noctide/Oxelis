@@ -29,6 +29,8 @@ A resident screen capture, text recognition and translation tool for Windows: a 
 | `oxelis-ppocr` | Inference runner for the PP-OCR models published with PaddleOCR (the models come from the `paddleocr` plugin) |
 | `oxelis-host` | MCP bridge: lets AI assistants read and translate on-screen text (requires the `mcp-server` plugin) |
 
+[Plugin guide and examples](docs/plugins.en.md) · [简体中文](docs/plugins.md)
+
 The plugin hub with the official plugins: [oxelis-meadow](https://github.com/noctide/Oxelis-meadow).
 
 ## Repository layout
