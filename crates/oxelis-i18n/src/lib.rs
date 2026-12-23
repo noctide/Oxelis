@@ -274,7 +274,7 @@ mod tests {
                 } else if p.extension().is_some_and(|x| x == "rs") && !p.to_string_lossy().contains("oxelis-i18n") {
                     let text = std::fs::read_to_string(&p).unwrap_or_default();
                     // every string literal that starts with one of the key namespaces is a key
-                    for ns in ["tb.", "opt.", "ov.", "trn.", "tray.", "mgr."] {
+                    for ns in ["tb.", "opt.", "ov.", "trn.", "tray.", "mgr.", "set."] {
                         let needle = format!("\"{ns}");
                         let mut rest = text.as_str();
                         while let Some(i) = rest.find(&needle) {

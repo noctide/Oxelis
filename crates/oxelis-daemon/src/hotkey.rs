@@ -59,7 +59,7 @@ pub fn parse(spec: &str) -> Result<Hotkey, String> {
 }
 
 /// Tried in order when the user did not pick a hotkey. Never contains Alt (see `plan`).
-pub const DEFAULTS: [&str; 3] = ["ctrl+shift+y", "ctrl+shift+z", "f8"];
+pub const DEFAULTS: [&str; 3] = [oxelis_ipc::config::DEFAULT_HOTKEY, "ctrl+shift+z", "f8"];
 
 pub struct Plan {
     /// Hotkeys to try, in order; the first one that registers wins.
@@ -143,7 +143,9 @@ mod tests {
     #[test]
     fn no_explicit_hotkey_tries_all_defaults() {
         let p = plan(None, false);
-        assert_eq!(p.candidates.len(), DEFAULTS.len());
+        let keys: Vec<_> = p.candidates.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["ctrl+shift+a", "ctrl+shift+z", "f8"]);
+        assert_eq!(p.candidates[0].1, Hotkey { modifiers: MOD_CONTROL | MOD_SHIFT, vk: b'A' as u32 });
         assert!(p.notes.is_empty());
     }
 

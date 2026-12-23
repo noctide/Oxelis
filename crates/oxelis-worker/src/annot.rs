@@ -5,25 +5,42 @@
 use crate::raster::{self, Mask, Rgb, Surface};
 use crate::shapes::{self, Pt, ShapeKind};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Solid,
+    Dashed,
+    Filled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumberStyle {
+    Disc,
+    Ring,
+    Square,
+    Frame,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     /// A shape in the box spanned by two corners; the last number rounds the corners of a rectangle (0..1).
     Shape(ShapeKind, Pt, Pt, f32),
     /// A line from `a` to `b` with 0, 1 (at `b`) or 2 arrow heads.
     /// `bend`: how far the middle of the line is pulled off the straight line ((0, 0) is straight).
-    Line { a: Pt, b: Pt, heads: u8, bend: Pt },
+    Line { a: Pt, b: Pt, heads: u8, bend: Pt, knots: Vec<Pt> },
     /// A free hand stroke.
     Pen(Vec<Pt>),
     /// A free hand closed shape.
     Freeform(Vec<Pt>),
+    /// A closed shape with a straight edge between each pair of vertices.
+    Polygon(Vec<Pt>),
     /// A translucent marker stroke.
     Marker(Vec<Pt>),
     /// Text, rendered to a coverage mask when it was typed (`text` is kept so it can be typed again);
     /// `at` is the top-left corner. With `border` a rectangle (as thick as the annotation's `width`) is
     /// drawn round it.
     Text { at: Pt, text: String, mask: Mask, border: bool },
-    /// A numbered disc: `at` is its centre, `mask` the digits (drawn white on the disc).
-    Number { at: Pt, n: u32, radius: f32, mask: Mask },
+    /// A number centred at `at`, with the digits rendered into `mask`.
+    Number { at: Pt, n: u32, radius: f32, mask: Mask, style: NumberStyle },
     /// The picture under the box, blocked into squares of `block` pixels.
     Mosaic { a: Pt, b: Pt, block: i32 },
     /// Everything outside the box darkened.
@@ -40,7 +57,7 @@ pub struct Annotation {
     pub kind: Kind,
     pub color: Rgb,
     pub width: f32,
-    pub dashed: bool,
+    pub style: Style,
 }
 
 /// One undoable step.
@@ -76,7 +93,7 @@ impl Document {
         !self.undone.is_empty()
     }
 
-    /// The highest number on a disc (0 without any): the next one is this plus one.
+    /// The highest number (0 without any): the next one is this plus one.
     pub fn numbers(&self) -> u32 {
         self.items.iter().filter_map(|a| if let Kind::Number { n, .. } = a.kind { Some(n) } else { None }).max().unwrap_or(0)
     }
@@ -111,6 +128,14 @@ impl Document {
         self.items.push(a);
         self.done.push(Action::Add);
         self.undone.clear();
+    }
+
+    /// A double click on an existing annotation supersedes the first click's number or lens.
+    pub fn discard_click(&mut self) {
+        if matches!(self.done.last(), Some(Action::Add)) && self.items.last().is_some_and(|a| matches!(a.kind, Kind::Number { .. } | Kind::Magnifier { .. })) {
+            self.done.pop();
+            self.items.pop();
+        }
     }
 
     pub fn undo(&mut self) -> bool {
@@ -192,15 +217,58 @@ fn box_of(a: Pt, b: Pt, origin: (i32, i32)) -> (i32, i32, i32, i32) {
     (l.round() as i32, t.round() as i32, r.round() as i32, bt.round() as i32)
 }
 
+fn number_outline(c: Pt, radius: f32, style: NumberStyle) -> Vec<Pt> {
+    let kind = match style {
+        NumberStyle::Disc | NumberStyle::Ring => ShapeKind::Ellipse,
+        NumberStyle::Square | NumberStyle::Frame => ShapeKind::Rect,
+    };
+    shapes::outline_with(kind, (c.0 - radius, c.1 - radius), (c.0 + radius, c.1 + radius), 0.32)
+}
+
+/// Choose the higher-contrast ink by the fill's relative luminance in linear sRGB.
+fn digit_color(fill: Rgb) -> Rgb {
+    let linear = |channel: u32| {
+        let v = (channel & 255) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let l = 0.2126 * linear(fill >> 16) + 0.7152 * linear(fill >> 8) + 0.0722 * linear(fill);
+    if (l + 0.05) / 0.05 > 1.05 / (l + 0.05) { 0 } else { 0xFFFFFF }
+}
+
 /// Draws one annotation into `s`; `origin` is the frame position of the top-left pixel of `s`.
 pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
-    let dash = a.dashed.then_some((a.width * 3.0 + 3.0, a.width * 2.0 + 3.0));
+    let dash = (a.style == Style::Dashed).then_some((a.width * 3.0 + 3.0, a.width * 2.0 + 3.0));
+    let closed = |s: &mut Surface, outline: &[Pt]| {
+        if a.style == Style::Filled {
+            raster::fill(s, outline, a.color);
+        }
+        raster::stroke(s, outline, true, a.width, a.color, dash);
+    };
     match &a.kind {
         Kind::Shape(kind, p, q, corner) => {
             let outline = shapes::outline_with(*kind, local(*p, origin), local(*q, origin), *corner);
-            raster::stroke(s, &outline, true, a.width, a.color, dash);
+            closed(s, &outline);
         }
-        Kind::Line { a: p, b: q, heads, bend } => {
+        Kind::Line { a: p, b: q, heads, bend, knots } if !knots.is_empty() => {
+            let mut path = shift(&line_path(*p, *q, *bend, knots), origin);
+            let mut tips = Vec::new();
+            for _ in 0..*heads {
+                let tip = *path.last().unwrap();
+                let reach = (a.width * 3.5).max(12.0);
+                let i = path.iter().rposition(|p| (p.0-tip.0).hypot(p.1-tip.1) >= reach * 1.7).unwrap_or(0);
+                if let Some((triangle, end)) = shapes::arrow_head(tip, path[i], a.width) {
+                    tips.push(triangle);
+                    while path.len() > 1 && path.last().is_some_and(|p| (p.0-tip.0).hypot(p.1-tip.1) < (end.0-tip.0).hypot(end.1-tip.1)) {
+                        path.pop();
+                    }
+                    path.push(end);
+                }
+                path.reverse();
+            }
+            raster::stroke(s, &path, false, a.width, a.color, dash);
+            for tip in tips { raster::fill(s, &tip, a.color); }
+        }
+        Kind::Line { a: p, b: q, heads, bend, .. } => {
             let (mut p0, mut q0) = (local(*p, origin), local(*q, origin));
             // the heads point along the curve where it leaves the ends: towards the control point
             let ctrl = control(p0, q0, *bend);
@@ -224,7 +292,7 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
             }
         }
         Kind::Pen(pts) => raster::stroke(s, &shift(pts, origin), false, a.width, a.color, dash),
-        Kind::Freeform(pts) => raster::stroke(s, &shift(pts, origin), true, a.width, a.color, dash),
+        Kind::Freeform(pts) | Kind::Polygon(pts) => closed(s, &shift(pts, origin)),
         Kind::Marker(pts) => raster::stroke_alpha(s, &shift(pts, origin), false, a.width, a.color, None, 0.4),
         Kind::Text { at, mask, border, .. } => {
             let p = local(*at, origin);
@@ -235,19 +303,59 @@ pub fn draw(s: &mut Surface, a: &Annotation, origin: (i32, i32)) {
                 raster::stroke(s, &[(l, t), (r, t), (r, b), (l, b)], true, a.width, a.color, None);
             }
         }
-        Kind::Number { at, radius, mask, .. } => {
+        Kind::Number { at, radius, mask, style, .. } => {
             let c = local(*at, origin);
-            let n = (radius * 4.0).clamp(24.0, 96.0) as usize;
-            let disc: Vec<Pt> = (0..n).map(|i| (c.0 + radius * (std::f32::consts::TAU * i as f32 / n as f32).cos(), c.1 + radius * (std::f32::consts::TAU * i as f32 / n as f32).sin())).collect();
-            raster::fill(s, &disc, a.color);
-            raster::stroke(s, &disc, true, 1.0, a.color, None);
-            raster::blend_mask(s, (c.0 - mask.w as f32 / 2.0).round() as i32, (c.1 - mask.h as f32 / 2.0).round() as i32, mask, 0xFFFFFF);
+            let outline = number_outline(c, *radius, *style);
+            let (width, ink) = if matches!(style, NumberStyle::Disc | NumberStyle::Square) {
+                raster::fill(s, &outline, a.color);
+                (1.0, digit_color(a.color))
+            } else {
+                ((radius * 0.14).max(1.5), a.color)
+            };
+            raster::stroke(s, &outline, true, width, a.color, None);
+            raster::blend_mask(s, (c.0 - mask.w as f32 / 2.0).round() as i32, (c.1 - mask.h as f32 / 2.0).round() as i32, mask, ink);
         }
         Kind::Mosaic { a: p, b: q, block } => raster::pixelate(s, box_of(*p, *q, origin), *block),
         Kind::Focus { a: p, b: q } => raster::dim_outside(s, box_of(*p, *q, origin), 0.4),
         Kind::Magnifier { at, radius, zoom } => raster::magnify(s, local(*at, origin), *radius, *zoom),
         Kind::Erase(_) => {} // needs the picture underneath: see `render`
     }
+}
+
+const STEPS: usize = 24;
+
+/// Split the widest span at its on-curve midpoint.
+pub fn add_knot(a: Pt, b: Pt, bend: Pt, knots: &mut Vec<Pt>) {
+    if knots.is_empty() {
+        knots.push(((a.0 + b.0) * 0.5 + bend.0, (a.1 + b.1) * 0.5 + bend.1));
+        return;
+    }
+    let path = line_path(a, b, bend, knots);
+    let length = |s: &[Pt]| (s[0].0 - s[STEPS].0).hypot(s[0].1 - s[STEPS].1);
+    if let Some((i, segment)) = path.windows(STEPS + 1).step_by(STEPS).enumerate()
+        .max_by(|(_, l), (_, r)| length(l).total_cmp(&length(r))) {
+        knots.insert(i, segment[STEPS / 2]);
+    }
+}
+
+/// A Catmull-Rom spline passes through each editable point with a shared tangent.
+pub fn line_path(a: Pt, b: Pt, bend: Pt, knots: &[Pt]) -> Vec<Pt> {
+    if knots.is_empty() { return curve(a, b, bend); }
+    let mut points = vec![a, a];
+    points.extend_from_slice(knots);
+    points.extend([b, b]);
+    let mut path = vec![a];
+    for s in points.windows(4) {
+        for i in 1..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let u = 1.0 - t;
+            let axis = |p: f32, q: f32, r: f32, s: f32| {
+                u*u*(1.0+2.0*t)*q + t*t*(1.0+2.0*u)*r + 0.5*t*u*(u*(r-p)-t*(s-q))
+            };
+            path.push((axis(s[0].0,s[1].0,s[2].0,s[3].0), axis(s[0].1,s[1].1,s[2].1,s[3].1)));
+        }
+    }
+    path
 }
 
 /// The control point of the quadratic curve from `p` to `q` whose middle is `bend` off the chord.
@@ -334,8 +442,8 @@ pub fn bbox(a: &Annotation) -> (f32, f32, f32, f32) {
     let pts = |v: &[Pt]| v.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)));
     match &a.kind {
         Kind::Shape(_, p, q, _) | Kind::Mosaic { a: p, b: q, .. } | Kind::Focus { a: p, b: q } => shapes::bounds(*p, *q),
-        Kind::Line { a: p, b: q, bend, .. } => pts(&curve(*p, *q, *bend)),
-        Kind::Pen(v) | Kind::Freeform(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
+        Kind::Line { a: p, b: q, bend, knots, .. } => pts(&line_path(*p, *q, *bend, knots)),
+        Kind::Pen(v) | Kind::Freeform(v) | Kind::Polygon(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
         Kind::Text { at, mask, .. } => (at.0 - 3.0, at.1 - 1.0, at.0 + mask.w as f32 + 3.0, at.1 + mask.h as f32 + 1.0),
         Kind::Number { at, radius, .. } | Kind::Magnifier { at, radius, .. } => (at.0 - radius, at.1 - radius, at.0 + radius, at.1 + radius),
     }
@@ -352,6 +460,7 @@ pub enum Grip {
     Radius,
     /// The dot in the middle of a line that bends it.
     Bend,
+    Knot(usize),
     /// The handle on a lens that changes its size.
     Lens,
 }
@@ -383,16 +492,21 @@ fn inside_box(p: Pt, b: (f32, f32, f32, f32), pad: f32) -> bool {
 }
 
 /// Is `p` on the annotation (within `tol` pixels)? Outlines and strokes count where they are drawn,
-/// boxes of text and mosaics, discs and lenses count all over; the eraser is never hit.
+/// text, mosaics, filled shapes, numbers and lenses count all over. The eraser is never hit.
 pub fn hit(a: &Annotation, p: Pt, tol: f32) -> bool {
     let reach = tol + a.width.max(1.0) / 2.0;
+    let closed = |v: &[Pt]| (a.style == Style::Filled && raster::inside(v, p)) || poly_dist(p, v, true) <= reach;
     match &a.kind {
-        Kind::Shape(kind, q, r, corner) => poly_dist(p, &shapes::outline_with(*kind, *q, *r, *corner), true) <= reach,
-        Kind::Line { a: q, b: r, bend, .. } => poly_dist(p, &curve(*q, *r, *bend), false) <= reach,
+        Kind::Shape(kind, q, r, corner) => closed(&shapes::outline_with(*kind, *q, *r, *corner)),
+        Kind::Line { a: q, b: r, bend, knots, .. } => poly_dist(p, &line_path(*q, *r, *bend, knots), false) <= reach,
         Kind::Pen(v) | Kind::Marker(v) => poly_dist(p, v, false) <= reach,
-        Kind::Freeform(v) => poly_dist(p, v, true) <= reach,
+        Kind::Freeform(v) | Kind::Polygon(v) => closed(v),
         Kind::Text { .. } | Kind::Mosaic { .. } => inside_box(p, bbox(a), 2.0),
-        Kind::Number { at, radius, .. } | Kind::Magnifier { at, radius, .. } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= radius + tol / 2.0,
+        Kind::Number { at, radius, style, .. } => {
+            let outline = number_outline(*at, *radius, *style);
+            raster::inside(&outline, p) || poly_dist(p, &outline, true) <= tol / 2.0
+        }
+        Kind::Magnifier { at, radius, .. } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= radius + tol / 2.0,
         Kind::Focus { a: q, b: r } => {
             let (l, t, rt, b) = shapes::bounds(*q, *r);
             poly_dist(p, &[(l, t), (rt, t), (rt, b), (l, b)], true) <= tol
@@ -407,12 +521,15 @@ pub fn translate(a: &mut Annotation, dx: f32, dy: f32) {
 }
 
 fn map_points(a: &mut Annotation, f: &dyn Fn(Pt) -> Pt) {
+    if let Kind::Line { knots, .. } = &mut a.kind {
+        for p in knots { *p = f(*p); }
+    }
     match &mut a.kind {
         Kind::Shape(_, p, q, _) | Kind::Mosaic { a: p, b: q, .. } | Kind::Focus { a: p, b: q } | Kind::Line { a: p, b: q, .. } => {
             *p = f(*p);
             *q = f(*q);
         }
-        Kind::Pen(v) | Kind::Freeform(v) | Kind::Marker(v) | Kind::Erase(v) => v.iter_mut().for_each(|p| *p = f(*p)),
+        Kind::Pen(v) | Kind::Freeform(v) | Kind::Polygon(v) | Kind::Marker(v) | Kind::Erase(v) => v.iter_mut().for_each(|p| *p = f(*p)),
         Kind::Text { at, .. } | Kind::Number { at, .. } | Kind::Magnifier { at, .. } => *at = f(*at),
     }
 }
@@ -423,10 +540,15 @@ pub fn resizable(a: &Annotation) -> bool {
     !matches!(a.kind, Kind::Text { .. } | Kind::Number { .. } | Kind::Erase(_) | Kind::Line { .. } | Kind::Magnifier { .. })
 }
 
-/// Where the dot that rounds the corners sits: this far inside the corner, plus the radius. A
-/// rectangle shorter than `RADIUS_MIN_SIDE` has no room for it.
-const RADIUS_DOT_INSET: f32 = 16.0;
-const RADIUS_MIN_SIDE: f32 = 56.0;
+/// Leave room for resize handles at both ends. On tiny boxes the dot travels
+/// horizontally outside the box, with enough travel for fine adjustments.
+pub const EXTERNAL_RADIUS_BELOW: f32 = 36.0;
+
+fn radius_track(side: f32) -> (f32, f32) {
+    if side < EXTERNAL_RADIUS_BELOW { return (0.0, 20.0); }
+    let inset = (side / 4.0).clamp(12.0, 16.0);
+    (inset, (side / 2.0).min(side - 2.0 * inset))
+}
 
 /// The handles of a selected annotation and where they are.
 pub fn grips(a: &Annotation) -> Vec<(Grip, Pt)> {
@@ -434,10 +556,14 @@ pub fn grips(a: &Annotation) -> Vec<(Grip, Pt)> {
     let (cx, cy) = ((l + r) / 2.0, (t + b) / 2.0);
     let mut v = Vec::new();
     match &a.kind {
-        Kind::Line { a: p, b: q, bend, .. } => {
+        Kind::Line { a: p, b: q, bend, knots, .. } => {
             v.push((Grip::End(false), *p));
             v.push((Grip::End(true), *q));
-            v.push((Grip::Bend, ((p.0 + q.0) / 2.0 + bend.0, (p.1 + q.1) / 2.0 + bend.1)));
+            if knots.is_empty() {
+                v.push((Grip::Bend, ((p.0 + q.0) / 2.0 + bend.0, (p.1 + q.1) / 2.0 + bend.1)));
+            } else {
+                v.extend(knots.iter().enumerate().map(|(i, &p)| (Grip::Knot(i), p)));
+            }
         }
         Kind::Magnifier { at, radius, .. } => v.push((Grip::Lens, (at.0 + radius, at.1))),
         _ if resizable(a) => {
@@ -455,10 +581,11 @@ pub fn grips(a: &Annotation) -> Vec<(Grip, Pt)> {
                 v.push((Grip::Edge(sx, sy), (x, y)));
             }
             if let Kind::Shape(ShapeKind::Rect, _, _, corner) = &a.kind {
-                if (r - l).min(b - t) >= RADIUS_MIN_SIDE {
-                    let rad = (r - l).min(b - t) / 2.0 * corner;
-                    v.push((Grip::Radius, (l + RADIUS_DOT_INSET + rad, t + RADIUS_DOT_INSET + rad)));
-                }
+                let side = (r - l).min(b - t);
+                let (inset, travel) = radius_track(side);
+                let offset = inset + travel * corner;
+                let y = if side < EXTERNAL_RADIUS_BELOW { t - 18.0 } else { t + offset };
+                v.push((Grip::Radius, (l + offset, y)));
             }
         }
         _ => {}
@@ -479,6 +606,11 @@ pub fn drag_grip(before: &Annotation, grip: Grip, to: Pt) -> Annotation {
                 }
             }
         }
+        Grip::Knot(i) => {
+            if let Kind::Line { knots, .. } = &mut a.kind {
+                if let Some(p) = knots.get_mut(i) { *p = to; }
+            }
+        }
         Grip::Bend => {
             if let Kind::Line { a: p, b: q, bend, .. } = &mut a.kind {
                 let b = (to.0 - (p.0 + q.0) / 2.0, to.1 - (p.1 + q.1) / 2.0);
@@ -492,9 +624,10 @@ pub fn drag_grip(before: &Annotation, grip: Grip, to: Pt) -> Annotation {
         }
         Grip::Radius => {
             let (l, t, r, b) = bbox(before);
-            let rmax = ((r - l).min(b - t) / 2.0).max(1.0);
-            let rad = (((to.0 - l) + (to.1 - t)) / 2.0 - RADIUS_DOT_INSET).clamp(0.0, rmax);
-            let c = (rad / rmax * 100.0).round() / 100.0;
+            let side = (r - l).min(b - t);
+            let (inset, travel) = radius_track(side);
+            let offset = if side < EXTERNAL_RADIUS_BELOW { to.0 - l } else { (to.0 - l + to.1 - t) / 2.0 };
+            let c = (((offset - inset) / travel).clamp(0.0, 1.0) * 100.0).round() / 100.0;
             if let Kind::Shape(_, _, _, corner) = &mut a.kind {
                 *corner = if c < 0.03 { 0.0 } else { c };
             }
@@ -526,11 +659,11 @@ mod tests {
     use super::*;
 
     fn rect(color: Rgb) -> Annotation {
-        Annotation { kind: Kind::Shape(ShapeKind::Rect, (10.0, 10.0), (30.0, 30.0), 0.0), color, width: 2.0, dashed: false }
+        Annotation { kind: Kind::Shape(ShapeKind::Rect, (10.0, 10.0), (30.0, 30.0), 0.0), color, width: 2.0, style: Style::Solid }
     }
 
     fn line(a: Pt, b: Pt) -> Annotation {
-        Annotation { kind: Kind::Line { a, b, heads: 0, bend: (0.0, 0.0) }, color: 0, width: 2.0, dashed: false }
+        Annotation { kind: Kind::Line { a, b, heads: 0, knots: Vec::new(), bend: (0.0, 0.0) }, color: 0, width: 2.0, style: Style::Solid }
     }
 
     fn colors(d: &Document) -> Vec<Rgb> {
@@ -578,8 +711,49 @@ mod tests {
     }
 
     #[test]
+    fn filled_shapes_are_hit_only_where_they_are_drawn() {
+        let triangle = vec![(10.0, 10.0), (40.0, 10.0), (10.0, 40.0)];
+        for kind in [
+            Kind::Shape(ShapeKind::Ellipse, (10.0, 10.0), (40.0, 40.0), 0.0),
+            Kind::Freeform(triangle.clone()),
+            Kind::Polygon(triangle),
+        ] {
+            let mut a = Annotation { kind, ..rect(0) };
+            for style in [Style::Solid, Style::Dashed, Style::Filled] {
+                a.style = style;
+                let buf = rendered(std::slice::from_ref(&a));
+                assert_eq!(hit(&a, (20.0, 20.0), 0.0), style == Style::Filled);
+                assert_eq!(px(&buf, 100, 20, 20), if style == Style::Filled { 0 } else { 255 });
+                assert!(!hit(&a, (39.0, 39.0), 0.0));
+                assert_eq!(px(&buf, 100, 39, 39), 255);
+            }
+        }
+    }
+
+    #[test]
+    fn polygon_closes_with_a_straight_edge_and_style_changes_are_undoable() {
+        let mut a = Annotation { kind: Kind::Polygon(vec![(5.0, 5.0), (35.0, 5.0), (5.0, 35.0)]), ..rect(0) };
+        translate(&mut a, 5.0, 0.0);
+        let mut a = drag_grip(&a, Grip::Edge(1, 0), (70.0, 20.0));
+        assert_eq!(bbox(&a), (10.0, 5.0, 70.0, 35.0));
+        assert!(hit(&a, (10.0, 20.0), 0.0));
+        let mut d = Document::default();
+        d.add(a.clone());
+        assert_eq!(px(&rendered(d.items()), 100, 10, 20), 0);
+        let before = a.clone();
+        a.style = Style::Filled;
+        d.set_live(0, a);
+        d.commit_edit(0, before);
+        assert_eq!(px(&rendered(d.items()), 100, 20, 20), 0);
+        assert!(d.undo());
+        assert_eq!(px(&rendered(d.items()), 100, 20, 20), 255);
+        assert!(d.redo());
+        assert_eq!(px(&rendered(d.items()), 100, 20, 20), 0);
+    }
+
+    #[test]
     fn a_dragged_edge_scales_the_shape_and_the_dot_rounds_the_corners() {
-        let big = Annotation { kind: Kind::Shape(ShapeKind::Rect, (0.0, 0.0), (100.0, 80.0), 0.0), color: 0, width: 2.0, dashed: false };
+        let big = Annotation { kind: Kind::Shape(ShapeKind::Rect, (0.0, 0.0), (100.0, 80.0), 0.0), color: 0, width: 2.0, style: Style::Solid };
         let wider = drag_grip(&big, Grip::Edge(1, 0), (150.0, 40.0));
         assert_eq!(bbox(&wider), (0.0, 0.0, 150.0, 80.0));
         let moved = drag_grip(&big, Grip::Edge(-1, -1), (10.0, 20.0));
@@ -593,8 +767,13 @@ mod tests {
         // dragged back to the corner it is square again
         let Kind::Shape(_, _, _, c) = drag_grip(&round, Grip::Radius, (0.0, 0.0)).kind else { panic!() };
         assert_eq!(c, 0.0);
-        // a small rectangle has no dot
-        assert!(grips(&rect(0)).iter().all(|g| g.0 != Grip::Radius));
+        for side in [4., 20., 35., 36., 40., 55., 56., 80.] {
+            let small = Annotation { kind: Kind::Shape(ShapeKind::Rect, (50., 50.), (50.+side, 50.+side), 0.), ..rect(0) };
+            let start = dot(&small);
+            let end = dot(&drag_grip(&small, Grip::Radius, (200., 200.)));
+            let half = drag_grip(&small, Grip::Radius, ((start.0+end.0)/2., (start.1+end.1)/2.));
+            assert!(matches!(half.kind, Kind::Shape(_, _, _, c) if c == 0.5));
+        }
     }
 
     #[test]
@@ -618,7 +797,7 @@ mod tests {
         let l = line((0.0, 0.0), (50.0, 0.0));
         let l2 = drag_grip(&l, Grip::End(true), (50.0, 30.0));
         assert!(matches!(l2.kind, Kind::Line { b: (50.0, 30.0), a: (0.0, 0.0), .. }));
-        let mut t = Annotation { kind: Kind::Text { at: (5.0, 5.0), text: "x".into(), mask: Mask { w: 4, h: 4, cov: vec![0; 16] }, border: false }, color: 0, width: 1.0, dashed: false };
+        let mut t = Annotation { kind: Kind::Text { at: (5.0, 5.0), text: "x".into(), mask: Mask { w: 4, h: 4, cov: vec![0; 16] }, border: false }, color: 0, width: 1.0, style: Style::Solid };
         assert!(grips(&t).is_empty());
         translate(&mut t, 10.0, 20.0);
         assert!(matches!(t.kind, Kind::Text { at: (15.0, 25.0), .. }));
@@ -654,7 +833,7 @@ mod tests {
     #[test]
     fn annotations_are_drawn_where_they_are_in_the_frame_not_in_the_selection() {
         // the selection starts at (100, 100) of the frame; the rectangle is at (110, 110) of the frame
-        let a = Annotation { kind: Kind::Shape(ShapeKind::Rect, (110.0, 110.0), (130.0, 130.0), 0.0), color: 0xFF0000, width: 2.0, dashed: false };
+        let a = Annotation { kind: Kind::Shape(ShapeKind::Rect, (110.0, 110.0), (130.0, 130.0), 0.0), color: 0xFF0000, width: 2.0, style: Style::Solid };
         let mut buf = vec![255u8; 40 * 40 * 4];
         draw(&mut Surface { data: &mut buf, w: 40, h: 40 }, &a, (100, 100));
         let i = (10 * 40 + 20) * 4; // (20, 10) in selection coordinates: on the top side
@@ -665,8 +844,8 @@ mod tests {
 
     #[test]
     fn an_arrow_has_a_head_at_its_tip_and_two_heads_when_asked() {
-        let one = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 1, bend: (0.0, 0.0) }, color: 0, width: 3.0, dashed: false };
-        let two = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 2, bend: (0.0, 0.0) }, color: 0, width: 3.0, dashed: false };
+        let one = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 1, knots: Vec::new(), bend: (0.0, 0.0) }, color: 0, width: 3.0, style: Style::Solid };
+        let two = Annotation { kind: Kind::Line { a: (5.0, 20.0), b: (75.0, 20.0), heads: 2, knots: Vec::new(), bend: (0.0, 0.0) }, color: 0, width: 3.0, style: Style::Solid };
         let ink = |a: &Annotation, x: i32, y: i32| {
             let mut buf = vec![255u8; 80 * 40 * 4];
             draw(&mut Surface { data: &mut buf, w: 80, h: 40 }, a, (0, 0));
@@ -682,7 +861,7 @@ mod tests {
     #[test]
     fn dashed_shapes_have_gaps() {
         let mut a = rect(0);
-        a.dashed = true;
+        a.style = Style::Dashed;
         a.width = 2.0;
         let mut buf = vec![255u8; 40 * 40 * 4];
         draw(&mut Surface { data: &mut buf, w: 40, h: 40 }, &a, (0, 0));
@@ -695,7 +874,7 @@ mod tests {
     }
 
     fn eraser(pts: Vec<Pt>, diameter: f32) -> Annotation {
-        Annotation { kind: Kind::Erase(pts), color: 0, width: diameter, dashed: false }
+        Annotation { kind: Kind::Erase(pts), color: 0, width: diameter, style: Style::Solid }
     }
 
     /// A white picture of 100 x 40 with the annotations rendered over it.
@@ -727,7 +906,7 @@ mod tests {
                 base[o..o + 4].copy_from_slice(&[(x * 2) as u8, (x * 2) as u8, (x * 2) as u8, 255]);
             }
         }
-        let mosaic = Annotation { kind: Kind::Mosaic { a: (0.0, 0.0), b: (100.0, 40.0), block: 20 }, color: 0, width: 1.0, dashed: false };
+        let mosaic = Annotation { kind: Kind::Mosaic { a: (0.0, 0.0), b: (100.0, 40.0), block: 20 }, color: 0, width: 1.0, style: Style::Solid };
         let mut with = base.clone();
         render(&mut Surface { data: &mut with, w: 100, h: 40 }, std::slice::from_ref(&mosaic), &[], (0, 0));
         assert_ne!(px(&with, 100, 51, 10), px(&base, 100, 51, 10), "the mosaic changed the picture");
@@ -774,8 +953,8 @@ mod tests {
     fn text_has_no_border_unless_asked_for() {
         let mask = Mask { w: 20, h: 10, cov: vec![0; 200] }; // nothing to draw: only a border could change a pixel
         let at = (20.0, 12.0);
-        let plain = Annotation { kind: Kind::Text { at, text: String::new(), mask: mask.clone(), border: false }, color: 0, width: 2.0, dashed: false };
-        let boxed = Annotation { kind: Kind::Text { at, text: String::new(), mask, border: true }, color: 0, width: 2.0, dashed: false };
+        let plain = Annotation { kind: Kind::Text { at, text: String::new(), mask: mask.clone(), border: false }, color: 0, width: 2.0, style: Style::Solid };
+        let boxed = Annotation { kind: Kind::Text { at, text: String::new(), mask, border: true }, color: 0, width: 2.0, style: Style::Solid };
         assert!(rendered(&[plain]).chunks(4).all(|p| p[0] == 255), "no border: the picture is untouched");
         let buf = rendered(&[boxed]);
         assert!(px(&buf, 100, 20, 11) < 100 || px(&buf, 100, 19, 11) < 100, "the left edge of the border");
@@ -784,32 +963,51 @@ mod tests {
     }
 
     #[test]
-    fn numbered_discs_count_and_draw_their_digits_in_white() {
+    fn numbered_discs_count_and_draw_contrasting_digits() {
         let mut d = Document::default();
         assert_eq!(d.numbers(), 0);
         let mask = Mask { w: 4, h: 6, cov: vec![255; 24] };
-        d.add(Annotation { kind: Kind::Number { at: (20.0, 20.0), n: 1, radius: 10.0, mask }, color: 0xFF0000, width: 1.0, dashed: false });
+        d.add(Annotation { kind: Kind::Number { at: (20.0, 20.0), n: 1, radius: 10.0, mask, style: NumberStyle::Disc }, color: 0x990000, width: 1.0, style: Style::Solid });
         assert_eq!(d.numbers(), 1);
         let mut buf = vec![255u8; 40 * 40 * 4];
         render(&mut Surface { data: &mut buf, w: 40, h: 40 }, d.items(), &[], (0, 0));
         let at = |x: usize, y: usize| (buf[(y * 40 + x) * 4 + 2], buf[(y * 40 + x) * 4 + 1], buf[(y * 40 + x) * 4]);
-        assert_eq!(at(14, 20), (255, 0, 0)); // the disc
-        assert_eq!(at(20, 20), (255, 255, 255)); // the digit, white
-        assert_eq!(at(5, 5), (255, 255, 255)); // outside: the background, also white here, so check a dark one:
+        assert_eq!(at(14, 20), (153, 0, 0));
+        assert_eq!(at(20, 20), (255, 255, 255));
+        assert_eq!(at(5, 5), (255, 255, 255));
+        assert_eq!(digit_color(0xFFFF00), 0);
+        assert_eq!(digit_color(0x0000FF), 0xFFFFFF);
         d.undo();
         assert_eq!(d.numbers(), 0);
+    }
+
+    #[test]
+    fn number_styles_change_the_outline_fill_and_digit_together() {
+        for style in [NumberStyle::Disc, NumberStyle::Ring, NumberStyle::Square, NumberStyle::Frame] {
+            let mask = Mask { w: 4, h: 6, cov: vec![255; 24] };
+            let a = Annotation { kind: Kind::Number { at: (20.0, 20.0), n: 1, radius: 10.0, mask, style }, ..rect(0) };
+            let square = matches!(style, NumberStyle::Square | NumberStyle::Frame);
+            let filled = matches!(style, NumberStyle::Disc | NumberStyle::Square);
+            let buf = rendered(std::slice::from_ref(&a));
+            assert!(hit(&a, (20.0, 20.0), 0.0));
+            assert_eq!(hit(&a, (28.0, 28.0), 0.0), square);
+            assert_eq!(px(&buf, 100, 20, 20), if filled { 255 } else { 0 });
+            assert_eq!(px(&buf, 100, 14, 20), if filled { 0 } else { 255 });
+            assert!(px(&buf, 100, 29, 20) < 128);
+            assert_eq!(px(&buf, 100, 29, 26) < 128, square);
+        }
     }
 
     #[test]
     fn local_tools_change_the_picture_under_them() {
         let grad: Vec<u8> = (0..30 * 30).flat_map(|i| [(i % 30 * 8) as u8, (i / 30 * 8) as u8, 0, 255]).collect();
         let mut buf = grad.clone();
-        let mosaic = Annotation { kind: Kind::Mosaic { a: (10.0, 10.0), b: (20.0, 20.0), block: 5 }, color: 0, width: 1.0, dashed: false };
+        let mosaic = Annotation { kind: Kind::Mosaic { a: (10.0, 10.0), b: (20.0, 20.0), block: 5 }, color: 0, width: 1.0, style: Style::Solid };
         draw(&mut Surface { data: &mut buf, w: 30, h: 30 }, &mosaic, (0, 0));
         assert_ne!(buf, grad);
         assert_eq!(&buf[..10 * 4], &grad[..10 * 4], "the rest of the picture is untouched");
         let mut b2 = grad.clone();
-        let focus = Annotation { kind: Kind::Focus { a: (10.0, 10.0), b: (20.0, 20.0) }, color: 0, width: 1.0, dashed: false };
+        let focus = Annotation { kind: Kind::Focus { a: (10.0, 10.0), b: (20.0, 20.0) }, color: 0, width: 1.0, style: Style::Solid };
         draw(&mut Surface { data: &mut b2, w: 30, h: 30 }, &focus, (0, 0));
         let inside = (15 * 30 + 15) * 4;
         assert_eq!(&b2[inside..inside + 4], &grad[inside..inside + 4]);

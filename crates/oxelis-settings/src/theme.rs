@@ -11,7 +11,13 @@ use std::path::Path;
 
 pub const COLORS: [&str; 11] = ["bg", "side", "card", "border", "text", "sec", "accent", "on_accent", "hover", "off", "warn"];
 /// (name, default, min, max)
-const MEASURES: [(&str, f32, f32, f32); 5] = [("side_width", 200.0, 140.0, 320.0), ("nav_height", 38.0, 28.0, 56.0), ("radius", 8.0, 0.0, 20.0), ("content_pad", 36.0, 12.0, 80.0), ("gap", 8.0, 0.0, 24.0)];
+const MEASURES: [(&str, f32, f32, f32); 5] = [
+    ("side_width", 180.0, 140.0, 320.0),
+    ("nav_height", 38.0, 28.0, 56.0),
+    ("radius", 10.0, 0.0, 20.0),
+    ("content_pad", 28.0, 12.0, 80.0),
+    ("gap", 12.0, 0.0, 24.0),
+];
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct Theme {
@@ -88,8 +94,8 @@ mod tests {
     fn an_empty_theme_changes_nothing() {
         let t = Theme::default();
         assert_eq!(t.color(false, "bg"), None);
-        assert_eq!(t.measure("side_width"), 200.0);
-        assert_eq!(t.measure("radius"), 8.0);
+        assert_eq!(t.measure("side_width"), 180.0);
+        assert_eq!(t.measure("radius"), 10.0);
         assert!(!t.side_right);
     }
 
@@ -102,7 +108,7 @@ mod tests {
         assert_eq!(t.color(false, "text"), None);
         assert_eq!(t.color(true, "accent"), None);
         assert_eq!(t.measure("radius"), 12.0);
-        assert_eq!(t.measure("gap"), 8.0);
+        assert_eq!(t.measure("gap"), 12.0);
         assert!(t.side_right);
     }
 

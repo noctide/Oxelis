@@ -5,6 +5,22 @@
 
 use std::path::PathBuf;
 
+/// Capture shortcut used by the daemon and settings when none has been chosen.
+pub const DEFAULT_HOTKEY: &str = "ctrl+shift+a";
+
+/// Independent capture triggers. XBUTTON2 leaves browser Back available.
+pub fn capture_f1() -> bool {
+    get("capture_f1").as_deref() != Some("0")
+}
+
+pub fn capture_mouse() -> usize {
+    match get("capture_mouse").as_deref() {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    }
+}
+
 /// The folder of the settings file: `OXELIS_CONFIG`, else `%APPDATA%\Oxelis`.
 pub fn dir() -> PathBuf {
     if let Some(p) = std::env::var_os("OXELIS_CONFIG") {
@@ -73,10 +89,24 @@ pub fn plugin_enabled(dir: &std::path::Path) -> bool {
     !dir.join(DISABLED_MARK).exists()
 }
 
+/// Checks the shape of a relative Windows extension command even on other platforms.
+pub fn extension_command(command: &str) -> Option<&std::path::Path> {
+    if command.starts_with(['/', '\\']) || command.as_bytes().get(1) == Some(&b':')
+        || command.split(['/', '\\']).any(|part| part == "..")
+    {
+        return None;
+    }
+    Some(std::path::Path::new(command))
+}
+
 /// Whether the user has switched extensions on (settings, "Extensions"). Off unless asked for:
 /// no plugin, theme or plugin page is read or run before that.
 pub fn extensions_enabled() -> bool {
     get("extensions").as_deref() == Some("1")
+}
+
+pub fn read_all() -> Vec<(String, String)> {
+    std::fs::read_to_string(file()).map(|s| parse(&s)).unwrap_or_default()
 }
 
 /// One value of the settings file; empty values count as unset.
@@ -87,7 +117,7 @@ pub fn get(key: &str) -> Option<String> {
 
 /// Sets `key` (an empty value removes it) and keeps every other pair.
 pub fn set(key: &str, value: &str) -> std::io::Result<()> {
-    let mut pairs = std::fs::read_to_string(file()).map(|t| parse(&t)).unwrap_or_default();
+    let mut pairs = read_all();
     pairs.retain(|(k, _)| k != key);
     if !value.is_empty() {
         pairs.push((key.to_string(), value.to_string()));
@@ -102,7 +132,7 @@ mod tests {
 
     #[test]
     fn values_survive_a_round_trip_with_quotes_and_backslashes() {
-        let pairs = vec![("hotkey".to_string(), "ctrl+shift+y".to_string()), ("dir".to_string(), "C:\\a \"b\"".to_string())];
+        let pairs = vec![("hotkey".to_string(), DEFAULT_HOTKEY.to_string()), ("dir".to_string(), "C:\\a \"b\"".to_string())];
         assert_eq!(parse(&render(&pairs)), pairs);
     }
 

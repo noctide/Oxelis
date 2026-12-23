@@ -4,7 +4,11 @@
 
 A resident screen capture, text recognition and translation tool for Windows: a small capture core, with the plugin platform kept in a separate workspace.
 
-**Principles**: top performance, a minimal resident footprint, and plugins for everything else. The capture core contains only screen capture, the selection and editor, text layout reconstruction, system OCR, and the interface for calling plugins. It contains no plugin runtime, translation engine or OCR model. The plugin host and the translation pipeline live in [`ecosystem/`](ecosystem/) and are installed separately by the user. Every work of others is named as its owner names it, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+**Principles:** top performance, a minimal resident footprint, and plugins for everything else. The capture core includes screen capture, the selection and editor, text layout reconstruction, system OCR, and the extension interface. The separate [`ecosystem/`](ecosystem/) workspace contains the plugin host and translation pipeline. Users install plugins separately. The repository and application ship without plugin packages. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party credits.
+
+Run `Oxelis.exe` to start the tray app. Settings and capture use the same executable on demand. Enable **Start at sign-in** in General to start automatically after signing in to Windows. Keep the file in place while this option is enabled.
+
+Capture with F1, Ctrl+Shift+A or mouse button X2 (Forward). In Settings → General you can change the shortcut, disable F1, or switch the mouse trigger to X1 (Back) or Off. Enabled triggers replace Help and the selected navigation action.
 
 After selecting an area, click Rotate or press Ctrl+R to turn the capture and its annotations 90° clockwise and pin it. Click a pin, type an angle and press Enter (12.5 clockwise, -12.5 counterclockwise, 0 to reset), or use Ctrl+wheel for 1° steps. Angles are relative to the original capture. Empty corners are white. Press R to rotate clockwise or Shift+R to rotate counterclockwise in 90° steps. Ctrl+C copies the image and Ctrl+S saves it to Pictures/Oxelis.
 
@@ -14,9 +18,9 @@ After selecting an area, click Rotate or press Ctrl+R to turn the capture and it
 
 | Component | Purpose |
 |---|---|
-| `oxelis-daemon` | Resident process: tray icon, global hotkey (default Ctrl+Shift+Y), instant capture; starts the worker on demand |
+| `oxelis-daemon` | Resident process with a tray icon and instant screen capture. The global shortcut defaults to Ctrl+Shift+A. Starts the worker on demand. |
 | `oxelis-worker` | On-demand process: selection overlay and editor, system OCR, pinned-picture host |
-| `oxelis-settings` | Settings window: general, hotkey, extensions and About; native drawing with UI Automation |
+| `oxelis-settings` | Settings window with Resources, General (including the capture shortcut), Plugins and About. Supports UI Automation. |
 | `oxelis-i18n` | Interface language: built-in English and Simplified Chinese; other languages come from language-pack plugins |
 | `oxelis-ipc` | Configuration file and the frame format shared by the core processes |
 

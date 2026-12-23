@@ -1,5 +1,19 @@
 name: check
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag at main HEAD"
+        required: true
+        type: string
+      reviewed:
+        description: "I compared the development workspace with this tag and verified the single-EXE release. Publish it."
+        type: boolean
+        default: false
+permissions:
+  contents: read
 jobs:
   guard:
     runs-on: ubuntu-latest
@@ -10,6 +24,7 @@ jobs:
         run: python3 tools/check-repo.py --all
       - name: Guard tests
         run: python3 tools/test-check-repo.py
+      - run: python3 tools/test-package.py
       - name: Commit addresses
         run: |
           bad=$(git log --format='%h %ae %ce' | grep -vE '(@users\.noreply\.github\.com|noreply@anthropic\.com|noreply@github\.com)' || true)
@@ -33,7 +48,53 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - name: Core guard (dependencies, binary size and imports)
-        run: python tools/check-core.py --binaries
+      - name: Test, build and smoke-test the extracted single executable
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:TAG) {
+            python tools/package.py --tag $env:TAG
+          } else {
+            python tools/package.py
+          }
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.reviewed && github.ref == 'refs/heads/main'
+        with:
+          name: verified-windows
+          path: target/dist/
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.reviewed && github.ref == 'refs/heads/main'
+    needs: [guard, test, ecosystem, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-windows
+      - name: Verify remote revision and publish the checked files
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for ref in main "$TAG"; do
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq .sha)" = "$GITHUB_SHA"
+          done
+          cd "$TAG"
+          sha256sum --check SHA256SUMS.txt
+          options=()
+          if [[ "$TAG" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$TAG" "Oxelis-$TAG-windows-x64.zip" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Oxelis $TAG · Windows x64 单文件版" \
+            --notes '下载 Windows x64 ZIP，解压后双击 Oxelis.exe。截图、设置和贴图共用一个程序。按 Ctrl+Shift+A 截图，框选后按 Ctrl+R 旋转并贴图。单击贴图输入角度，按 Enter 确认。' \
+            --generate-notes "${options[@]}"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release.json
+          for file in "Oxelis-$TAG-windows-x64.zip" SHA256SUMS.txt; do
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -e --arg name "$file" --arg hash "sha256:$digest" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $hash)' release.json
+          done

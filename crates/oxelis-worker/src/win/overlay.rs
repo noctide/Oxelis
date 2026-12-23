@@ -3,7 +3,7 @@
 //! Shows the frozen frame dimmed over the whole virtual desktop; dragging reveals the selected
 //! part at full brightness. The frame was captured by the daemon *before* this window existed,
 //! so transient UI (menus, tooltips) is already in the picture and cannot be lost here.
-use crate::annot::{self, Annotation, Kind};
+use crate::annot::{self, Annotation, Kind, NumberStyle, Style};
 use crate::handles::{self, Handle};
 use crate::pick;
 use crate::picker;
@@ -11,7 +11,7 @@ use crate::snap;
 use super::clip;
 use super::textmask;
 use crate::raster::Surface;
-use crate::shapes::ShapeKind;
+use crate::shapes::{Pt, ShapeKind};
 use crate::toolbar;
 use crate::select::{self, Rect};
 use oxelis_ipc::FrameHeader;
@@ -38,8 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_APP, WM_TIMER, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_APP, WM_TIMER, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    CS_DBLCLKS, WM_LBUTTONDBLCLK, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub enum Outcome {
@@ -58,9 +58,19 @@ pub struct OcrOptions {
 
 /// Posted by the OCR thread; `lparam` carries a `Box<OcrPayload>`.
 const WM_OCR_DONE: u32 = WM_APP + 1;
+const WM_TEXT_ACTION_DONE: u32 = WM_APP + 2;
+mod result_panel;
+#[cfg(test)]
+mod tests;
 /// Lines of recognized text (or the error) and how long recognition took.
 type OcrPayload = (Result<Vec<String>, String>, Vec<Vec<crate::ocr::Mark>>, u128);
 const CF_UNICODETEXT: u32 = 13;
+mod edges;
+mod memory;
+use crate::capture::{self, Flag, Preferences};
+
+const MK_CONTROL: WPARAM = 0x0008;
+const MK_SHIFT: WPARAM = 0x0004;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -79,19 +89,29 @@ struct Chosen {
     bgra: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapeTool {
+    Regular(ShapeKind),
+    Polygon,
+    Freehand,
+}
+
 /// What the active drawing tool draws with.
 #[derive(Clone, Copy)]
 struct ToolOptions {
-    shape: ShapeKind,
-    /// "Any shape": a closed free hand outline instead of `shape`.
-    free: bool,
+    shape: ShapeTool,
+    corner: f32,
+    shape_style: Style,
+    line_style: Style,
+    number_style: NumberStyle,
     /// Arrow heads of the line tool: 0, 1 or 2.
     heads: u8,
+    bend_pct: f32,
+    s_curve: bool,
     color: u32,
     /// The same colour as hue, saturation, value: the hue must survive a grey (which has none).
     hsv: picker::Hsv,
     width: f32,
-    dashed: bool,
     /// The sub-tool of "local": mosaic, lens, focus, marker.
     local: &'static str,
     /// Sizes: text height, numbered disc radius, eraser radius, mosaic block, lens radius, marker width.
@@ -108,7 +128,13 @@ struct ToolOptions {
 impl Default for ToolOptions {
     fn default() -> Self {
         let color = toolbar::PALETTE[0];
-        Self { shape: ShapeKind::Rect, free: false, heads: 0, color, hsv: picker::rgb_to_hsv(color), width: 3.0, dashed: false, local: "mosaic", text_px: 24.0, text_border: false, number_r: 14.0, erase_r: 16.0, block: 10.0, lens_r: 70.0, marker_w: 18.0 }
+        Self {
+            shape: ShapeTool::Regular(ShapeKind::Rect), corner: 0., shape_style: Style::Solid,
+            line_style: Style::Solid, number_style: NumberStyle::Disc,
+            heads: 0, bend_pct: 0.0, s_curve: false, color, hsv: picker::rgb_to_hsv(color), width: 2.0, local: "mosaic",
+            text_px: 24.0, text_border: false, number_r: 10.0, erase_r: 16.0,
+            block: 10.0, lens_r: 70.0, marker_w: 18.0,
+        }
     }
 }
 
@@ -122,9 +148,14 @@ enum PopupKind {
 
 struct Popup {
     kind: PopupKind,
+    digits: Option<String>,
 }
 
 impl Popup {
+    fn is_size(&self) -> bool {
+        matches!(self.kind, PopupKind::Slider { which: "size", .. })
+    }
+
     fn frame(&self) -> Rect {
         match &self.kind {
             PopupKind::Color(l) => l.frame,
@@ -139,6 +170,13 @@ enum Grab {
     Square,
     Hue,
     Slider,
+}
+
+/// Retain the raw mouse-down point when toggling between guides and Shift constraints.
+struct Draft {
+    anchor: Pt,
+    points: Vec<Pt>,
+    straight_from: Option<usize>,
 }
 
 /// Text being typed on the picture.
@@ -195,10 +233,14 @@ const fn cr(c: u32) -> u32 {
 
 /// A box of Oxelis's own chrome: palette fill, one-pixel line, two corners cut.
 unsafe fn chrome_box(dc: HDC, st: &State, r: Rect) {
-    let brush = CreateSolidBrush(cr(st.pal.bg));
-    let pen = CreatePen(PS_SOLID, 1, cr(st.pal.line));
+    panel_box(dc, st.pal, r, crate::chrome::CUT);
+}
+
+unsafe fn panel_box(dc: HDC, pal: crate::chrome::Palette, r: Rect, cut: i32) {
+    let brush = CreateSolidBrush(cr(pal.bg));
+    let pen = CreatePen(PS_SOLID, 1, cr(pal.line));
     let (ob, op) = (SelectObject(dc, brush), SelectObject(dc, pen));
-    let pts = crate::chrome::cut_outline(r.x, r.y, r.right(), r.bottom(), 6).map(|(x, y)| POINT { x, y });
+    let pts = crate::chrome::cut_outline(r.x, r.y, r.right(), r.bottom(), cut).map(|(x, y)| POINT { x, y });
     Polygon(dc, pts.as_ptr(), pts.len() as i32);
     SelectObject(dc, ob);
     SelectObject(dc, op);
@@ -240,12 +282,14 @@ struct State {
     orig: Dib,
     dim: Dib,
     font: HFONT,
+    hint_font: HFONT,
+    numbers: HFONT,
     mono: HFONT,
     /// For CJK characters in the result grid: one face for all of them, so that no glyph comes from
     /// a different fallback font than its neighbours.
     cjk: HFONT,
     accent: HBRUSH,
-    /// The colours of Oxelis's own chrome: paper or ink, by the brightness of the screen.
+    /// The colours of Oxelis's own chrome: graphite or ink, by the brightness of the screen.
     pal: crate::chrome::Palette,
     /// Frame count of the scan line, and whether the system wants no motion.
     scan: i32,
@@ -254,13 +298,21 @@ struct State {
     /// Frames left of the thick guide line after a snap.
     flash: i32,
     calm: bool,
-    /// Guide-line colors: a dark band with a white center is visible on any background.
+    /// Label and handle colors: a dark band with a white center is visible on any background.
     dark: HBRUSH,
     white: HBRUSH,
+    /// Cached one-pixel source for the translucent guides. Only the short arms are solid.
+    guide_source: Option<Dib>,
+    guide_dark: HBRUSH,
+    guide_light: HBRUSH,
+    extensions: crate::extensions::Extensions,
     /// Cursor in frame coordinates (we hide the system cursor and draw our own crosshair).
     cursor: (i32, i32),
-    /// Anchor and current point while the button is held.
-    drag: Option<((i32, i32), (i32, i32))>,
+    targets: Vec<Rect>,
+    /// Original mouse-down point, before snapping.
+    drag: Option<(i32, i32)>,
+    /// Keep the Ctrl-click target stable through mouse-up and slight hand movement.
+    window_click: Option<Rect>,
     /// Selection as last invalidated, so the next move repaints both old and new areas.
     shown: Option<Rect>,
     activated: bool,
@@ -282,20 +334,29 @@ struct State {
     doc: annot::Document,
     /// The drawing tool in use ("shape", "line", "pen").
     tool: Option<&'static str>,
+    prefs: Preferences,
+    memory: memory::Memory,
     opts: ToolOptions,
     /// The points of the stroke being drawn (frame coordinates).
-    draft: Option<Vec<(f32, f32)>>,
+    draft: Option<Draft>,
+    /// Clicked vertices only. The hovering endpoint is never part of the saved polygon.
+    polygon: Vec<Pt>,
+    shift: bool,
     popup: Option<Popup>,
     grab: Option<Grab>,
     typing: Option<Typing>,
     pick: PickState,
-    /// The eraser is down.
     /// Guide lines to draw while a shape is dragged.
     guides: Vec<snap::Guide>,
     /// Where the panels were drawn last (a click on them is no click outside the selection).
     panel_rects: std::cell::RefCell<Vec<Rect>>,
     /// Short feedback such as "copied", shown in the panel.
     notice: Option<&'static str>,
+    text_actions: Vec<super::text_actions::Button>,
+    text_action_rects: std::cell::RefCell<Vec<Rect>>,
+    text_action_reply: Option<result_panel::Pending>,
+    text_panel_override: Option<(usize, Vec<String>)>,
+    text_action_notice: String,
     /// First visible line of the result panel (mouse wheel).
     scroll: usize,
     /// How many lines the panel could show when it was last drawn.
@@ -306,6 +367,10 @@ struct State {
     hint: Option<String>,
     /// The annotation whose handles are shown: it can be moved, resized and restyled.
     selected: Option<usize>,
+    /// Only the first editable mark in a capture starts with drag handles.
+    first_edit_pending: bool,
+    editing_item: bool,
+    double_target: Option<(usize, usize)>,
     /// A selected annotation being moved or resized with the mouse.
     item_drag: Option<ItemDrag>,
     /// What the selected annotation was before the options changed it (one undo step when they stop).
@@ -316,8 +381,6 @@ struct State {
     caret_on: bool,
     /// The list of shortcut keys is shown (F1 or ?).
     help: bool,
-    /// The mouse is on the shortcut card (it gets its grey frame then).
-    help_hover: bool,
 }
 
 thread_local! {
@@ -363,6 +426,43 @@ unsafe fn free_dib(d: &Dib) {
 
 /// Runs the overlay until the user selects, cancels or something fails.
 pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions) -> Outcome {
+    with_frame(header, pixels, ocr, || {
+        let values = oxelis_ipc::config::read_all();
+        let saved = |key: &str| values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        let prior = saved(capture::OPTIONS).unwrap_or("");
+        STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let st = state.as_mut().unwrap();
+            st.prefs = Preferences::parse(&values);
+            if st.prefs.on(Flag::Remember) {
+                st.memory = memory::Memory::parse(prior);
+                if let Some((format, sample)) = st.memory.picker {
+                    st.pick.format = format;
+                    st.pick.sample = sample;
+                }
+            }
+            if saved(capture::GUIDE).is_some() || !st.extensions.has_guide_mode {
+                use crate::extensions::GuideMode;
+                st.extensions.guide_mode = [GuideMode::Hidden, GuideMode::Short, GuideMode::Full][st.prefs.guide];
+            }
+            if saved(capture::LAYOUT).is_some() { st.extensions.clear_toolbar(); }
+        });
+        let outcome = unsafe { show(header, spawned_ms) };
+        STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let st = state.as_mut().unwrap();
+            if st.prefs.on(Flag::Remember) {
+                memory::switch(st, None);
+                let next = st.memory.encode();
+                if next != prior { let _ = oxelis_ipc::config::set(capture::OPTIONS, &next); }
+            }
+        });
+        outcome
+    })
+}
+
+/// Set up the editor and release its GDI resources after the window or off-screen test finishes.
+fn with_frame(header: &FrameHeader, pixels: &[u8], ocr: OcrOptions, edit: impl FnOnce() -> Outcome) -> Outcome {
     unsafe {
         let (w, h) = (header.width as i32, header.height as i32);
         let screen = GetDC(null_mut());
@@ -384,24 +484,31 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
         copy_nonoverlapping(orig.bits, dim.bits, row * h as usize);
         select::dim_pixels(std::slice::from_raw_parts_mut(dim.bits, row * h as usize));
 
-        let face = wide("Microsoft YaHei UI");
-        let font = CreateFontW(
-            -18, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
-            face.as_ptr(),
+        let ui_font = |name: &str, px: i32| CreateFontW(
+            -px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
+            wide(name).as_ptr(),
         );
-        let mono_face = wide("Consolas");
-        let mono = CreateFontW(
-            -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
-            mono_face.as_ptr(),
-        );
-        let cjk = CreateFontW(
-            -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0,
-            face.as_ptr(),
-        );
+        let face = if oxelis_i18n::current().starts_with("zh") { "Microsoft YaHei UI" } else { "Segoe UI" };
+        let font = ui_font(face, crate::chrome::UI_PX);
+        let hint_font = ui_font(face, crate::chrome::HINT_PX);
+        let numbers = ui_font("Segoe UI", crate::chrome::UI_PX);
+        let mono = ui_font("Consolas", 15);
+        let cjk = ui_font("Microsoft YaHei UI", 15);
         let luma = crate::chrome::mean_luma(std::slice::from_raw_parts(orig.bits, (w * h * 4) as usize), w, h);
-        crate::chrome::load_runtime();
+        let runtime = if oxelis_ipc::config::extensions_enabled() {
+            std::fs::read_to_string(crate::ext::root().join("runtime.txt")).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        crate::chrome::load_runtime(&runtime);
+        let extensions = crate::extensions::Extensions::parse(&runtime);
         let pal = crate::chrome::for_luma(luma);
         let calm = reduced_motion();
+        let light = extensions.guide_light.unwrap_or(pal.active);
+        let guide_source = make_dib(orig.dc, 1, 1);
+        if let Some(src) = &guide_source {
+            src.bits.cast::<u32>().write(light | 0xff00_0000);
+        }
         let state = State {
             width: w,
             height: h,
@@ -409,6 +516,8 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             orig,
             dim,
             font,
+            hint_font,
+            numbers,
             mono,
             cjk,
             accent: CreateSolidBrush(cr(crate::chrome::accent())),
@@ -419,9 +528,15 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             calm,
             dark: CreateSolidBrush(rgb(0x10, 0x10, 0x10)),
             white: CreateSolidBrush(WHITE),
+            guide_source,
+            guide_dark: CreateSolidBrush(cr(extensions.guide_dark.unwrap_or(crate::chrome::GUIDE_SHADOW))),
+            guide_light: CreateSolidBrush(cr(light)),
+            extensions,
             cursor: (0, 0),
             drag: None,
             shown: None,
+            window_click: None,
+            targets: Vec::new(),
             activated: false,
             outcome: None,
             phase: Phase::Selecting,
@@ -430,12 +545,16 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             text: None,
             marks: Vec::new(),
             icons: true,
-            grid: true,
+            grid: false,
             editing: None,
             doc: annot::Document::default(),
             tool: None,
+            prefs: Preferences::parse(&[]),
+            memory: memory::Memory::default(),
             opts: ToolOptions::default(),
             draft: None,
+            polygon: Vec::new(),
+            shift: false,
             popup: None,
             grab: None,
             typing: None,
@@ -443,32 +562,46 @@ pub fn run(header: &FrameHeader, pixels: &[u8], spawned_ms: u64, ocr: OcrOptions
             guides: Vec::new(),
             panel_rects: std::cell::RefCell::new(Vec::new()),
             notice: None,
+            text_actions: super::text_actions::buttons(&runtime),
+            text_action_rects: Default::default(),
+            text_action_reply: None,
+            text_panel_override: None,
+            text_action_notice: String::new(),
             scroll: 0,
             visible: Cell::new(1),
             cell_w: Cell::new(9),
             hint: None,
             selected: None,
+            first_edit_pending: true,
+            editing_item: false,
+            double_target: None,
             item_drag: None,
             style_before: None,
             retyping: None,
             caret_on: true,
             help: false,
-            help_hover: false,
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
-        let outcome = show(header, spawned_ms);
+        let outcome = edit();
 
         STATE.with(|s| {
             if let Some(st) = s.borrow_mut().take() {
                 free_dib(&st.orig);
                 free_dib(&st.dim);
                 DeleteObject(st.font);
+                DeleteObject(st.hint_font);
+                DeleteObject(st.numbers);
                 DeleteObject(st.mono);
                 DeleteObject(st.cjk);
                 DeleteObject(st.accent);
                 DeleteObject(st.dark);
                 DeleteObject(st.white);
+                if let Some(src) = &st.guide_source {
+                    free_dib(src);
+                }
+                DeleteObject(st.guide_dark);
+                DeleteObject(st.guide_light);
             }
         });
         outcome
@@ -480,12 +613,18 @@ unsafe fn show(header: &FrameHeader, spawned_ms: u64) -> Outcome {
     let class = wide("OxelisSelectionOverlay");
     let mut wc: WNDCLASSW = zeroed();
     wc.lpfnWndProc = Some(wndproc);
+    wc.style = CS_DBLCLKS;
     wc.hInstance = hinst;
     wc.lpszClassName = class.as_ptr();
     wc.hCursor = LoadCursorW(null_mut(), IDC_CROSS);
     if RegisterClassW(&wc) == 0 {
         return Outcome::Failed("RegisterClassW failed".into());
     }
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let st = state.as_mut().unwrap();
+        if st.prefs.on(Flag::Windows) { st.targets = edges::collect(st.origin, st.width, st.height); }
+    });
     // Covers the whole virtual desktop; top-most, no taskbar button.
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -504,7 +643,7 @@ unsafe fn show(header: &FrameHeader, spawned_ms: u64) -> Outcome {
     if hwnd.is_null() {
         return Outcome::Failed("CreateWindowExW failed".into());
     }
-    // letters are shortcuts here (R, T, Y, I, G...): an input method must not take them. It is given
+    // Letters are shortcuts here (R, H, I, G): an input method must not take them. It is given
     // back only while text is being typed (see `ime_follow`).
     ime_off(hwnd);
     let mut pt = POINT { x: 0, y: 0 };
@@ -512,6 +651,9 @@ unsafe fn show(header: &FrameHeader, spawned_ms: u64) -> Outcome {
         STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 st.cursor = (pt.x - header.origin_x, pt.y - header.origin_y);
+                if GetKeyState(VK_CONTROL as i32) < 0 {
+                    st.shown = window_at(st, st.cursor);
+                }
             }
         });
     }
@@ -661,10 +803,12 @@ unsafe fn ime_follow(typing: bool) {
 
 /// Back to choosing a region on the same frozen picture: whatever was recognized
 /// belonged to the old region and goes.
-fn reset_to_selecting(st: &mut State, p: (i32, i32)) {
-    st.typing = None;
-    st.doc = annot::Document::default();
-    st.draft = None;
+fn reset_to_selecting(st: &mut State, p: (i32, i32)) -> bool {
+    // A click in the dimmed area must never discard work, including a cleared
+    // document that can still be restored with Undo.
+    if st.doc.can_undo() || st.doc.can_redo() || st.typing.is_some() || st.draft.is_some() || !st.polygon.is_empty() {
+        return false;
+    }
     st.popup = None;
     st.phase = Phase::Selecting;
     st.editing = None;
@@ -672,10 +816,16 @@ fn reset_to_selecting(st: &mut State, p: (i32, i32)) {
     st.text = None;
     st.marks.clear();
     st.notice = None;
+    st.text_action_rects.get_mut().clear();
+    st.text_action_reply = None;
+    st.text_panel_override = None;
+    st.text_action_notice.clear();
     st.scroll = 0;
     st.shown = None;
     st.cursor = p;
-    st.drag = Some((p, p));
+    st.drag = Some(p);
+    st.window_click = None;
+    true
 }
 
 fn selecting() -> bool {
@@ -699,29 +849,30 @@ fn outcome_now(st: &mut State) -> Outcome {
     }
 }
 
-/// The shortcut card has no background until the mouse is on it: then an opaque frame appears, so that
-/// the list can be read, and goes again when the mouse leaves.
-unsafe fn help_hover(hwnd: HWND, p: (i32, i32)) {
-    let area = STATE.with(|s| {
-        let mut b = s.borrow_mut();
-        let st = b.as_mut()?;
-        if !st.help {
-            return None;
-        }
-        let card = help_card(st).0;
-        let now = inside(card, p);
-        (std::mem::replace(&mut st.help_hover, now) != now).then_some(card.inflate(2))
-    });
-    if let Some(r) = area {
-        let rc = to_rect(r);
-        InvalidateRect(hwnd, &rc, 0);
+fn window_at(st: &State, p: (i32, i32)) -> Option<Rect> {
+    // Top-level windows are in Z order, followed by monitor bounds.
+    st.targets.iter().copied().find(|&r| r.w >= MIN_SELECTION && r.h >= MIN_SELECTION && inside(r, p))
+}
+
+fn selection_rect(st: &State, a: (i32, i32), p: (i32, i32), keys: WPARAM) -> Option<Rect> {
+    if st.window_click.is_some() && (a.0 - p.0).abs().max((a.1 - p.1).abs()) < MIN_SELECTION {
+        return st.window_click;
     }
+    let r = select::clamp(select::normalize(a, p), st.width, st.height)?;
+    if keys & MK_CONTROL == 0 || r.w < MIN_SELECTION || r.h < MIN_SELECTION { return Some(r); }
+    Some(handles::snap_edges(r, None, &st.targets, st.width, st.height))
+}
+
+fn adjust_rect(start: Rect, handle: Handle, from: (i32, i32), p: (i32, i32), keys: WPARAM,
+    targets: &[Rect], (w, h): (i32, i32)) -> Rect {
+    let r = handles::drag(start, handle, p.0 - from.0, p.1 - from.1, keys & MK_SHIFT != 0, w, h);
+    if keys & MK_CONTROL == 0 || keys & MK_SHIFT != 0 || p == from { return r; }
+    handles::snap_edges(r, Some(handle), targets, w, h)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_MOUSEMOVE {
-        help_hover(hwnd, lparam_xy(lparam));
-    }
+    let double = msg == WM_LBUTTONDBLCLK;
+    let msg = if double { WM_LBUTTONDOWN } else { msg };
     match msg {
         WM_ERASEBKGND => 1, // we paint every pixel ourselves
         WM_PAINT => {
@@ -730,7 +881,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SETCURSOR => {
             if selecting() {
-                SetCursor(null_mut()); // hidden: the crosshair is drawn by us, with contrast
+                let hidden = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.extensions.guide_mode == crate::extensions::GuideMode::Hidden));
+                SetCursor(if hidden { LoadCursorW(null_mut(), IDC_ARROW) } else { null_mut() });
             } else {
                 let shape = STATE.with(|s| {
                     let b = s.borrow();
@@ -774,11 +926,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_KEYDOWN | WM_KEYUP if wparam as u16 == VK_CONTROL && selecting() => {
+            let keys = if msg == WM_KEYDOWN { MK_CONTROL } else { 0 };
+            STATE.with(|s| {
+                let mut state = s.borrow_mut();
+                let Some(st) = state.as_mut() else { return };
+                let next = match st.drag {
+                    Some(a) => selection_rect(st, a, st.cursor, keys),
+                    None if keys != 0 => window_at(st, st.cursor),
+                    None => None,
+                };
+                if st.shown != next {
+                    st.shown = next;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+            0
+        }
         WM_LBUTTONDOWN if selecting() => {
             let p = lparam_xy(lparam);
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
-                    st.drag = Some((p, p));
+                    st.drag = Some(p);
+                    st.cursor = p;
+                    st.window_click = if wparam & MK_CONTROL != 0 { window_at(st, p) } else { None };
+                    st.shown = st.window_click;
                 }
             });
             SetCapture(hwnd);
@@ -794,9 +966,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let old = std::mem::replace(&mut st.cursor, p);
                 let mut out = Vec::new();
                 match st.drag {
-                    Some((anchor, _)) => {
-                        st.drag = Some((anchor, p));
-                        let now = select::clamp(select::normalize(anchor, p), w, h);
+                    Some(anchor) => {
+                        let now = selection_rect(st, anchor, p, wparam);
                         // repaint everything the old and the new selection can have drawn
                         match (st.shown, now) {
                             (Some(a), Some(b)) => {
@@ -811,6 +982,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         out.push(select::arms_rect(old));
                         out.push(select::arms_rect(p));
                     }
+                    None if wparam & MK_CONTROL != 0 || st.shown.is_some() => {
+                        let next = if wparam & MK_CONTROL != 0 { window_at(st, p) } else { None };
+                        if next != st.shown || next.is_none() {
+                            st.shown = next;
+                            out.push(Rect { x: 0, y: 0, w, h });
+                        } else if old != p {
+                            out.push(select::arms_rect(old));
+                            out.push(select::arms_rect(p));
+                        }
+                    }
                     None => {
                         // Before the drag the crosshair follows the cursor: put back the dimmed picture
                         // where the old one was and draw the new one straight on the window, a few
@@ -824,7 +1005,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 for r in select::crosshair_dirty(old, w, h) {
                                     BitBlt(hdc, r.x, r.y, r.w, r.h, st.dim.dc, r.x, r.y, SRCCOPY);
                                 }
-                                draw_label(hdc, st, &oxelis_i18n::t("ov.select_hint"), None);
+                                if st.prefs.on(Flag::Hints) { draw_label(hdc, st, &oxelis_i18n::t("ov.select_hint"), None); }
                                 draw_crosshair(hdc, st);
                                 ReleaseDC(hwnd, hdc);
                             }
@@ -843,13 +1024,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let action = STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return Action::None };
-                let Some((anchor, cur)) = st.drag.take() else { return Action::None };
-                match select::clamp(select::normalize(anchor, cur), st.width, st.height) {
+                let Some(anchor) = st.drag.take() else { return Action::None };
+                let selection = selection_rect(st, anchor, lparam_xy(lparam), wparam);
+                st.window_click = None;
+                match selection {
                     Some(r) if r.w >= MIN_SELECTION && r.h >= MIN_SELECTION => {
                         if st.ocr.enabled {
                             // the selection stays editable: handles and a toolbar; recognition starts
                             // with its button
-                            let items = toolbar::items();
+                            let items = st.extensions.toolbar(st.prefs.arrange(toolbar::items()));
                             st.slide = if st.calm { 0 } else { 6 };
                             st.editing = Some(Editing {
                                 rect: r,
@@ -896,6 +1079,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let Some(st) = b.as_mut() else { return false };
                 let (w, h) = (st.width, st.height);
                 // the button that hides the shortcut list
+                let previous = st.double_target.take();
                 if st.help && inside(help_card(st).1, p) {
                     st.help = false;
                     return false;
@@ -912,16 +1096,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let id = items[k].id;
                         ed.pressed = None;
                         apply_option(st, id);
+                        if matches!(id, "line:add" | "line:s" | "bend") && st.selected.is_some() {
+                            st.editing_item = true;
+                        }
+                        commit_style(st);
                         return false;
                     }
                 }
                 let Some(ed) = st.editing.as_mut() else { return false };
+                let selection = ed.rect;
                 let (origin, rects, _, _) = bar_geometry(ed, w, h);
                 if let Some(k) = toolbar::hit(&rects, origin, p) {
                     ed.pressed = Some(k);
-                } else if let Some(handle) = handles::hit(ed.rect, p) {
+                } else if double && previous.is_some() && inside(ed.rect, p) {
+                    let (i, count) = previous.unwrap();
+                    if st.doc.items().len() == count + 1 && matches!(st.tool, Some("number" | "local")) {
+                        st.doc.discard_click();
+                    }
+                    st.polygon.clear();
+                    commit_typing(st);
+                    select_item(st, i);
+                    if st.tool == Some("text") { retype_selected(st); }
+                    return false;
+                } else if !st.polygon.is_empty() {
+                    if inside(ed.rect, p) {
+                        polygon_click(st, p, wparam & MK_SHIFT != 0);
+                    }
+                    return false;
+                } else if let Some(handle) = handles::hit(selection, p) {
                     ed.drag = Some((handle, p, ed.rect));
-                } else if inside(ed.rect, p) || (st.tool == Some("pick") && inside(Rect { x: 0, y: 0, w, h }, p)) {
+                } else if grip_press(st, p) {
+                    return true;
+                } else if inside(selection, p) || (st.tool == Some("pick") && inside(Rect { x: 0, y: 0, w, h }, p)) {
                     let at = (p.0 as f32, p.1 as f32);
                     if item_press(st, p) {
                         return true;
@@ -954,27 +1160,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         Some(_) => {
                             commit_typing(st);
-                            // the first corner sticks to the guides too
-                            let (xs, ys) = snap_targets(st);
-                            let start = if matches!(st.tool, Some("shape") | Some("line")) || (st.tool == Some("local") && st.opts.local != "marker") {
-                                snap::snap(at, &xs, &ys, 6.0).0
-                            } else {
-                                at
-                            };
-                            st.draft = Some(vec![start]);
+                            if st.tool == Some("shape") && st.opts.shape == ShapeTool::Polygon {
+                                polygon_click(st, p, wparam & MK_SHIFT != 0);
+                                return false;
+                            }
+                            st.draft = Some(Draft { anchor: at, points: vec![at], straight_from: None });
+                            update_draft(st, p, wparam & MK_SHIFT != 0);
                         }
                         None => return false,
                     }
                 } else {
-                    // a click outside starts a new selection on the same frozen picture
-                    st.editing = None;
-                    st.typing = None;
-                    st.doc = annot::Document::default();
-                    st.draft = None;
-                    st.phase = Phase::Selecting;
-                    st.drag = Some((p, p));
-                    st.shown = None;
-                    st.cursor = p;
+                    return reset_to_selecting(st, p);
                 }
                 true
             });
@@ -990,7 +1186,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return Vec::new() };
                 let (w, h) = (st.width, st.height);
-                let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                let shift = wparam & MK_SHIFT != 0;
                 // dragging inside a popup
                 if st.grab.is_some() {
                     popup_drag(st, p);
@@ -1000,31 +1196,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     item_drag_to(st, p);
                     return vec![Rect { x: 0, y: 0, w, h }];
                 }
-                if st.tool == Some("eraser") {
-                    st.cursor = p; // the ring follows the mouse while the stroke grows
-                }
-                // drawing: the stroke grows with the mouse
                 if st.draft.is_some() {
-                    let rect = st.editing.as_ref().map(|e| e.rect).unwrap_or(Rect { x: 0, y: 0, w, h });
-                    let q = (p.0.clamp(rect.x, rect.right() - 1) as f32, p.1.clamp(rect.y, rect.bottom() - 1) as f32);
-                    let freehand = st.tool == Some("pen") || st.tool == Some("eraser") || (st.tool == Some("shape") && st.opts.free) || (st.tool == Some("local") && st.opts.local == "marker");
-                    let (xs, ys) = snap_targets(st);
-                    let (q, guides) = if freehand || st.tool == Some("local") && st.opts.local == "lens" { (q, Vec::new()) } else { snap::snap(q, &xs, &ys, 6.0) };
-                    let engaged = st.guides.is_empty() && !guides.is_empty();
-                    st.guides = guides;
-                    if engaged && !st.calm {
-                        st.flash = 5; // a guide has just caught the point: its line is thick for a moment
-                    }
-                    if let Some(pts) = st.draft.as_mut() {
-                        if freehand {
-                            pts.push(q);
-                        } else {
-                            pts.truncate(1);
-                            pts.push(q);
-                        }
-                    }
-                    return vec![rect];
+                    update_draft(st, p, shift);
+                    return st.editing.iter().map(|e| e.rect).collect();
                 }
+                st.shift = shift;
                 // the colour picker's loupe follows the mouse
                 let old_cursor = std::mem::replace(&mut st.cursor, p);
                 // wipe the panel where it was and draw it where it is now (no trail)
@@ -1033,7 +1209,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let Some(ed) = st.editing.as_mut() else { return Vec::new() };
                 let before = edit_area(ed, w, h).union(&second.as_ref().map_or(ed.rect, |(o, _, _, bw, bh)| Rect { x: o.0 - 4, y: o.1 - 60, w: bw + 8, h: bh + 120 }));
                 let mut tail: Vec<Rect> = if let Some((handle, from, start)) = ed.drag {
-                    ed.rect = handles::drag(start, handle, p.0 - from.0, p.1 - from.1, shift, w, h);
+                    ed.rect = adjust_rect(start, handle, from, p, wparam, &st.targets, (w, h));
                     vec![before.union(&edit_area(ed, w, h))]
                 } else if ed.pressed.is_some() {
                     Vec::new()
@@ -1056,6 +1232,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 };
                 tail.extend(loupe_area);
+                if !st.polygon.is_empty() {
+                    tail.push(ed.rect);
+                }
                 tail
             });
             for r in dirty {
@@ -1080,11 +1259,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 // a stroke is finished: it becomes an annotation
                 if st.draft.is_some() {
+                    update_draft(st, p, wparam & MK_SHIFT != 0);
                     commit_draft(st);
                     return None;
                 }
-                st.editing.as_mut()?.drag = None;
                 let ed = st.editing.as_mut()?;
+                if let Some((handle, from, start)) = ed.drag.take() {
+                    ed.rect = adjust_rect(start, handle, from, p, wparam, &st.targets, (w, h));
+                    return None;
+                }
                 let pressed = ed.pressed.take()?;
                 let (origin, rects, _, _) = bar_geometry(ed, w, h);
                 let id = ed.items[pressed].id;
@@ -1116,6 +1299,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
+            if result_panel::begin_text_action(hwnd, p) {
+                return 0;
+            }
             let restarted = STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let Some(st) = b.as_mut() else { return false };
@@ -1123,8 +1309,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if on_something {
                     return false;
                 }
-                reset_to_selecting(st, p);
-                true
+                reset_to_selecting(st, p)
             });
             if restarted {
                 SetCapture(hwnd);
@@ -1190,6 +1375,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let changed = STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 if let Some(st) = b.as_mut() {
+                    if let Some(pop) = st.popup.as_mut().filter(|p| p.is_size()) {
+                        match c {
+                            13 => finish_size(st),
+                            8 => { pop.digits.get_or_insert_with(String::new).pop(); }
+                            48..=57 => {
+                                let digits = pop.digits.get_or_insert_with(String::new);
+                                if digits.len() < 3 { digits.push(c as u8 as char); }
+                            }
+                            _ => return false,
+                        }
+                        return true;
+                    }
                     st.caret_on = true; // solid while typing
                 }
                 let Some(t) = b.as_mut().and_then(|st| st.typing.as_mut()) else { return false };
@@ -1257,12 +1454,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_TEXT_ACTION_DONE => {
+            result_panel::finish_text_action(hwnd);
+            0
+        }
         WM_MOUSEWHEEL if editing() => {
             // the wheel over the picture is the width of the pen (docs/design.md 31.4)
             let notches = (((wparam >> 16) & 0xFFFF) as u16 as i16 as i32) / 120;
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     if st.tool.is_some() {
+                        if let Some(pop) = st.popup.as_mut() { pop.digits = None; }
                         let (_, _, cur) = size_spec(st);
                         let step = if matches!(st.tool, Some("shape") | Some("line") | Some("pen")) { 1.0 } else { 2.0 };
                         set_size(st, cur + notches as f32 * step);
@@ -1279,8 +1481,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     if st.phase == Phase::Result {
-                        let total = match &st.text {
-                            Some((Ok(lines), _)) => lines.len(),
+                        let total = match (&st.text_panel_override, &st.text) {
+                            (Some((_, lines)), _) => lines.len(),
+                            (_, Some((Ok(lines), _))) => lines.len(),
                             _ => 0,
                         };
                         let max_start = total.saturating_sub(st.visible.get().max(1)) as i32;
@@ -1293,6 +1496,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_RBUTTONUP => {
             cancel(hwnd);
+            0
+        }
+        WM_KEYDOWN | WM_KEYUP if wparam as u16 == VK_SHIFT && editing() => {
+            let down = msg == WM_KEYDOWN;
+            let drawing = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let Some(st) = b.as_mut() else { return false };
+                st.shift = down;
+                if st.draft.is_some() {
+                    update_draft(st, st.cursor, down);
+                }
+                st.draft.is_some() || !st.polygon.is_empty()
+            });
+            if drawing {
+                InvalidateRect(hwnd, null(), 0);
+            } else if down && lparam & (1 << 30) == 0 {
+                on_key(hwnd, VK_SHIFT, false);
+            }
             0
         }
         WM_KEYDOWN => {
@@ -1310,6 +1531,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
     unsafe {
+        // TranslateMessage delivers digits, Backspace and Enter to WM_CHAR.
+        if STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let Some(st) = state.as_mut() else { return false };
+            if !st.popup.as_ref().is_some_and(Popup::is_size) { return false; }
+            if key == VK_ESCAPE {
+                st.popup = None;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            true
+        }) { return; }
         // while text is being typed every key but these belongs to the text (it arrives as WM_CHAR)
         let typing = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some()));
         if typing {
@@ -1376,12 +1608,16 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
                     st.help = false;
                     return true;
                 }
+                if !st.polygon.is_empty() {
+                    st.polygon.clear();
+                    return true;
+                }
                 if st.selected.is_some() {
                     deselect(st);
                     return true;
                 }
                 if st.tool == Some("pick") && st.phase == Phase::Editing {
-                    st.tool = None;
+                    memory::switch(st, None);
                     st.pick.copied = None;
                     if let Some(ed) = st.editing.as_mut() {
                         ed.hidden = false;
@@ -1441,14 +1677,25 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
         } else if key == b'R' as u16 && !ctrl && editing() {
             run_action(hwnd, "ocr");
         } else if key == VK_RETURN && editing() {
-            run_action(hwnd, "copy");
+            let polygon = STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let Some(st) = b.as_mut().filter(|st| !st.polygon.is_empty()) else { return false };
+                if st.polygon.len() >= 3 {
+                    finish_polygon(st);
+                }
+                true
+            });
+            if polygon {
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                run_action(hwnd, "copy");
+            }
         } else if key == b'C' as u16 && ctrl && editing() && GetKeyState(VK_SHIFT as i32) >= 0 {
             // Ctrl+C is "copy" everywhere: here it copies the picture, as Enter does
             run_action(hwnd, "copy");
-        } else if key == b'Z' as u16 && ctrl && editing() {
-            run_action(hwnd, "undo");
-        } else if key == b'Y' as u16 && ctrl && editing() {
-            run_action(hwnd, "redo");
+        } else if ctrl && (key == b'Z' as u16 || key == b'Y' as u16) && editing() {
+            run_action(hwnd, if key == b'Z' as u16 { "undo" } else { "redo" });
+            InvalidateRect(hwnd, null(), 0);
         } else if key == b'R' as u16 && ctrl && editing() {
             run_action(hwnd, "rotate");
         } else if key == b'S' as u16 && ctrl && editing() {
@@ -1491,17 +1738,24 @@ unsafe fn cancel(hwnd: HWND) {
 
 /// Copies the recognized text to the clipboard. `true` if there was text and it was copied.
 unsafe fn copy_result(hwnd: HWND) -> bool {
-    let text = STATE.with(|s| match s.borrow().as_ref().and_then(|st| st.text.as_ref()) {
-        Some((Ok(lines), _)) if !lines.is_empty() => {
-            let show = s.borrow().as_ref().is_some_and(|st| st.icons);
-            Some(lines.iter().map(|l| crate::ocr::show_icons(l, show)).collect::<Vec<_>>().join("\r\n"))
+    let text = STATE.with(|s| {
+        let b = s.borrow();
+        let st = b.as_ref()?;
+        if let Some((_, lines)) = &st.text_panel_override {
+            return (!lines.is_empty()).then(|| lines.join("\r\n"));
         }
-        _ => None,
+        match &st.text {
+            Some((Ok(lines), _)) if !lines.is_empty() => {
+                Some(lines.iter().map(|l| crate::ocr::show_icons(l, st.icons)).collect::<Vec<_>>().join("\r\n"))
+            }
+            _ => None,
+        }
     });
     let Some(text) = text else { return false };
     let ok = copy_text(hwnd, &text);
     STATE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
+            st.text_action_notice.clear();
             st.notice = Some(if ok { "ov.notice.copied" } else { "ov.notice.copy_failed" });
         }
     });
@@ -1544,9 +1798,18 @@ fn post_result(hwnd: isize, lines: Result<Vec<String>, String>, marks: Vec<Vec<c
 }
 
 /// Windows OCR off the UI thread (the overlay must stay responsive).
-fn spawn_windows_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>) {
+fn spawn_ocr(hwnd: isize, bgra: Vec<u8>, w: i32, h: i32, lang: Option<String>, provider: Option<(String, String)>) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
+        if let Some(provider) = &provider {
+            match super::text_actions::recognize(provider, &bgra, w as usize, h as usize, lang.as_deref()) {
+                Ok(lines) => {
+                    post_result(hwnd, Ok(lines), Vec::new(), started.elapsed().as_millis());
+                    return;
+                }
+                Err(error) => eprintln!("OCR provider {}: {error}", provider.0),
+            }
+        }
         let (lines, marks) = match super::ocr_win::recognize_for(&bgra, w as usize, h as usize, lang.as_deref()) {
             Ok(words) => {
                 let (lines, marks) = crate::ocr::layout_marked(&words, crate::ocr::LayoutMode::Words);
@@ -1568,22 +1831,26 @@ fn options_geometry(st: &State) -> Option<OptionsRow> {
         return None;
     }
     let tool = st.tool?;
-    let sub = if tool == "local" { st.opts.local } else { "" };
+    let sub = match tool {
+        "local" => st.opts.local,
+        "line" if st.selected.is_some() => "selected",
+        _ => "",
+    };
     let items = toolbar::options(tool, sub);
     let (rects, w, h) = toolbar::layout(&items);
-    let (origin, _, _, bar_h) = bar_geometry(ed, st.width, st.height);
-    let below = origin.1 > ed.rect.y;
-    let y = if below { origin.1 + bar_h + 2 } else { origin.1 - h - 2 };
+    let (origin, _, bw, bh) = bar_geometry(ed, st.width, st.height);
+    let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
+    let y = toolbar::options_y(bar, bar.y > ed.rect.y, h, st.height);
     let x = origin.0.min(st.width - w).max(0);
-    Some(((x, y.clamp(0, (st.height - h).max(0))), items, rects, w, h))
+    Some(((x, y), items, rects, w, h))
 }
 
 /// Is the button usable now? (Undo and redo depend on what was drawn.)
 fn item_enabled(st: &State, id: &str) -> bool {
     match id {
-        "undo" => st.doc.can_undo(),
-        "redo" => st.doc.can_redo(),
-        "clear" => !st.doc.items().is_empty(),
+        "undo" => !st.polygon.is_empty() || st.doc.can_undo(),
+        "redo" => st.polygon.is_empty() && st.doc.can_redo(),
+        "clear" => !st.polygon.is_empty() || !st.doc.items().is_empty(),
         // an item the table does not list is usable
         other => toolbar::items().iter().find(|i| i.id == other).is_none_or(|i| i.enabled),
     }
@@ -1620,20 +1887,48 @@ fn set_size(st: &mut State, v: f32) {
 /// What a click on a second-row cell does.
 fn apply_option(st: &mut State, id: &str) {
     match id {
-        "shape:rect" | "shape:ellipse" | "shape:triangle" | "shape:star" | "shape:free" => {
-            st.opts.free = id == "shape:free";
-            if st.opts.free {
-                deselect(st); // a free outline is another kind of thing: it is for the next one drawn
-            }
-            st.opts.shape = match id {
-                "shape:ellipse" => ShapeKind::Ellipse,
-                "shape:triangle" => ShapeKind::Triangle,
-                "shape:star" => ShapeKind::Star,
-                _ => ShapeKind::Rect,
+        "shape:rect" | "shape:ellipse" | "shape:triangle" | "shape:star" | "shape:polygon" | "shape:free" => {
+            let shape = match id {
+                "shape:ellipse" => ShapeTool::Regular(ShapeKind::Ellipse),
+                "shape:triangle" => ShapeTool::Regular(ShapeKind::Triangle),
+                "shape:star" => ShapeTool::Regular(ShapeKind::Star),
+                "shape:polygon" => ShapeTool::Polygon,
+                "shape:free" => ShapeTool::Freehand,
+                _ => ShapeTool::Regular(ShapeKind::Rect),
             };
-            st.popup = None;
-            restyle(st, Change::Shape);
+            if shape != st.opts.shape {
+                finish_polygon(st);
+                if !matches!((st.opts.shape, shape), (ShapeTool::Regular(_), ShapeTool::Regular(_))) {
+                    deselect(st);
+                }
+                st.opts.shape = shape;
+                restyle(st, Change::Shape);
+            }
         }
+        "style:outline" | "style:dashed" | "style:fill" => {
+            st.opts.shape_style = match id {
+                "style:fill" => Style::Filled,
+                "style:dashed" => Style::Dashed,
+                _ => Style::Solid,
+            };
+            restyle(st, Change::Style);
+        }
+        "number:disc" | "number:ring" | "number:square" | "number:frame" => {
+            st.opts.number_style = match id {
+                "number:ring" => NumberStyle::Ring,
+                "number:square" => NumberStyle::Square,
+                "number:frame" => NumberStyle::Frame,
+                _ => NumberStyle::Disc,
+            };
+            restyle(st, Change::Style);
+        }
+        "line:s" => {
+            st.opts.s_curve = !s_active(st);
+            st.opts.bend_pct = 0.0;
+            restyle(st, Change::SCurve);
+        }
+        "line:add" => restyle(st, Change::AddPoint),
+        "line:remove" => restyle(st, Change::RemovePoint),
         "line:plain" | "line:arrow" | "line:double" => {
             st.opts.heads = match id {
                 "line:arrow" => 1,
@@ -1642,9 +1937,9 @@ fn apply_option(st: &mut State, id: &str) {
             };
             restyle(st, Change::Heads);
         }
-        "dash" => {
-            st.opts.dashed = !st.opts.dashed;
-            restyle(st, Change::Dash);
+        "dash" | "dash:dashed" => {
+            st.opts.line_style = if id == "dash" { Style::Solid } else { Style::Dashed };
+            restyle(st, Change::Style);
         }
         "border" => {
             st.opts.text_border = !st.opts.text_border;
@@ -1666,15 +1961,15 @@ fn apply_option(st: &mut State, id: &str) {
         }
         "pick:format" => st.pick.format = st.pick.format.next(),
         "pick:sample" => st.pick.sample = st.pick.sample.next(),
-        "color" | "width" | "size" => {
+        "color" | "width" | "size" | "bend" => {
             if let Some((origin, items, rects, _, _)) = options_geometry(st) {
                 if let Some(k) = items.iter().position(|i| i.id == id) {
                     let anchor = Rect { x: origin.0 + rects[k].x, y: origin.1 + rects[k].y, w: rects[k].w, h: rects[k].h };
                     let kind = match id {
                         "color" => PopupKind::Color(picker::color_layout(anchor, toolbar::PALETTE.len(), st.width, st.height)),
-                        _ => PopupKind::Slider { which: "size", layout: picker::slider_layout(anchor, st.width, st.height) },
+                        _ => PopupKind::Slider { which: if id == "bend" { "bend" } else { "size" }, layout: picker::slider_layout(anchor, st.width, st.height) },
                     };
-                    st.popup = Some(Popup { kind });
+                    st.popup = Some(Popup { kind, digits: None });
                 }
             }
         }
@@ -1682,14 +1977,25 @@ fn apply_option(st: &mut State, id: &str) {
     }
 }
 
+fn finish_size(st: &mut State) {
+    if let Some(v) = st.popup.take().and_then(|p| p.digits).and_then(|s| s.parse::<f32>().ok()) {
+        set_size(st, v);
+        restyle(st, Change::Size);
+        commit_style(st);
+    }
+}
+
 /// A click while a popup is open. Returns true when the popup took the click (a click anywhere
 /// else closes it and goes no further).
 fn popup_press(st: &mut State, p: (i32, i32)) -> bool {
-    let Some(pop) = &st.popup else { return false };
+    let Some(pop) = &mut st.popup else { return false };
     let inside_popup = inside(pop.frame(), p);
+    if !inside_popup && pop.is_size() {
+        finish_size(st);
+        return true;
+    }
     let mut grab = None;
     let mut close = !inside_popup;
-    let mut set: Option<(&'static str, f32)> = None;
     let mut preset: Option<u32> = None;
     match &pop.kind {
         PopupKind::Color(l) => {
@@ -1702,10 +2008,12 @@ fn popup_press(st: &mut State, p: (i32, i32)) -> bool {
                 grab = Some(Grab::Hue);
             }
         }
-        PopupKind::Slider { which, layout } => {
+        PopupKind::Slider { layout, which } => {
             if inside(layout.track.inflate(6), p) {
+                pop.digits = None;
                 grab = Some(Grab::Slider);
-                set = Some((which, 0.0));
+            } else if *which == "size" && inside(layout.input(), p) {
+                pop.digits = Some(String::new());
             }
         }
     }
@@ -1715,7 +2023,6 @@ fn popup_press(st: &mut State, p: (i32, i32)) -> bool {
         restyle(st, Change::Color);
         commit_style(st);
     }
-    let _ = set;
     if close {
         st.popup = None;
         st.grab = None;
@@ -1743,6 +2050,11 @@ fn popup_drag(st: &mut State, p: (i32, i32)) {
             st.opts.color = picker::hsv_to_rgb(st.opts.hsv);
             restyle(st, Change::Color);
         }
+        (PopupKind::Slider { which: "bend", layout }, Grab::Slider) => {
+            let pct = picker::slider_value(layout.track, p, -100.0, 100.0).round();
+            st.opts.bend_pct = if pct.abs() <= 2.0 { 0.0 } else { pct };
+            restyle(st, Change::Bend);
+        }
         (PopupKind::Slider { layout, .. }, Grab::Slider) => {
             let (min, max, _) = size_spec(st);
             let v = picker::slider_value(layout.track, p, min, max);
@@ -1756,8 +2068,12 @@ fn popup_drag(st: &mut State, p: (i32, i32)) {
 /// What an option changed, to be applied to the selected annotation.
 #[derive(Clone, Copy)]
 enum Change {
+    SCurve,
+    AddPoint,
+    RemovePoint,
+    Bend,
     Color,
-    Dash,
+    Style,
     Size,
     Shape,
     Heads,
@@ -1768,58 +2084,59 @@ enum Change {
 fn select_item(st: &mut State, i: usize) {
     commit_style(st);
     let Some(a) = st.doc.items().get(i).cloned() else { return };
-    let o = &mut st.opts;
     let tool = match &a.kind {
-        Kind::Shape(kind, ..) => {
-            o.free = false;
-            o.shape = *kind;
+        Kind::Shape(..) | Kind::Freeform(_) | Kind::Polygon(_) => "shape",
+        Kind::Line { .. } => "line",
+        Kind::Pen(_) => "pen",
+        Kind::Marker(_) | Kind::Mosaic { .. } | Kind::Focus { .. } | Kind::Magnifier { .. } => "local",
+        Kind::Text { .. } => "text",
+        Kind::Number { .. } => "number",
+        Kind::Erase(_) => return,
+    };
+    memory::switch(st, Some(tool));
+    let o = &mut st.opts;
+    match &a.kind {
+        Kind::Shape(kind, _, _, corner) => {
+            if *kind == ShapeKind::Rect { o.corner = *corner; }
+            o.shape = ShapeTool::Regular(*kind);
             o.width = a.width;
-            o.dashed = a.dashed;
-            "shape"
+            o.shape_style = a.style;
         }
-        Kind::Freeform(_) => {
-            o.free = true;
+        Kind::Freeform(_) | Kind::Polygon(_) => {
+            o.shape = if matches!(a.kind, Kind::Polygon(_)) { ShapeTool::Polygon } else { ShapeTool::Freehand };
             o.width = a.width;
-            o.dashed = a.dashed;
-            "shape"
+            o.shape_style = a.style;
         }
         Kind::Line { heads, .. } => {
             o.heads = *heads;
             o.width = a.width;
-            o.dashed = a.dashed;
-            "line"
+            o.line_style = a.style;
         }
         Kind::Pen(_) => {
             o.width = a.width;
-            o.dashed = a.dashed;
-            "pen"
+            o.line_style = a.style;
         }
         Kind::Marker(_) => {
             o.local = "marker";
             o.marker_w = a.width;
-            "local"
         }
         Kind::Mosaic { block, .. } => {
             o.local = "mosaic";
             o.block = *block as f32;
-            "local"
         }
         Kind::Focus { .. } => {
             o.local = "focus";
-            "local"
         }
         Kind::Magnifier { radius, .. } => {
             o.local = "lens";
             o.lens_r = *radius;
-            "local"
         }
         Kind::Text { border, .. } => {
             o.text_border = *border;
-            "text"
         }
-        Kind::Number { radius, .. } => {
+        Kind::Number { radius, style, .. } => {
             o.number_r = *radius;
-            "number"
+            o.number_style = *style;
         }
         Kind::Erase(_) => return,
     };
@@ -1829,14 +2146,15 @@ fn select_item(st: &mut State, i: usize) {
         // a grey has no hue: the hue the colour square had stays
         o.hsv = if hsv.1 > 0.0 { hsv } else { (o.hsv.0, hsv.1, hsv.2) };
     }
-    st.tool = Some(tool);
     st.popup = None;
     st.selected = Some(i);
+    st.editing_item = true;
 }
 
 fn deselect(st: &mut State) {
     commit_style(st);
     st.selected = None;
+    st.editing_item = false;
     st.item_drag = None;
 }
 
@@ -1848,10 +2166,38 @@ fn restyle(st: &mut State, change: Change) {
     let mut a = cur;
     let o = st.opts;
     match change {
+        Change::SCurve | Change::AddPoint | Change::RemovePoint | Change::Bend => {
+            if let Kind::Line { a, b, bend, knots, .. } = &mut a.kind {
+                match change {
+                    Change::SCurve => {
+                        *bend = (0.0, 0.0);
+                        *knots = if o.s_curve { s_points(*a, *b) } else { Vec::new() };
+                    }
+                    Change::AddPoint => annot::add_knot(*a, *b, *bend, knots),
+                    Change::RemovePoint => { knots.pop(); }
+                    _ => {
+                        let next = line_bend(*a, *b, o.bend_pct);
+                        let segments = (knots.len()+1) as f32;
+                        for (i, p) in knots.iter_mut().enumerate() {
+                            let t = (i+1) as f32 / segments;
+                            let weight = 4.0*t*(1.0-t);
+                            p.0 += weight*(next.0-bend.0);
+                            p.1 += weight*(next.1-bend.1);
+                        }
+                        *bend = next;
+                    }
+                }
+            }
+        }
         Change::Color if !matches!(a.kind, Kind::Mosaic { .. } | Kind::Focus { .. } | Kind::Magnifier { .. }) => a.color = o.color,
-        Change::Dash if matches!(a.kind, Kind::Shape(..) | Kind::Line { .. } | Kind::Freeform(_) | Kind::Pen(_)) => a.dashed = o.dashed,
+        Change::Style => match &mut a.kind {
+            Kind::Shape(..) | Kind::Polygon(_) | Kind::Freeform(_) => a.style = o.shape_style,
+            Kind::Line { .. } | Kind::Pen(_) => a.style = o.line_style,
+            Kind::Number { style, .. } => *style = o.number_style,
+            _ => {}
+        },
         Change::Size => match &mut a.kind {
-            Kind::Shape(..) | Kind::Line { .. } | Kind::Freeform(_) | Kind::Pen(_) => a.width = o.width,
+            Kind::Shape(..) | Kind::Polygon(_) | Kind::Line { .. } | Kind::Freeform(_) | Kind::Pen(_) => a.width = o.width,
             Kind::Marker(_) => a.width = o.marker_w,
             Kind::Mosaic { block, .. } => *block = o.block as i32,
             Kind::Magnifier { radius, .. } => *radius = o.lens_r,
@@ -1866,8 +2212,8 @@ fn restyle(st: &mut State, change: Change) {
             _ => {}
         },
         Change::Shape => {
-            if let Kind::Shape(kind, ..) = &mut a.kind {
-                *kind = o.shape;
+            if let (Kind::Shape(kind, ..), ShapeTool::Regular(next)) = (&mut a.kind, o.shape) {
+                *kind = next;
             }
         }
         Change::Heads => {
@@ -1897,28 +2243,47 @@ fn commit_style(st: &mut State) {
     }
 }
 
-/// The mouse went down at `p`: on a handle of the selected annotation, or on an annotation, which
-/// is selected and can be dragged. False when it hit none (a new one is drawn then).
-fn item_press(st: &mut State, p: (i32, i32)) -> bool {
-    let Some(rect) = st.editing.as_ref().map(|e| e.rect) else { return false };
+/// Keep a tiny rectangle's external dot in the selection whenever possible.
+/// Its logical anchor stays unchanged so pointer deltas still map to the same radius.
+fn grip_position(st: &State, a: &Annotation, grip: annot::Grip, pos: Pt) -> Pt {
+    if grip != annot::Grip::Radius { return pos; }
+    let (l, t, r, b) = annot::bbox(a);
+    if (r - l).min(b - t) >= annot::EXTERNAL_RADIUS_BELOW { return pos; }
+    let Some(ed) = &st.editing else { return pos };
+    let above_tight = pos.1 < ed.rect.y as f32 + 8.0;
+    let below_fits = b + 26.0 <= ed.rect.bottom() as f32;
+    let y = if pos.1 < 8.0 || (above_tight && below_fits) { b + 18.0 } else { pos.1 };
+    let left = l.clamp(8.0, (st.width as f32 - 28.0).max(8.0));
+    (left + (pos.0 - l), y)
+}
+
+fn grip_press(st: &mut State, p: (i32, i32)) -> bool {
     let at = (p.0 as f32, p.1 as f32);
-    if let Some(i) = st.selected {
+    if let Some(i) = st.selected.filter(|_| st.editing_item) {
         if let Some(a) = st.doc.items().get(i) {
             for (grip, pos) in annot::grips(a) {
-                if (at.0 - pos.0).abs() <= 7.0 && (at.1 - pos.1).abs() <= 7.0 {
+                let hit = grip_position(st, a, grip, pos);
+                if (at.0 - hit.0).abs() <= 7.0 && (at.1 - hit.1).abs() <= 7.0 {
                     st.item_drag = Some(ItemDrag { index: i, grip: Some(grip), from: at, anchor: pos, before: a.clone() });
                     return true;
                 }
             }
         }
     }
+    false
+}
+
+fn item_press(st: &mut State, p: (i32, i32)) -> bool {
+    let Some(rect) = st.editing.as_ref().map(|e| e.rect) else { return false };
+    let at = (p.0 as f32, p.1 as f32);
     if !inside(rect, p) || matches!(st.tool, Some("eraser") | Some("pick")) {
         return false;
     }
-    // with a pen in hand a stroke over another stroke is a new stroke, not a grab
-    let drawing_strokes = st.tool == Some("pen") || (st.tool == Some("local") && st.opts.local == "marker");
-    let found = st.doc.items().iter().enumerate().rev().find(|(_, a)| annot::hit(a, at, 6.0) && !(drawing_strokes && matches!(a.kind, Kind::Pen(_) | Kind::Marker(_)))).map(|(i, _)| i);
-    let Some(i) = found else { return false };
+    let Some(i) = st.doc.items().iter().rposition(|a| annot::hit(a, at, 6.0)) else { return false };
+    st.double_target = Some((i, st.doc.items().len()));
+    if st.tool.is_some() && !(st.editing_item && st.selected == Some(i)) {
+        return false;
+    }
     commit_typing(st);
     select_item(st, i);
     let before = st.doc.items()[i].clone();
@@ -1939,7 +2304,11 @@ fn item_drag_to(st: &mut State, p: (i32, i32)) {
         Some(g) => annot::drag_grip(&d.before, g, (d.anchor.0 + dx, d.anchor.1 + dy)),
     };
     let i = d.index;
+    if d.grip == Some(annot::Grip::Radius) {
+        if let Kind::Shape(_, _, _, corner) = &new.kind { st.opts.corner = *corner; }
+    }
     st.doc.set_live(i, new);
+    if d.grip == Some(annot::Grip::Bend) { st.opts.bend_pct = bend_value(st); }
 }
 
 /// Typed text is edited again: the annotation goes back into the text box, and its text is typed anew.
@@ -1960,18 +2329,155 @@ fn retype_selected(st: &mut State) {
     st.caret_on = true;
 }
 
+fn s_active(st: &State) -> bool {
+    match st.selected.and_then(|i| st.doc.items().get(i)).map(|item| &item.kind) {
+        Some(Kind::Line { a, b, knots, .. }) => knots.len() == 2 && *knots == s_points(*a, *b),
+        _ => st.opts.s_curve,
+    }
+}
+
+fn s_points(a: Pt, b: Pt) -> Vec<Pt> {
+    let offset = line_bend(a, b, 18.0);
+    [1.0, -1.0].into_iter().map(|sign| {
+        let t = 0.5 - sign / 6.0;
+        (a.0 + t*(b.0-a.0) + sign*offset.0, a.1 + t*(b.1-a.1) + sign*offset.1)
+    }).collect()
+}
+
+fn line_bend(a: Pt, b: Pt, pct: f32) -> Pt {
+    ((b.1 - a.1) * pct / 100.0, (a.0 - b.0) * pct / 100.0)
+}
+
+fn bend_value(st: &State) -> f32 {
+    if let Some(Kind::Line { a, b, bend, .. }) = st.selected.and_then(|i| st.doc.items().get(i)).map(|item| &item.kind) {
+        let (x, y) = line_bend(*a, *b, 100.0);
+        return (100.0 * (bend.0 * x + bend.1 * y) / (x*x + y*y).max(1.0)).round();
+    }
+    st.opts.bend_pct
+}
+
+/// Dragging, pressing/releasing Shift and releasing the mouse use the same endpoint.
+fn update_draft(st: &mut State, p: (i32, i32), shift: bool) {
+    let Some(rect) = st.editing.as_ref().map(|ed| ed.rect) else { return };
+    let Some(mut start) = st.draft.as_ref().map(|d| d.anchor) else { return };
+    st.cursor = p;
+    st.shift = shift;
+    let q = (p.0.clamp(rect.x, rect.right() - 1) as f32, p.1.clamp(rect.y, rect.bottom() - 1) as f32);
+    let freehand = matches!(st.tool, Some("pen" | "eraser"))
+        || (st.tool == Some("shape") && st.opts.shape == ShapeTool::Freehand)
+        || (st.tool == Some("local") && st.opts.local == "marker");
+    let (end, guides) = if freehand {
+        (q, Vec::new())
+    } else if shift && st.tool == Some("line") {
+        (snap::line(start, q, rect), Vec::new())
+    } else if shift && st.tool == Some("shape") && matches!(st.opts.shape, ShapeTool::Regular(ShapeKind::Rect | ShapeKind::Ellipse)) {
+        (snap::square(start, q, rect), Vec::new())
+    } else if !st.prefs.on(Flag::Align) {
+        (q, Vec::new())
+    } else {
+        let (xs, ys) = snap_targets(st);
+        start = snap::snap(start, &xs, &ys, 6.0).0;
+        if st.tool == Some("local") && st.opts.local == "lens" {
+            (q, Vec::new())
+        } else {
+            snap::snap(q, &xs, &ys, 6.0)
+        }
+    };
+    if st.guides.is_empty() && !guides.is_empty() && !st.calm {
+        st.flash = 5;
+    }
+    st.guides = guides;
+    if let Some(draft) = st.draft.as_mut() {
+        let pts = &mut draft.points;
+        if !freehand {
+            pts.truncate(1);
+            pts[0] = start;
+        } else if st.tool == Some("shape") {
+            // Only the current edge follows the pointer. Keep earlier freehand segments.
+            if shift {
+                let keep = *draft.straight_from.get_or_insert(pts.len());
+                pts.truncate(keep);
+            } else {
+                draft.straight_from = None;
+            }
+        }
+        if pts.last() != Some(&end) {
+            pts.push(end);
+        }
+    }
+}
+
+/// A click near the first vertex closes the polygon, even when Shift is held.
+fn polygon_target(vertices: &[Pt], p: Pt, rect: Rect, shift: bool) -> Pt {
+    if vertices.len() >= 3 && (vertices[0].0 - p.0).hypot(vertices[0].1 - p.1) <= 7.0 {
+        return vertices[0];
+    }
+    match vertices.last() {
+        Some(&prev) if shift => snap::line(prev, p, rect),
+        _ => p,
+    }
+}
+
+fn polygon_click(st: &mut State, p: (i32, i32), shift: bool) {
+    let Some(ed) = &st.editing else { return };
+    st.cursor = p;
+    st.shift = shift;
+    let q = polygon_target(&st.polygon, (p.0 as f32, p.1 as f32), ed.rect, shift);
+    if st.polygon.first() == Some(&q) {
+        if st.polygon.len() >= 3 {
+            finish_polygon(st);
+        }
+    } else if st.polygon.last() != Some(&q) {
+        st.polygon.push(q);
+    }
+}
+
+fn finish_polygon(st: &mut State) {
+    let vertices = std::mem::take(&mut st.polygon);
+    if vertices.len() >= 3 {
+        st.doc.add(Annotation { kind: Kind::Polygon(vertices), color: st.opts.color, width: st.opts.width, style: st.opts.shape_style });
+        select_last(st);
+    }
+}
+
 /// The stroke being drawn (or just finished) as an annotation.
 fn draft_annotation(st: &State) -> Option<Annotation> {
-    let pts = st.draft.as_ref()?;
-    let (first, last) = (*pts.first()?, *pts.last()?);
     let o = &st.opts;
-    let plain = |kind: Kind| Annotation { kind, color: o.color, width: o.width, dashed: o.dashed };
+    if !st.polygon.is_empty() {
+        let ed = st.editing.as_ref()?;
+        let mut pts = st.polygon.clone();
+        if inside(ed.rect, st.cursor) && ed.hover_item.is_none() && st.popup.is_none() {
+            let q = polygon_target(&pts, (st.cursor.0 as f32, st.cursor.1 as f32), ed.rect, st.shift);
+            if pts.last() != Some(&q) && pts.first() != Some(&q) {
+                pts.push(q);
+            }
+        }
+        let kind = if pts.len() >= 3 { Kind::Polygon(pts) } else { Kind::Pen(pts) };
+        return Some(Annotation { kind, color: o.color, width: o.width, style: o.shape_style });
+    }
+    let pts = &st.draft.as_ref()?.points;
+    let (first, last) = (*pts.first()?, *pts.last()?);
+    let style = if st.tool == Some("shape") { o.shape_style } else { o.line_style };
+    let plain = |kind: Kind| Annotation { kind, color: o.color, width: o.width, style };
+    // Keep all samples so releasing Shift restores the original pen stroke.
+    let stroke = || if st.shift { vec![first, last] } else { pts.clone() };
     Some(match st.tool? {
-        "shape" if o.free => plain(Kind::Freeform(pts.clone())),
-        "shape" => plain(Kind::Shape(o.shape, first, last, 0.0)),
-        "line" => plain(Kind::Line { a: first, b: last, heads: o.heads, bend: (0.0, 0.0) }),
-        "pen" => plain(Kind::Pen(pts.clone())),
-        "eraser" => Annotation { kind: Kind::Erase(pts.clone()), color: 0, width: o.erase_r * 2.0, dashed: false },
+        "shape" => match o.shape {
+            ShapeTool::Regular(kind) => plain(Kind::Shape(kind, first, last, if kind == ShapeKind::Rect { o.corner } else { 0. })),
+            ShapeTool::Freehand => plain(Kind::Freeform(pts.clone())),
+            ShapeTool::Polygon => return None,
+        },
+        "line" => {
+            let bend = line_bend(first, last, if st.shift { 0.0 } else { o.bend_pct });
+            let mut knots = if o.s_curve && !st.shift { s_points(first, last) } else { Vec::new() };
+            for p in &mut knots {
+                p.0 += bend.0 * 8.0 / 9.0;
+                p.1 += bend.1 * 8.0 / 9.0;
+            }
+            plain(Kind::Line { a: first, b: last, heads: o.heads, knots, bend })
+        }
+        "pen" => plain(Kind::Pen(stroke())),
+        "eraser" => Annotation { kind: Kind::Erase(pts.clone()), color: 0, width: o.erase_r * 2.0, style: Style::Solid },
         "local" => match o.local {
             "mosaic" => plain(Kind::Mosaic { a: first, b: last, block: o.block as i32 }),
             "focus" => plain(Kind::Focus { a: first, b: last }),
@@ -1979,7 +2485,7 @@ fn draft_annotation(st: &State) -> Option<Annotation> {
                 let drag = ((last.0 - first.0).powi(2) + (last.1 - first.1).powi(2)).sqrt();
                 plain(Kind::Magnifier { at: first, radius: if drag < 8.0 { o.lens_r } else { drag.max(20.0) }, zoom: 2.5 })
             }
-            _ => Annotation { kind: Kind::Marker(pts.clone()), color: o.color, width: o.marker_w, dashed: false },
+            _ => Annotation { kind: Kind::Marker(stroke()), color: o.color, width: o.marker_w, style: Style::Solid },
         },
         _ => return None,
     })
@@ -1987,9 +2493,16 @@ fn draft_annotation(st: &State) -> Option<Annotation> {
 
 /// The mouse went up: a stroke that is more than a click is kept (a lens and a click are one).
 fn commit_draft(st: &mut State) {
-    let long_enough = st.draft.as_ref().is_some_and(|pts| {
-        let (a, b) = (pts[0], *pts.last().unwrap_or(&pts[0]));
-        (a.0 - b.0).abs() + (a.1 - b.1).abs() >= 3.0
+    let long_enough = st.draft.as_ref().is_some_and(|draft| {
+        let pts = &draft.points;
+        let a = pts[0];
+        let moved = |b: &Pt| (a.0 - b.0).abs() + (a.1 - b.1).abs() >= 3.0;
+        // A freehand loop may finish exactly where it began.
+        if st.shift && (st.tool == Some("pen") || (st.tool == Some("local") && st.opts.local == "marker")) {
+            pts.last().is_some_and(moved)
+        } else {
+            pts.iter().any(moved)
+        }
     }) || (st.tool == Some("local") && st.opts.local == "lens")
         || st.tool == Some("eraser"); // a click with the eraser is a dot
     if long_enough {
@@ -2007,7 +2520,7 @@ fn commit_draft(st: &mut State) {
 fn typing_annotation(st: &State) -> Option<Annotation> {
     let t = st.typing.as_ref()?;
     let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
-    Some(Annotation { kind: Kind::Text { at: t.at, text: t.text.clone(), mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false })
+    Some(Annotation { kind: Kind::Text { at: t.at, text: t.text.clone(), mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), style: Style::Solid })
 }
 
 /// How thick the border of typed text is: a thin line that grows with the letters.
@@ -2032,7 +2545,7 @@ fn caret_rect(st: &State) -> Option<Rect> {
 fn commit_typing(st: &mut State) {
     if let Some(t) = st.typing.take() {
         let mask = textmask::render(&t.text, st.opts.text_px as i32, false);
-        let new = Annotation { kind: Kind::Text { at: t.at, text: t.text.clone(), mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), dashed: false };
+        let new = Annotation { kind: Kind::Text { at: t.at, text: t.text.clone(), mask, border: st.opts.text_border }, color: st.opts.color, width: text_border_width(st), style: Style::Solid };
         if let Some((i, before)) = st.retyping.take() {
             // typed again: one step that changes the text, or removes it when nothing is left
             if t.text.trim().is_empty() {
@@ -2059,11 +2572,13 @@ fn cancel_typing(st: &mut State) {
     }
 }
 
-/// What was just drawn is selected, to be moved or changed at once (strokes of a pen and the eraser are not).
+/// Later marks can still be restyled, but leave dragging free for overlapping drawings.
 fn select_last(st: &mut State) {
+    st.editing_item = false;
     let n = st.doc.items().len();
     if n > 0 && !matches!(st.doc.items()[n - 1].kind, Kind::Pen(_) | Kind::Marker(_) | Kind::Erase(_)) {
         st.selected = Some(n - 1);
+        st.editing_item = std::mem::take(&mut st.first_edit_pending);
     }
 }
 
@@ -2072,7 +2587,7 @@ fn add_number(st: &mut State, p: (f32, f32)) {
     let n = st.doc.numbers() + 1;
     let r = st.opts.number_r;
     let mask = textmask::render(&n.to_string(), (r * 1.15) as i32, true);
-    st.doc.add(Annotation { kind: Kind::Number { at: p, n, radius: r, mask }, color: st.opts.color, width: 1.0, dashed: false });
+    st.doc.add(Annotation { kind: Kind::Number { at: p, n, radius: r, mask, style: st.opts.number_style }, color: st.opts.color, width: 1.0, style: Style::Solid });
     select_last(st);
 }
 
@@ -2098,7 +2613,7 @@ fn compose(st: &State, r: Rect) -> Vec<u8> {
 
 /// Shows the selection: straight from the frozen picture, or composed with the annotations.
 unsafe fn draw_content(dc: HDC, st: &State, r: Rect) {
-    if st.doc.items().is_empty() && st.draft.is_none() && st.typing.is_none() {
+    if st.doc.items().is_empty() && st.draft.is_none() && st.polygon.is_empty() && st.typing.is_none() {
         BitBlt(dc, r.x, r.y, r.w, r.h, st.orig.dc, r.x, r.y, SRCCOPY);
         return;
     }
@@ -2152,7 +2667,7 @@ unsafe fn begin_recognition(hwnd: HWND) {
         let total = st.width as usize * 4 * st.height as usize;
         let all = std::slice::from_raw_parts(st.orig.bits, total);
         let bgra = select::crop(all, st.width as usize * 4, r);
-        spawn_windows_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone());
+        spawn_ocr(hwnd_val, bgra.clone(), r.w, r.h, st.ocr.lang.clone(), st.extensions.ocr.clone());
         st.chosen = Some(Chosen { rect: r, bgra });
         st.phase = Phase::Recognizing;
         st.shown = None;
@@ -2207,7 +2722,7 @@ unsafe fn pin_selection(hwnd: HWND, rotate: bool) {
         eprintln!("cannot write the pin file: {e}");
         return;
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oxelis-worker.exe"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Oxelis.exe"));
     match std::process::Command::new(exe).arg("--pin").arg(&file).arg((origin.0 + r.x).to_string()).arg((origin.1 + r.y).to_string()).spawn() {
         Ok(_) => cancel(hwnd),
         Err(e) => eprintln!("cannot start the pin: {e}"),
@@ -2217,10 +2732,11 @@ unsafe fn pin_selection(hwnd: HWND, rotate: bool) {
 /// What a toolbar button does.
 unsafe fn run_action(hwnd: HWND, id: &str) {
     if (matches!(id, "copy" | "save" | "pin" | "rotate" | "ocr") || id.starts_with("ext:")) {
-        // what is being typed is part of the picture
+        // Include pending text and only the clicked vertices of a polygon in the picture.
         STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 commit_typing(st);
+                finish_polygon(st);
             }
         });
     }
@@ -2261,8 +2777,9 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
                     _ => "pen",
                 };
                 commit_typing(st);
+                finish_polygon(st);
                 deselect(st);
-                st.tool = if st.tool == Some(tool) { None } else { Some(tool) };
+                memory::switch(st, (st.tool != Some(tool)).then_some(tool));
                 st.popup = None;
                 st.pick.copied = None;
                 // picking a colour needs the whole screen: the toolbars step aside (Tab brings them back,
@@ -2282,6 +2799,13 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
         }),
         "undo" | "redo" | "clear" => STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
+                if !st.polygon.is_empty() {
+                    match id {
+                        "undo" => { st.polygon.pop(); return; }
+                        "redo" => return,
+                        _ => st.polygon.clear(),
+                    }
+                }
                 deselect(st); // indices change
                 match id {
                     "undo" => st.doc.undo(),
@@ -2343,22 +2867,24 @@ pub(super) fn save_png(bgra: &[u8], w: i32, h: i32) -> Result<std::path::PathBuf
 unsafe fn draw_handles(dc: HDC, st: &State, ed: &Editing) {
     for h in [Handle::N, Handle::S, Handle::W, Handle::E, Handle::NW, Handle::NE, Handle::SW, Handle::SE] {
         let r = to_rect(handles::handle_rect(ed.rect, h));
-        FillRect(dc, &r, st.white);
-        FrameRect(dc, &r, st.accent);
+        FillRect(dc, &r, st.accent);
+        FrameRect(dc, &r, st.guide_dark);
     }
     let m = handles::handle_rect(ed.rect, Handle::Move);
-    let mut r = to_rect(m);
-    FillRect(dc, &r, st.accent);
-    let old = SelectObject(dc, st.font);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, WHITE);
-    DrawTextW(dc, wide("✥").as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, old);
+    draw_icon(dc, "move", to_rect(m), st.pal.on_active, st.pal.active);
 }
 
 
 /// The frame and the handles of the selected annotation: squares, and a round dot for the corners of a rectangle.
 unsafe fn draw_item_handles(dc: HDC, st: &State) {
+    for (i, &(x, y)) in st.polygon.iter().enumerate() {
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        let r = if i == 0 { 5 } else { 3 };
+        let handle = RECT { left: x - r, top: y - r, right: x + r + 1, bottom: y + r + 1 };
+        FillRect(dc, &handle, if i == 0 { st.white } else { st.accent });
+        FrameRect(dc, &handle, if i == 0 { st.accent } else { st.white });
+    }
+    if !st.editing_item { return; }
     let Some(a) = st.selected.and_then(|i| st.doc.items().get(i)) else { return };
     let (l, t, r, b) = annot::bbox(a);
     let pad = 3;
@@ -2366,18 +2892,20 @@ unsafe fn draw_item_handles(dc: HDC, st: &State) {
     if !matches!(a.kind, Kind::Line { .. }) {
         FrameRect(dc, &frame, st.accent);
     }
-    for (grip, (x, y)) in annot::grips(a) {
+    for (grip, pos) in annot::grips(a) {
+        let (x, y) = grip_position(st, a, grip, pos);
         let (x, y) = (x.round() as i32, y.round() as i32);
-        if matches!(grip, annot::Grip::Radius | annot::Grip::Bend) {
-            let old_pen = SelectObject(dc, CreatePen(PS_SOLID, 2, cr(crate::chrome::accent())));
-            let old_brush = SelectObject(dc, CreateSolidBrush(cr(crate::chrome::accent())));
+        if matches!(grip, annot::Grip::Radius | annot::Grip::Bend | annot::Grip::Knot(_)) {
+            let old_pen = SelectObject(dc, CreatePen(PS_SOLID, 1, cr(st.pal.on_active)));
+            let fill = if grip == annot::Grip::Bend { st.pal.bg } else { crate::chrome::accent() };
+            let old_brush = SelectObject(dc, CreateSolidBrush(cr(fill)));
             Ellipse(dc, x - 6, y - 6, x + 6, y + 6);
             DeleteObject(SelectObject(dc, old_pen));
             DeleteObject(SelectObject(dc, old_brush));
         } else {
             let hr = RECT { left: x - 4, top: y - 4, right: x + 5, bottom: y + 5 };
-            FillRect(dc, &hr, st.white);
-            FrameRect(dc, &hr, st.accent);
+            FillRect(dc, &hr, st.accent);
+            FrameRect(dc, &hr, st.guide_dark);
         }
     }
 }
@@ -2385,13 +2913,61 @@ unsafe fn draw_item_handles(dc: HDC, st: &State) {
 /// Draws the icon `id` centred in `rc`, in `fg` on the button colour `bg` (both 0xRRGGBB); false when
 /// there is none.
 unsafe fn draw_icon(dc: HDC, id: &str, rc: RECT, fg: u32, bg: u32) -> bool {
-    const SIZE: i32 = 20;
+    use crate::chrome::ICON_PX as SIZE;
     let Some(px) = crate::icons::render(id, SIZE, fg, bg) else { return false };
     blit(dc, (rc.left + rc.right - SIZE) / 2, (rc.top + rc.bottom - SIZE) / 2, SIZE, SIZE, &px);
     true
 }
 
-/// The toolbar: five groups of buttons, a tooltip for the one under the mouse.
+unsafe fn draw_toolbar_icon(dc: HDC, st: &State, it: &toolbar::Item, mut rc: RECT, fg: u32, bg: u32) {
+    let fallback;
+    let text = match st.extensions.icon(it.id) {
+        Some(crate::extensions::Icon::Glyph(glyph)) => glyph,
+        Some(crate::extensions::Icon::Mask(mask)) => {
+            let mut pixels = [0u8; 16 * 16 * 4];
+            let ink = (fg | 0xff00_0000).to_le_bytes();
+            let paper = (bg | 0xff00_0000).to_le_bytes();
+            for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(if mask[i / 8] & (0x80 >> (i % 8)) != 0 { &ink } else { &paper });
+            }
+            blit(dc, (rc.left + rc.right - 16) / 2, (rc.top + rc.bottom - 16) / 2, 16, 16, &pixels);
+            return;
+        }
+        None => {
+            if draw_icon(dc, it.id, rc, fg, bg) { return; }
+            fallback = oxelis_i18n::t(it.glyph);
+            &fallback
+        }
+    };
+    SetTextColor(dc, cr(fg));
+    DrawTextW(dc, wide(text).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+/// Use the same clipped corners for hover, active buttons and their panels.
+unsafe fn button_fill(dc: HDC, rc: &RECT, brush: HBRUSH) {
+    let corners = crate::chrome::cut_outline(rc.left, rc.top, rc.right + 1, rc.bottom + 1, crate::chrome::CUT);
+    let pts = corners.map(|(x, y)| POINT { x, y });
+    let old_pen = SelectObject(dc, GetStockObject(windows_sys::Win32::Graphics::Gdi::NULL_PEN));
+    let old_brush = SelectObject(dc, brush);
+    Polygon(dc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+}
+
+/// Both rows use the same dividers between variants, styles and actions.
+unsafe fn draw_bar_frame(dc: HDC, st: &State, bar: Rect, items: &[toolbar::Item], rects: &[Rect]) {
+    chrome_box(dc, st, bar);
+    let line = CreateSolidBrush(cr(st.pal.line));
+    for (pair, cells) in items.windows(2).zip(rects.windows(2)) {
+        if pair[0].group != pair[1].group {
+            let x = bar.x + (cells[0].right() + cells[1].x) / 2;
+            FillRect(dc, &RECT { left: x, top: bar.y + 10, right: x + 1, bottom: bar.bottom() - 10 }, line);
+        }
+    }
+    DeleteObject(line);
+}
+
+/// The toolbar and a tooltip for the button under the mouse.
 unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
     if ed.hidden {
         return;
@@ -2399,47 +2975,32 @@ unsafe fn draw_toolbar(dc: HDC, st: &State, ed: &Editing) {
     let (origin, rects, bw, bh) = bar_geometry(ed, st.width, st.height);
     let origin = (origin.0, origin.1 + slide_offset(st, origin.1 > ed.rect.y));
     let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
-    chrome_box(dc, st, bar);
+    draw_bar_frame(dc, st, bar, &ed.items, &rects);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (purple, hover, line) = (CreateSolidBrush(cr(st.pal.active)), CreateSolidBrush(cr(st.pal.hover)), CreateSolidBrush(cr(st.pal.line)));
+    let hover = CreateSolidBrush(cr(st.pal.hover));
     let active = CreateSolidBrush(cr(st.pal.active));
     for (i, (it, r)) in ed.items.iter().zip(&rects).enumerate() {
-        let mut rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
+        let rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
         let enabled = item_enabled(st, it.id);
         let (mut bg, mut fg) = (st.pal.bg, st.pal.text);
-        if it.primary {
-            FillRect(dc, &rc, purple);
-            (bg, fg) = (st.pal.active, st.pal.on_active);
-        } else if st.tool == Some(it.id) {
-            FillRect(dc, &rc, active);
+        if it.primary || st.tool == Some(it.id) {
+            button_fill(dc, &rc, active);
             (bg, fg) = (st.pal.active, st.pal.on_active);
         } else if ed.hover_item == Some(i) && enabled {
-            FillRect(dc, &rc, hover);
+            button_fill(dc, &rc, hover);
             bg = st.pal.hover;
         }
         if !enabled {
             fg = st.pal.dim;
         }
-        if !draw_icon(dc, it.id, rc, fg, bg) {
-            SetTextColor(dc, cr(fg));
-            DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        }
-        // a thin line in the wide gap between two groups
-        if let (Some(next_item), Some(next)) = (ed.items.get(i + 1), rects.get(i + 1)) {
-            if next_item.group != it.group {
-                let x = origin.0 + (r.right() + next.x) / 2;
-                FillRect(dc, &RECT { left: x, top: origin.1 + 10, right: x + 1, bottom: origin.1 + bh - 10 }, line);
-            }
-        }
+        draw_toolbar_icon(dc, st, it, rc, fg, bg);
     }
-    DeleteObject(purple);
     DeleteObject(hover);
-    DeleteObject(line);
     DeleteObject(active);
     SelectObject(dc, old);
-    draw_options(dc, st, ed, origin.1 + bh);
-    if let Some(i) = ed.hover_item.filter(|&i| i < 1000) {
+    draw_options(dc, st, ed);
+    if let Some(i) = ed.hover_item.filter(|&i| i < 1000 && st.prefs.on(Flag::Tips)) {
         let tip = if item_enabled(st, ed.items[i].id) { oxelis_i18n::t(ed.items[i].tip) } else { oxelis_i18n::tf("tb.not_ready", &[&oxelis_i18n::t(ed.items[i].tip)]) };
         let (wtext, lw, lh) = measure_label(dc, st, &tip, (select::LABEL_MAX_W, select::LABEL_MAX_H));
         let x = (origin.0 + rects[i].x).min(st.width - lw).max(0);
@@ -2523,9 +3084,9 @@ fn help_lines(st: &State) -> Vec<(String, String)> {
         .collect()
 }
 
-const HELP_W: i32 = 660;
-const HELP_ROW: i32 = 27;
-const HELP_KEYS_W: i32 = 236;
+const HELP_W: i32 = 474;
+const HELP_ROW: i32 = 25;
+const HELP_KEYS_W: i32 = 174;
 
 /// The shortcut list's card (top right of the screen) and its close button.
 fn help_card(st: &State) -> (Rect, Rect) {
@@ -2550,47 +3111,31 @@ fn help_card(st: &State) -> (Rect, Rect) {
     (card, Rect { x: card.right() - 36, y: card.y + 4, w: 32, h: 28 })
 }
 
-/// Text with a one-pixel shadow in the panel colour, so that it can be read on any screen without a
-/// background behind it.
-unsafe fn shadow_text(dc: HDC, st: &State, text: &str, r: RECT, flags: u32, color: u32, shadow: bool) {
-    let w = wide(text);
-    if shadow {
-        SetTextColor(dc, cr(st.pal.bg));
-        for (dx, dy) in [(1, 1), (-1, 1), (1, -1), (-1, -1)] {
-            let mut rs = RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
-            DrawTextW(dc, w.as_ptr(), -1, &mut rs, flags);
-        }
-    }
+unsafe fn help_text(dc: HDC, text: &str, mut rect: RECT, flags: u32, color: u32) {
     SetTextColor(dc, cr(color));
-    let mut rr = r;
-    DrawTextW(dc, w.as_ptr(), -1, &mut rr, flags);
+    DrawTextW(dc, wide(text).as_ptr(), -1, &mut rect, flags | DT_VCENTER);
 }
 
 unsafe fn draw_help(dc: HDC, st: &State) {
     let (card, close) = help_card(st);
-    // no background; the grey frame only while the mouse is on the card
-    let framed = st.help_hover;
-    if framed {
-        // opaque: the screen behind (other text) must not show through the list being read
-        chrome_box(dc, st, card);
-    }
+    chrome_box(dc, st, card);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    let sh = !framed;
     let one = DT_SINGLELINE | DT_NOPREFIX;
     let head = RECT { left: card.x + 14, top: card.y + 8, right: close.x, bottom: card.y + 34 };
-    shadow_text(dc, st, &oxelis_i18n::t("ov.help.title"), head, one, st.pal.text, sh);
+    help_text(dc, &oxelis_i18n::t("ov.help.title"), head, one, st.pal.text);
     // the button that hides the list
-    shadow_text(dc, st, "✕", to_rect(close), one | DT_CENTER | DT_VCENTER, st.pal.text, sh);
-    let lineb = CreateSolidBrush(cr(st.pal.dim));
+    help_text(dc, "✕", to_rect(close), one | DT_CENTER | DT_VCENTER, st.pal.text);
+    let lineb = CreateSolidBrush(cr(st.pal.line));
     FillRect(dc, &RECT { left: card.x + 8, top: card.y + 36, right: card.right() - 8, bottom: card.y + 37 }, lineb);
     DeleteObject(lineb);
+    let face = CreateSolidBrush(cr(st.pal.hover));
     for (i, (keys, what)) in help_lines(st).iter().enumerate() {
         let y = card.y + 42 + i as i32 * HELP_ROW;
         if keys.is_empty() {
             // a heading: the kind of input the rows below belong to
             let rh = RECT { left: card.x + 14, top: y + 2, right: card.right() - 10, bottom: y + HELP_ROW + 2 };
-            shadow_text(dc, st, what, rh, one, st.pal.dim, sh);
+            help_text(dc, what, rh, one, st.pal.dim);
             continue;
         }
         // the keys as keycaps, one box per key; "+" between the keys of a combination
@@ -2602,28 +3147,20 @@ unsafe fn draw_help(dc: HDC, st: &State) {
             for (k, key) in alt.iter().enumerate() {
                 if k > 0 {
                     let rp = RECT { left: kx, top: y, right: kx + 12, bottom: y + HELP_ROW };
-                    shadow_text(dc, st, "+", rp, one | DT_CENTER | DT_VCENTER, st.pal.dim, sh);
+                    help_text(dc, "+", rp, one | DT_CENTER | DT_VCENTER, st.pal.dim);
                     kx += 12;
                 }
-                let kw = (text_size(dc, key).0 + 16).max(24);
+                let kw = (text_size(dc, key).0 + 12).max(22);
                 let cap = RECT { left: kx, top: y + 1, right: kx + kw, bottom: y + HELP_ROW - 2 };
-                let edge = CreateSolidBrush(cr(if framed { st.pal.line } else { st.pal.dim }));
-                if framed {
-                    let face = CreateSolidBrush(cr(st.pal.hover));
-                    FillRect(dc, &cap, face);
-                    DeleteObject(face);
-                }
-                FrameRect(dc, &cap, edge);
-                FillRect(dc, &RECT { left: cap.left, top: cap.bottom - 2, right: cap.right, bottom: cap.bottom }, edge);
-                DeleteObject(edge);
-                let rt = RECT { left: cap.left, top: cap.top, right: cap.right, bottom: cap.bottom - 2 };
-                shadow_text(dc, st, key, rt, one | DT_CENTER | DT_VCENTER, st.pal.text, sh);
+                FillRect(dc, &cap, face);
+                help_text(dc, key, cap, one | DT_CENTER | DT_VCENTER, st.pal.text);
                 kx += kw;
             }
         }
         let rd = RECT { left: card.x + 14 + HELP_KEYS_W, top: y, right: card.right() - 10, bottom: y + HELP_ROW };
-        shadow_text(dc, st, what, rd, one | DT_END_ELLIPSIS, st.pal.text, sh);
+        help_text(dc, what, rd, one | DT_END_ELLIPSIS, st.pal.text);
     }
+    DeleteObject(face);
     SelectObject(dc, old);
 }
 
@@ -2661,19 +3198,20 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
     SetTextColor(dc, cr(st.pal.dim));
     let mut r2 = RECT { left: x, top: y + side + 32, right: x + side, bottom: y + side + 52 };
     DrawTextW(dc, wide(&format!("({cx}, {cy})")).as_ptr(), -1, &mut r2, DT_SINGLELINE | DT_NOPREFIX);
-    // the formats: the one a click copies has a bar in front of it; the keys 1 to 6 copy a given one
+    // Keep the active format legible on either palette.
     let lx = x + side + 14;
     let active = CreateSolidBrush(cr(st.pal.active));
     for (i, f) in pick::Format::ALL.iter().enumerate() {
         let ry = y + i as i32 * ROW;
-        if *f == st.pick.format {
+        let selected = *f == st.pick.format;
+        if selected {
             FillRect(dc, &RECT { left: lx - 4, top: ry, right: lx + list_w, bottom: ry + ROW - 2 }, active);
         }
-        SetTextColor(dc, cr(st.pal.dim));
-        let mut rl = RECT { left: lx, top: ry + 1, right: lx + 50, bottom: ry + ROW };
+        SetTextColor(dc, cr(if selected { st.pal.on_active } else { st.pal.dim }));
+        let mut rl = RECT { left: lx, top: ry + 1, right: lx + 62, bottom: ry + ROW };
         DrawTextW(dc, wide(&format!("{} {}", i + 1, f.label())).as_ptr(), -1, &mut rl, DT_SINGLELINE | DT_NOPREFIX);
-        SetTextColor(dc, cr(st.pal.text));
-        let mut rv = RECT { left: lx + 54, top: ry + 1, right: lx + list_w, bottom: ry + ROW };
+        SetTextColor(dc, cr(if selected { st.pal.on_active } else { st.pal.text }));
+        let mut rv = RECT { left: lx + 66, top: ry + 1, right: lx + list_w, bottom: ry + ROW };
         DrawTextW(dc, wide(&pick::format(color, *f)).as_ptr(), -1, &mut rv, DT_SINGLELINE | DT_NOPREFIX);
     }
     DeleteObject(active);
@@ -2686,11 +3224,11 @@ unsafe fn draw_loupe(dc: HDC, st: &State) {
 }
 
 /// The second row: the options of the active tool, and the popup under the colour or width cell.
-unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
+unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing) {
     let Some((origin, items, rects, bw, bh)) = options_geometry(st) else { return };
     let origin = (origin.0, origin.1 + slide_offset(st, ed.rect.y < origin.1));
     let bar = Rect { x: origin.0, y: origin.1, w: bw, h: bh };
-    chrome_box(dc, st, bar);
+    draw_bar_frame(dc, st, bar, &items, &rects);
     let old = SelectObject(dc, st.font);
     SetBkMode(dc, TRANSPARENT as i32);
     let (hover, active) = (CreateSolidBrush(cr(st.pal.hover)), CreateSolidBrush(cr(st.pal.active)));
@@ -2698,15 +3236,26 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     for (i, (it, r)) in items.iter().zip(&rects).enumerate() {
         let mut rc = RECT { left: origin.0 + r.x, top: origin.1 + r.y, right: origin.0 + r.right(), bottom: origin.1 + r.bottom() };
         let on = match it.id {
-            "shape:rect" => !st.opts.free && st.opts.shape == ShapeKind::Rect,
-            "shape:ellipse" => !st.opts.free && st.opts.shape == ShapeKind::Ellipse,
-            "shape:triangle" => !st.opts.free && st.opts.shape == ShapeKind::Triangle,
-            "shape:star" => !st.opts.free && st.opts.shape == ShapeKind::Star,
-            "shape:free" => st.opts.free,
+            "shape:rect" => st.opts.shape == ShapeTool::Regular(ShapeKind::Rect),
+            "shape:ellipse" => st.opts.shape == ShapeTool::Regular(ShapeKind::Ellipse),
+            "shape:triangle" => st.opts.shape == ShapeTool::Regular(ShapeKind::Triangle),
+            "shape:star" => st.opts.shape == ShapeTool::Regular(ShapeKind::Star),
+            "shape:polygon" => st.opts.shape == ShapeTool::Polygon,
+            "shape:free" => st.opts.shape == ShapeTool::Freehand,
+            "style:outline" => st.opts.shape_style == Style::Solid,
+            "style:dashed" => st.opts.shape_style == Style::Dashed,
+            "style:fill" => st.opts.shape_style == Style::Filled,
+            "number:disc" => st.opts.number_style == NumberStyle::Disc,
+            "number:ring" => st.opts.number_style == NumberStyle::Ring,
+            "number:square" => st.opts.number_style == NumberStyle::Square,
+            "number:frame" => st.opts.number_style == NumberStyle::Frame,
             "line:plain" => st.opts.heads == 0,
             "line:arrow" => st.opts.heads == 1,
             "line:double" => st.opts.heads == 2,
-            "dash" => st.opts.dashed,
+            "bend" => bend_value(st) != 0.0,
+            "line:s" => s_active(st),
+            "dash" => st.opts.line_style == Style::Solid,
+            "dash:dashed" => st.opts.line_style == Style::Dashed,
             "border" => st.opts.text_border,
             "local:mosaic" => st.opts.local == "mosaic",
             "local:lens" => st.opts.local == "lens",
@@ -2715,11 +3264,11 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
             _ => false,
         };
         if on {
-            FillRect(dc, &rc, active);
+            button_fill(dc, &rc, active);
         } else if ed.hover_item == Some(1000 + i) {
-            FillRect(dc, &rc, hover);
+            button_fill(dc, &rc, hover);
         }
-        SetTextColor(dc, cr(st.pal.text));
+        SetTextColor(dc, cr(if on { st.pal.on_active } else { st.pal.text }));
         match it.id {
             "color" => {
                 // the colour itself, in a frame
@@ -2742,21 +3291,14 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
                 DrawTextW(dc, wide(text).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
             "width" | "size" => {
-                // a dot as big as the size, and the number
-                let size = size_spec(st).2;
-                let d = (size as i32).clamp(2, 14);
-                let (cx, cy) = (rc.left + 9, (rc.top + rc.bottom) / 2);
-                FillRect(dc, &RECT { left: cx - d / 2, top: cy - d / 2, right: cx - d / 2 + d, bottom: cy - d / 2 + d }, st.white);
-                let mut tr = RECT { left: rc.left + 17, top: rc.top, right: rc.right, bottom: rc.bottom };
-                DrawTextW(dc, wide(&format!("{}", size as i32)).as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let previous = SelectObject(dc, st.numbers);
+                let size = format!("{} px", size_spec(st).2 as i32);
+                DrawTextW(dc, wide(&size).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, previous);
             }
             _ => {
-                let id = match it.id {
-                    "dash" if st.opts.dashed => "dash:dashed",
-                    other => other,
-                };
                 let (fg, bg) = if on { (st.pal.on_active, st.pal.active) } else if ed.hover_item == Some(1000 + i) { (st.pal.text, st.pal.hover) } else { (st.pal.text, st.pal.bg) };
-                if !draw_icon(dc, id, rc, fg, bg) {
+                if !draw_icon(dc, it.id, rc, fg, bg) {
                     DrawTextW(dc, wide(&oxelis_i18n::t(it.glyph)).as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
             }
@@ -2766,7 +3308,7 @@ unsafe fn draw_options(dc: HDC, st: &State, ed: &Editing, _first_bottom: i32) {
     DeleteObject(active);
     DeleteObject(swatch_frame);
     SelectObject(dc, old);
-    if let Some(k) = ed.hover_item.and_then(|i| i.checked_sub(1000)).filter(|&k| k < items.len()) {
+    if let Some(k) = ed.hover_item.and_then(|i| i.checked_sub(1000)).filter(|&k| k < items.len() && st.prefs.on(Flag::Tips)) {
         let (wtext, lw, lh) = measure_label(dc, st, &oxelis_i18n::t(items[k].tip), (select::LABEL_MAX_W, select::LABEL_MAX_H));
         let x = (origin.0 + rects[k].x).min(st.width - lw).max(0);
         let (main_origin, _, main_w, main_h) = bar_geometry(ed, st.width, st.height);
@@ -2827,37 +3369,53 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
                 DeleteObject(b);
             }
         }
-        PopupKind::Slider { layout, .. } => {
+        PopupKind::Slider { layout, which } => {
             let t = layout.track;
-            let (min, max, value) = size_spec(st);
+            let bending = *which == "bend";
+            let (min, max, value) = if bending { (-100.0, 100.0, bend_value(st)) } else { size_spec(st) };
             let knob = picker::slider_knob(t, value, min, max);
             let groove = CreateSolidBrush(cr(st.pal.line));
             let mid = t.y + t.h / 2;
             FillRect(dc, &RECT { left: t.x, top: mid - 2, right: t.right(), bottom: mid + 2 }, groove);
-            FillRect(dc, &RECT { left: t.x, top: mid - 2, right: knob, bottom: mid + 2 }, st.accent);
+            let start = if bending { picker::slider_knob(t, 0.0, min, max) } else { t.x };
+            FillRect(dc, &RECT { left: start.min(knob), top: mid - 2, right: start.max(knob), bottom: mid + 2 }, st.accent);
+            if bending {
+                FillRect(dc, &RECT { left: start - 1, top: mid - 6, right: start + 1, bottom: mid + 6 }, st.accent);
+            }
             DeleteObject(groove);
             FillRect(dc, &RECT { left: knob - 4, top: t.y, right: knob + 5, bottom: t.bottom() }, st.dark);
             FillRect(dc, &RECT { left: knob - 3, top: t.y + 1, right: knob + 4, bottom: t.bottom() - 1 }, st.white);
             // the preview: the stroke as it will be drawn
-            let (pw, ph) = (layout.preview.w, layout.preview.h);
+            let pw = layout.preview.w - if bending { 0 } else { layout.input().w + 6 };
+            let ph = layout.preview.h;
             let mut buf = vec![0u8; (pw * ph * 4) as usize];
             for px in buf.chunks_exact_mut(4) {
                 px.copy_from_slice(&[st.pal.bg as u8, (st.pal.bg >> 8) as u8, (st.pal.bg >> 16) as u8, 255]); // the panel colour, as BGRA
             }
             let mut surface = Surface { data: &mut buf, w: pw, h: ph };
-            let a = if matches!(st.tool, Some("text") | Some("number") | Some("eraser") | Some("local")) && st.opts.local != "marker" {
-                // not a line: a disc as big as the size says, or the text itself
+            let a = if bending {
+                let dy = value.clamp(-100.0, 100.0) * 0.20;
+                let y = (ph as f32 + dy) / 2.0;
+                let kind = Kind::Line { a: (12.0, y), b: (pw as f32 - 60.0, y), heads: st.opts.heads, knots: Vec::new(), bend: (0.0, -dy) };
+                Annotation { kind, color: st.opts.color, width: st.opts.width.min(4.0), style: st.opts.line_style }
+            } else if st.tool == Some("number") {
+                let radius = value.min(ph as f32 / 2.0 - 2.0);
+                let mask = textmask::render("1", (radius * 1.15) as i32, true);
+                let kind = Kind::Number { at: (pw as f32 / 2.0, ph as f32 / 2.0), n: 1, radius, mask, style: st.opts.number_style };
+                Annotation { kind, color: st.opts.color, width: 1.0, style: Style::Solid }
+            } else if matches!(st.tool, Some("text" | "eraser")) || (st.tool == Some("local") && st.opts.local != "marker") {
                 if st.tool == Some("text") {
                     let mask = textmask::render(&oxelis_i18n::t("ov.text_sample"), (st.opts.text_px as i32).min(ph - 6), false);
-                    Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), text: String::new(), mask, border: false }, color: st.opts.color, width: 1.0, dashed: false }
+                    Annotation { kind: Kind::Text { at: (12.0, (ph - mask.h) as f32 / 2.0), text: String::new(), mask, border: false }, color: st.opts.color, width: 1.0, style: Style::Solid }
                 } else {
                     let r = (value / 2.0).clamp(2.0, ph as f32 / 2.0 - 2.0);
                     let pts: Vec<(f32, f32)> = (0..40).map(|i| (pw as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).cos(), ph as f32 / 2.0 + r * (std::f32::consts::TAU * i as f32 / 40.0).sin())).collect();
-                    Annotation { kind: Kind::Freeform(pts), color: if st.tool == Some("eraser") { 0xFFFFFF } else { st.opts.color }, width: 2.0, dashed: false }
+                    Annotation { kind: Kind::Freeform(pts), color: if st.tool == Some("eraser") { 0xFFFFFF } else { st.opts.color }, width: 2.0, style: Style::Solid }
                 }
             } else {
                 let w = if st.tool == Some("local") { value / 2.0 } else { value };
-                let mut a = Annotation { kind: Kind::Line { a: (14.0, ph as f32 / 2.0), b: (pw as f32 - 14.0, ph as f32 / 2.0), heads: 0, bend: (0.0, 0.0) }, color: st.opts.color, width: w.min(ph as f32 - 4.0), dashed: st.opts.dashed && st.tool != Some("local") };
+                let style = if st.tool == Some("shape") { st.opts.shape_style } else { st.opts.line_style };
+                let mut a = Annotation { kind: Kind::Line { a: (14.0, ph as f32 / 2.0), b: (pw as f32 - 14.0, ph as f32 / 2.0), heads: 0, knots: Vec::new(), bend: (0.0, 0.0) }, color: st.opts.color, width: w.min(ph as f32 - 4.0), style };
                 if st.tool == Some("local") {
                     a.kind = Kind::Marker(vec![(14.0, ph as f32 / 2.0), (pw as f32 - 14.0, ph as f32 / 2.0)]);
                 }
@@ -2866,12 +3424,22 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
             annot::draw(&mut surface, &a, (0, 0));
             blit(dc, layout.preview.x, layout.preview.y, pw, ph, &buf);
             // the value
-            let old = SelectObject(dc, st.font);
+            let old = SelectObject(dc, st.numbers);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, cr(st.pal.text));
-            let label = format!("{}", value as i32);
-            let mut lr = RECT { left: layout.frame.x, top: layout.preview.y, right: layout.frame.right() - 12, bottom: layout.preview.bottom() };
-            DrawTextW(dc, wide(&label).as_ptr(), -1, &mut lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let mut lr = to_rect(layout.input());
+            let label = if bending {
+                lr.right -= 4;
+                format!("{}%", value as i32)
+            } else {
+                FrameRect(dc, &lr, if pop.digits.is_some() { st.accent } else { st.dark });
+                match &pop.digits {
+                    Some(digits) => format!("{digits}| px"),
+                    None => format!("{} px", value as i32),
+                }
+            };
+            let align = if bending { DT_RIGHT } else { DT_CENTER };
+            DrawTextW(dc, wide(&label).as_ptr(), -1, &mut lr, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old);
         }
     }
@@ -2879,7 +3447,7 @@ unsafe fn draw_popup(dc: HDC, st: &State, pop: &Popup) {
 
 unsafe fn paint(hwnd: HWND) {
     // the input method follows the text tool: attached while text is typed, away otherwise
-    let typing = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some()));
+    let typing = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.typing.is_some() && !st.popup.as_ref().is_some_and(Popup::is_size)));
     ime_follow(typing);
     caret_timer(hwnd, typing);
     let scanning = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| !st.calm && st.chosen.is_some() && st.phase == Phase::Recognizing));
@@ -2903,20 +3471,18 @@ unsafe fn paint(hwnd: HWND) {
             BitBlt(mem, pr.left, pr.top, pw, ph, st.dim.dc, pr.left, pr.top, SRCCOPY);
             let reveal = |sel: Rect| {
                 draw_content(mem, st, sel);
-                // border drawn just outside the selection so its pixels stay untouched
-                FrameRect(mem, &to_rect(sel.inflate(1)), st.accent);
-                FrameRect(mem, &to_rect(sel.inflate(2)), st.accent);
+                // Keep the overlay border visible even for a maximized window.
+                let border = select::clamp(sel.inflate(1), st.width, st.height).unwrap_or(sel);
+                FrameRect(mem, &to_rect(border), st.guide_light);
             };
             match st.phase {
                 Phase::Selecting => {
-                    let selection =
-                        st.drag.and_then(|(a, c)| select::clamp(select::normalize(a, c), st.width, st.height));
-                    match selection {
+                    match st.shown {
                         Some(sel) => {
                             reveal(sel);
                             draw_label(mem, st, &select::label_text(sel, st.origin), Some(sel));
                         }
-                        None if st.drag.is_none() => {
+                        None if st.drag.is_none() && st.prefs.on(Flag::Hints) => {
                             draw_label(mem, st, &oxelis_i18n::t("ov.select_hint"), None);
                         }
                         None => {}
@@ -2945,7 +3511,7 @@ unsafe fn paint(hwnd: HWND) {
                             draw_scan(mem, st, c.rect);
                         }
                         draw_label(mem, st, &select::label_text(c.rect, st.origin), Some(c.rect));
-                        let panel = draw_panel(mem, st, c.rect);
+                        let panel = result_panel::draw_panel(mem, st, c.rect);
                         *st.panel_rects.borrow_mut() = vec![panel];
                     }
                 }
@@ -2954,7 +3520,7 @@ unsafe fn paint(hwnd: HWND) {
             if st.help && st.phase != Phase::Selecting {
                 draw_help(mem, st);
             }
-            if let (Some(text), true) = (&st.hint, st.phase != Phase::Selecting) {
+            if let (Some(text), true) = (&st.hint, st.phase != Phase::Selecting && st.prefs.on(Flag::Hints)) {
                 draw_label(mem, st, text, None);
             }
             BitBlt(hdc, pr.left, pr.top, pw, ph, mem, pr.left, pr.top, SRCCOPY);
@@ -3011,151 +3577,28 @@ unsafe fn draw_scan(dc: HDC, st: &State, sel: Rect) {
     }
 }
 
-/// The recognized text, in a panel next to the selection (below it, or above, or over its top).
-unsafe fn draw_panel(dc: HDC, st: &State, sel: Rect) -> Rect {
-    let ready = matches!(&st.text, Some((Ok(l), _)) if !l.is_empty());
-    let mut body: Vec<String> = match &st.text {
-        None => vec![oxelis_i18n::t("ov.panel.recognizing")],
-        Some((Ok(l), _)) if l.is_empty() => vec![oxelis_i18n::t("ov.panel.nothing")],
-        Some((Ok(l), _)) => l.iter().map(|l| crate::ocr::show_icons(l, st.icons)).collect(),
-        Some((Err(e), _)) => vec![oxelis_i18n::tf("ov.panel.failed", &[&e])],
-    };
-    let old = SelectObject(dc, st.mono);
-    let line_h = text_size(dc, "Ag").1.max(14) + 2;
-    // the panel is as tall as the selection it is compared with (the wheel scrolls what does not fit)
-    let default_lines = (((sel.h - 22) / line_h).max(3)) as usize;
-    // the panel is a grid: every character sits in a cell of this width, a CJK character in two
-    let cell_w = text_size(dc, "M").0.max(6);
-    st.cell_w.set(cell_w);
-    let total = body.len();
-    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
-    SelectObject(dc, st.font);
-    let hint_h = text_size(dc, "Ag").1;
-    // The key list is not repeated on the panel (F1 shows it): its line would make the panel as
-    // wide as the sentence. Only a short line shows: a notice, "recognizing", the scroll position.
-    let hint_w = [oxelis_i18n::t("ov.panel.hint_close"), st.notice.map(oxelis_i18n::t).unwrap_or_default()]
-        .iter()
-        .map(|h| text_size(dc, h).0)
-        .max()
-        .unwrap_or(0);
-    // as wide as the selection, wider only for text that would not fit
-    let pw = (body_w.max(hint_w) + 28).max(sel.w).clamp(200, st.width - 20);
-    let hint_row = if st.notice.is_some() || !ready || total > default_lines { hint_h + 8 } else { 0 };
-    let overhead = hint_row + 22;
-
-    // Where the panel goes: never over the selection, which is what the text is compared with.
-    // Below, above, right, left of it; failing that, below or above with fewer lines (the wheel
-    // scrolls the rest); only when nothing else is left, over it.
-    let mut lines = default_lines.min(total).max(1);
-    if overhead + lines as i32 * line_h > sel.h {
-        lines = (((sel.h - overhead) / line_h).max(3) as usize).min(lines);
-    }
-    let mut min_h = sel.h;
-    let full_h = (overhead + lines as i32 * line_h).max(min_h);
-    let side_y = sel.y.clamp(10, (st.height - full_h - 10).max(10));
-    let (x, y) = if sel.bottom() + 12 + full_h <= st.height - 10 {
-        (sel.x.clamp(10, (st.width - pw - 10).max(10)), sel.bottom() + 12)
-    } else if sel.y - 12 - full_h >= 10 {
-        (sel.x.clamp(10, (st.width - pw - 10).max(10)), sel.y - 12 - full_h)
-    } else if sel.right() + 12 + pw <= st.width - 10 {
-        (sel.right() + 12, side_y)
-    } else if sel.x - 12 - pw >= 10 {
-        (sel.x - 12 - pw, side_y)
-    } else {
-        let below = st.height - 10 - (sel.bottom() + 12);
-        let above = sel.y - 12 - 10;
-        let (room, at_bottom) = if below >= above { (below, true) } else { (above, false) };
-        let fit = ((room - overhead) / line_h).max(0) as usize;
-        let x = sel.x.clamp(10, (st.width - pw - 10).max(10));
-        if fit >= 4 {
-            lines = fit.min(lines);
-            min_h = 0;
-            let h = overhead + lines as i32 * line_h;
-            (x, if at_bottom { sel.bottom() + 12 } else { sel.y - 12 - h })
-        } else {
-            (x, (st.height - full_h - 10).max(10)) // no room anywhere: overlay the selection
-        }
-    };
-    let max_lines = lines.max(1);
-    st.visible.set(max_lines);
-    let start = if total > max_lines { st.scroll.min(total - max_lines) } else { 0 };
-    if total > max_lines {
-        body = body[start..start + max_lines].to_vec();
-    }
-    let hint = match (st.notice, ready, total > max_lines) {
-        (Some(n), _, _) => oxelis_i18n::t(n),
-        (None, true, true) => {
-            oxelis_i18n::tf("ov.panel.hint_scroll", &[&(start + 1), &(start + max_lines), &total])
-        }
-        (None, true, false) => String::new(),
-        (None, false, _) => oxelis_i18n::t("ov.panel.hint_close"),
-    };
-    let ph = (overhead + body.len() as i32 * line_h).max(min_h);
-    let panel = Rect { x, y, w: pw, h: ph };
-    chrome_box(dc, st, panel);
-    let body_w = body.iter().map(|l| crate::ocr::cells(l) as i32 * cell_w).max().unwrap_or(0);
-
-    let top = y + 8 + hint_row;
-    if st.grid && !body.is_empty() {
-        // one cell per character (a CJK character spans two): the layout's own grid made visible
-        let gb = CreateSolidBrush(cr(st.pal.grid));
-        let (gx, cols) = (x + 14, body_w / cell_w);
-        for c in 0..=cols {
-            let r = RECT { left: gx + c * cell_w, top, right: gx + c * cell_w + 1, bottom: top + body.len() as i32 * line_h };
-            FillRect(dc, &r, gb);
-        }
-        for l in 0..=body.len() as i32 {
-            let r = RECT { left: gx, top: top + l * line_h, right: gx + cols * cell_w + 1, bottom: top + l * line_h + 1 };
-            FillRect(dc, &r, gb);
-        }
-        DeleteObject(gb);
-    }
-
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, cr(st.pal.dim));
-    if !hint.is_empty() {
-        let wh = wide(&hint);
-        let mut hr = RECT { left: x + 14, top: y + 8, right: x + pw - 14, bottom: y + 8 + hint_h };
-        DrawTextW(dc, wh.as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_NOPREFIX);
-    }
-
-    // the stretches the recognition was not sure about are backed with amber, under the text
-    for i in 0..body.len() {
-        for &(c0, c1, _) in st.marks.get(start + i).map(|m| m.as_slice()).unwrap_or(&[]) {
-            let cell = Rect { x: x + 14 + c0 as i32 * cell_w - 1, y: top + i as i32 * line_h, w: (c1 - c0) as i32 * cell_w + 2, h: line_h };
-            blend_rect(dc, cell, 0xF2A900, 0x8C);
-        }
-    }
-    SelectObject(dc, st.mono);
-    SetTextColor(dc, cr(st.pal.text));
-    for (i, line) in body.iter().enumerate() {
-        draw_grid_line(dc, line, (x + 14, top + i as i32 * line_h), (cell_w, line_h), (st.mono, st.cjk));
-    }
-    SelectObject(dc, old);
-    panel
-}
-
 /// Measures a (possibly multi-line) label and returns `(text, width, height)` including padding.
 unsafe fn measure_label(dc: HDC, st: &State, text: &str, max: (i32, i32)) -> (Vec<u16>, i32, i32) {
-    let old_font = SelectObject(dc, st.font);
+    let old_font = SelectObject(dc, st.hint_font);
     let wtext = wide(text);
     // wrapped at the widest the label may be, so that a long line becomes two instead of being cut
-    let mut measure = RECT { left: 0, top: 0, right: (max.0 - 20).max(40), bottom: 0 };
+    let mut measure = RECT { left: 0, top: 0, right: (max.0 - 16).max(40), bottom: 0 };
     DrawTextW(dc, wtext.as_ptr(), -1, &mut measure, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, old_font);
     // Never exceed the sizes the repaint areas assume, whatever the font measured: an oversize
     // label would leave a ghost behind when it moves (the text is clipped instead).
-    let lw = (measure.right - measure.left + 20).min(max.0);
-    let lh = (measure.bottom - measure.top + 10).min(max.1);
+    let lw = (measure.right - measure.left + 16).min(max.0);
+    let lh = (measure.bottom - measure.top + 6).min(max.1);
     (wtext, lw, lh)
 }
 
 unsafe fn paint_label(dc: HDC, st: &State, wtext: &[u16], x: i32, y: i32, lw: i32, lh: i32) {
-    let old_font = SelectObject(dc, st.font);
-    chrome_box(dc, st, Rect { x, y, w: lw, h: lh });
+    let old_font = SelectObject(dc, st.hint_font);
+    let pal = crate::chrome::DARK;
+    panel_box(dc, pal, Rect { x, y, w: lw, h: lh }, crate::chrome::CUT);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, cr(st.pal.text));
-    let mut r = RECT { left: x + 10, top: y + 5, right: x + lw - 10, bottom: y + lh - 5 };
+    SetTextColor(dc, cr(pal.text));
+    let mut r = RECT { left: x + 8, top: y + 3, right: x + lw - 8, bottom: y + lh - 3 };
     DrawTextW(dc, wtext.as_ptr(), -1, &mut r, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, old_font);
 }
@@ -3163,6 +3606,7 @@ unsafe fn paint_label(dc: HDC, st: &State, wtext: &[u16], x: i32, y: i32, lw: i3
 /// A small dark box with white text: next to the selection, or centered near the top when
 /// there is no selection yet. The text may have several lines.
 unsafe fn draw_label(dc: HDC, st: &State, text: &str, sel: Option<Rect>) {
+    if sel.is_some() && !st.prefs.on(Flag::Dimensions) { return; }
     let (wtext, lw, lh) = measure_label(dc, st, text, (select::LABEL_MAX_W, select::LABEL_MAX_H));
     let (x, y) = match sel {
         Some(sel) => select::label_position(sel, lw, lh, st.width, st.height),
@@ -3171,41 +3615,39 @@ unsafe fn draw_label(dc: HDC, st: &State, text: &str, sel: Option<Rect>) {
     paint_label(dc, st, &wtext, x, y, lw, lh);
 }
 
-unsafe fn hline(dc: HDC, st: &State, x0: i32, x1: i32, y: i32) {
-    if x1 > x0 {
-        FillRect(dc, &RECT { left: x0, top: y - 1, right: x1, bottom: y + 2 }, st.dark);
-        FillRect(dc, &RECT { left: x0, top: y, right: x1, bottom: y + 1 }, st.white);
-    }
-}
-
-unsafe fn vline(dc: HDC, st: &State, x: i32, y0: i32, y1: i32) {
-    if y1 > y0 {
-        FillRect(dc, &RECT { left: x - 1, top: y0, right: x + 2, bottom: y1 }, st.dark);
-        FillRect(dc, &RECT { left: x, top: y0, right: x + 1, bottom: y1 }, st.white);
-    }
-}
-
-/// Crosshair with a dark band around a white center line, so it shows on dark and light content
-/// alike (the system cursor is a thin black line and disappears on the dimmed picture).
-/// Before a drag: guide lines across the whole screen plus a coordinate tag.
-/// During a drag: short arms at the cursor only, so the selection stays readable.
+/// A fine, translucent guide over the dimmed frame. Stronger contrast stays near the pointer.
 unsafe fn draw_crosshair(dc: HDC, st: &State) {
+    use crate::extensions::GuideMode;
     let (cx, cy) = st.cursor;
-    let gap = 4; // leave the pixel under the cursor visible
-    if st.drag.is_none() {
-        hline(dc, st, 0, cx - gap, cy);
-        hline(dc, st, cx + gap + 1, st.width, cy);
-        vline(dc, st, cx, 0, cy - gap);
-        vline(dc, st, cx, cy + gap + 1, st.height);
+    let gap = 4;
+    let arm = select::ARM;
+    if st.drag.is_none() && st.shown.is_none() && st.extensions.guide_mode == GuideMode::Full {
+        if let Some(src) = &st.guide_source {
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 58, AlphaFormat: 0 };
+            for (x, y, w, h) in [
+                (0, cy, cx - arm, 1),
+                (cx + arm + 1, cy, st.width - cx - arm - 1, 1),
+                (cx, 0, 1, cy - arm),
+                (cx, cy + arm + 1, 1, st.height - cy - arm - 1),
+            ] {
+                if w > 0 && h > 0 {
+                    AlphaBlend(dc, x, y, w, h, src.dc, 0, 0, 1, 1, blend);
+                }
+            }
+        }
+    }
+    if st.drag.is_none() && st.shown.is_none() && st.prefs.on(Flag::Coordinates) {
         let text = format!("{}, {}", st.origin.0 + cx, st.origin.1 + cy);
         let (wtext, tw, th) = measure_label(dc, st, &text, (select::TAG_MAX_W, select::TAG_MAX_H));
         let (tx, ty) = select::tag_position((cx, cy), tw, th, st.width, st.height);
         paint_label(dc, st, &wtext, tx, ty, tw, th);
-    } else {
-        let a = select::ARM;
-        hline(dc, st, cx - a, cx - gap, cy);
-        hline(dc, st, cx + gap + 1, cx + a + 1, cy);
-        vline(dc, st, cx, cy - a, cy - gap);
-        vline(dc, st, cx, cy + gap + 1, cy + a + 1);
+    }
+    if st.extensions.guide_mode == GuideMode::Hidden { return; }
+    // A one-pixel shadow keeps the arms visible against bright pixels during a drag.
+    for (offset, brush) in [(1, st.guide_dark), (0, st.guide_light)] {
+        for (start, end) in [(-arm, -gap), (gap + 1, arm + 1)] {
+            FillRect(dc, &RECT { left: cx + start, top: cy + offset, right: cx + end, bottom: cy + offset + 1 }, brush);
+            FillRect(dc, &RECT { left: cx + offset, top: cy + start, right: cx + offset + 1, bottom: cy + end }, brush);
+        }
     }
 }

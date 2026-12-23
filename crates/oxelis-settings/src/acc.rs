@@ -4,6 +4,7 @@
 //! this file serves that list to UIA clients (Narrator, Accessibility Insights) as a root with children.
 use std::sync::{Arc, Mutex};
 
+use crate::win::Kind;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -14,10 +15,6 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_ACC: u32 = 0x8000 + 77; // WM_APP + 77
-pub const ACT_NAV: usize = 1;
-pub const ACT_TOGGLE: usize = 2;
-pub const ACT_SEG: usize = 3;
-pub const ACT_PRESS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
@@ -30,18 +27,61 @@ pub enum Role {
 
 #[derive(Clone)]
 pub struct Item {
+    pub kind: Kind,
     pub role: Role,
     pub name: String,
     pub rect: (f32, f32, f32, f32),
     pub on: bool,
     pub focus: bool,
-    /// index of the control in its own group (nav row, toggle, language segment)
-    pub idx: usize,
 }
 
 #[derive(Default)]
 pub struct State {
-    pub items: Vec<Item>,
+    page: usize,
+    next_id: usize,
+    items: Vec<(usize, Item)>,
+}
+
+impl State {
+    // A provider can outlive a repaint. Keep its identity across state changes, but never let
+    // an old provider operate the next control that happens to occupy its position.
+    pub fn publish(&mut self, page: usize, items: Vec<Item>) {
+        let old = std::mem::take(&mut self.items);
+        for (i, item) in items.into_iter().enumerate() {
+            let previous = match item.role {
+                Role::Nav => old.iter().find(|(_, prev)| prev.kind == item.kind),
+                _ if self.page != page => None,
+                Role::Text => old.get(i).filter(|(_, prev)| prev.kind == item.kind),
+                // Adding a plugin page can move controls below the navigation. A button
+                // changing from Remove to Confirm or Get to Manage is a new action.
+                _ => old.iter().find(|(_, prev)| {
+                    prev.kind == item.kind && match item.kind {
+                        Kind::MRemove(_) => prev.name == item.name,
+                        _ => true,
+                    }
+                }),
+            };
+            let id = previous.map(|(id, _)| *id).unwrap_or_else(|| {
+                self.next_id += 1;
+                self.next_id
+            });
+            self.items.push((id, item));
+        }
+        self.page = page;
+    }
+
+    pub fn invalidate(&mut self, matches: impl Fn(Kind) -> bool) {
+        self.items.retain(|(_, item)| !matches(item.kind));
+    }
+
+    fn index(&self, id: usize) -> Option<usize> {
+        self.items.iter().position(|(current, _)| id == *current)
+    }
+
+    pub fn action(&self, id: usize) -> Option<Kind> {
+        let item = &self.items[self.index(id)?].1;
+        (item.role != Role::Text).then_some(item.kind)
+    }
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -53,12 +93,6 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn get(&self, i: usize) -> Option<Item> {
-        self.st.lock().ok()?.items.get(i).cloned()
-    }
-    fn len(&self) -> usize {
-        self.st.lock().map_or(0, |s| s.items.len())
-    }
     fn screen_rect(&self, r: (f32, f32, f32, f32)) -> UiaRect {
         let mut p = POINT { x: r.0 as i32, y: r.1 as i32 };
         unsafe {
@@ -66,14 +100,14 @@ impl Ctx {
         }
         UiaRect { left: p.x as f64, top: p.y as f64, width: r.2 as f64, height: r.3 as f64 }
     }
-    fn post(&self, act: usize, idx: usize) {
-        unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_ACC, WPARAM(act), LPARAM(idx as isize));
-        }
+    fn fragment(&self, item: Option<&(usize, Item)>) -> Result<IRawElementProviderFragment> {
+        let &(id, _) = item.ok_or_else(Error::empty)?;
+        Ok(ComObject::new(Elem { cx: self.clone(), id }).to_interface())
     }
-    fn item(&self, i: usize) -> IRawElementProviderSimple {
-        ComObject::new(Elem { cx: self.clone(), i }).to_interface()
-    }
+}
+
+fn unavailable() -> Error {
+    Error::from(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
 }
 
 fn runtime_id(parts: &[i32]) -> *mut SAFEARRAY {
@@ -112,13 +146,12 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
 
 impl IRawElementProviderFragment_Impl for Root_Impl {
     fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let n = self.cx.len();
-        let i = match dir {
-            NavigateDirection_FirstChild if n > 0 => 0,
-            NavigateDirection_LastChild if n > 0 => n - 1,
-            _ => return Err(Error::empty()),
-        };
-        self.cx.item(i).cast()
+        let state = self.cx.st.lock().map_err(|_| unavailable())?;
+        self.cx.fragment(match dir {
+            NavigateDirection_FirstChild => state.items.first(),
+            NavigateDirection_LastChild => state.items.last(),
+            _ => None,
+        })
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
         Ok(std::ptr::null_mut())
@@ -146,31 +179,34 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         let (cx, cy) = (x as f32 - p.x as f32, y as f32 - p.y as f32);
         let st = self.cx.st.lock().map_err(|_| Error::empty())?;
         // later items are drawn on top of earlier ones, and the controls come after their labels
-        let hit = st.items.iter().rposition(|it| cx >= it.rect.0 && cx < it.rect.0 + it.rect.2 && cy >= it.rect.1 && cy < it.rect.1 + it.rect.3);
-        drop(st);
-        match hit {
-            Some(i) => self.cx.item(i).cast(),
-            None => Err(Error::empty()),
-        }
+        self.cx.fragment(st.items.iter().rfind(|(_, it)| {
+            cx >= it.rect.0 && cx < it.rect.0 + it.rect.2 && cy >= it.rect.1 && cy < it.rect.1 + it.rect.3
+        }))
     }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        let f = self.cx.st.lock().map_err(|_| Error::empty())?.items.iter().position(|i| i.focus);
-        match f {
-            Some(i) => self.cx.item(i).cast(),
-            None => Err(Error::empty()),
-        }
+        let state = self.cx.st.lock().map_err(|_| unavailable())?;
+        self.cx.fragment(state.items.iter().find(|(_, it)| it.focus))
     }
 }
 
 #[implement(IRawElementProviderSimple, IRawElementProviderFragment, IToggleProvider, IInvokeProvider, ISelectionItemProvider)]
 struct Elem {
     cx: Ctx,
-    i: usize,
+    id: usize,
 }
 
 impl Elem {
     fn it(&self) -> Result<Item> {
-        self.cx.get(self.i).ok_or_else(|| Error::from(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)))
+        let state = self.cx.st.lock().map_err(|_| unavailable())?;
+        let i = state.index(self.id).ok_or_else(unavailable)?;
+        Ok(state.items[i].1.clone())
+    }
+
+    fn activate(&self, roles: &[Role]) -> Result<()> {
+        if !roles.contains(&self.it()?.role) {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        unsafe { PostMessageW(Some(self.cx.hwnd), WM_ACC, WPARAM(self.id), LPARAM(0)) }
     }
 }
 
@@ -188,7 +224,9 @@ impl IRawElementProviderSimple_Impl for Elem_Impl {
         }
     }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let it = self.it()?;
+        let state = self.cx.st.lock().map_err(|_| unavailable())?;
+        let i = state.index(self.id).ok_or_else(unavailable)?;
+        let it = &state.items[i].1;
         Ok(match id {
             UIA_NamePropertyId => VARIANT::from(BSTR::from(it.name.as_str())),
             UIA_ControlTypePropertyId => VARIANT::from(match it.role {
@@ -200,7 +238,7 @@ impl IRawElementProviderSimple_Impl for Elem_Impl {
             UIA_IsEnabledPropertyId | UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
             UIA_IsKeyboardFocusablePropertyId => VARIANT::from(it.role != Role::Text),
             UIA_HasKeyboardFocusPropertyId => VARIANT::from(it.focus),
-            UIA_AutomationIdPropertyId => VARIANT::from(BSTR::from(format!("item{}", self.i))),
+            UIA_AutomationIdPropertyId => VARIANT::from(BSTR::from(format!("item{i}"))),
             _ => VARIANT::default(),
         })
     }
@@ -211,17 +249,17 @@ impl IRawElementProviderSimple_Impl for Elem_Impl {
 
 impl IRawElementProviderFragment_Impl for Elem_Impl {
     fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let n = self.cx.len();
-        let i = self.i;
+        let state = self.cx.st.lock().map_err(|_| unavailable())?;
+        let i = state.index(self.id).ok_or_else(unavailable)?;
         match dir {
             NavigateDirection_Parent => ComObject::new(Root { cx: self.cx.clone() }).to_interface::<IRawElementProviderFragment>().cast(),
-            NavigateDirection_NextSibling if i + 1 < n => self.cx.item(i + 1).cast(),
-            NavigateDirection_PreviousSibling if i > 0 => self.cx.item(i - 1).cast(),
+            NavigateDirection_NextSibling => self.cx.fragment(state.items.get(i + 1)),
+            NavigateDirection_PreviousSibling if i > 0 => self.cx.fragment(state.items.get(i - 1)),
             _ => Err(Error::empty()),
         }
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        Ok(runtime_id(&[0x2A, self.cx.hwnd.0 as isize as i32, self.i as i32 + 1]))
+        Ok(runtime_id(&[0x2A, self.cx.hwnd.0 as isize as i32, self.id as i32]))
     }
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         Ok(self.cx.screen_rect(self.it()?.rect))
@@ -239,9 +277,7 @@ impl IRawElementProviderFragment_Impl for Elem_Impl {
 
 impl IToggleProvider_Impl for Elem_Impl {
     fn Toggle(&self) -> Result<()> {
-        let it = self.it()?;
-        self.cx.post(ACT_TOGGLE, it.idx);
-        Ok(())
+        self.activate(&[Role::Toggle])
     }
     fn ToggleState(&self) -> Result<ToggleState> {
         Ok(if self.it()?.on { ToggleState_On } else { ToggleState_Off })
@@ -250,16 +286,13 @@ impl IToggleProvider_Impl for Elem_Impl {
 
 impl IInvokeProvider_Impl for Elem_Impl {
     fn Invoke(&self) -> Result<()> {
-        self.cx.post(ACT_PRESS, 0);
-        Ok(())
+        self.activate(&[Role::Button])
     }
 }
 
 impl ISelectionItemProvider_Impl for Elem_Impl {
     fn Select(&self) -> Result<()> {
-        let it = self.it()?;
-        self.cx.post(if it.role == Role::Nav { ACT_NAV } else { ACT_SEG }, it.idx);
-        Ok(())
+        self.activate(&[Role::Nav, Role::Seg])
     }
     fn AddToSelection(&self) -> Result<()> {
         Err(Error::from(E_NOTIMPL))
@@ -272,5 +305,49 @@ impl ISelectionItemProvider_Impl for Elem_Impl {
     }
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
         Err(Error::empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(kind: Kind, role: Role, name: &str) -> Item {
+        Item { kind, role, name: name.into(), rect: (0.0, 0.0, 10.0, 10.0), on: false, focus: false }
+    }
+
+    #[test]
+    fn actions_follow_controls_across_relayout_but_not_across_plugin_pages() {
+        let mut state = State::default();
+        let nav = item(Kind::Nav(4), Role::Nav, "First");
+        let choice = item(Kind::PChoice(2, 4), Role::Seg, "Five");
+        state.publish(4, vec![nav.clone(), choice.clone()]);
+        let nav_id = state.items[0].0;
+        let choice_id = state.items[1].0;
+        let mut selected = choice.clone();
+        selected.on = true;
+        state.publish(4, vec![nav.clone(), item(Kind::Chart, Role::Text, "Summary"), selected]);
+        assert_eq!(state.action(choice_id), Some(Kind::PChoice(2, 4)));
+        assert_eq!(state.action(state.items[1].0), None);
+        state.publish(5, vec![nav, choice]);
+        assert_eq!(state.action(nav_id), Some(Kind::Nav(4)));
+        assert_eq!(state.action(choice_id), None);
+    }
+
+    #[test]
+    fn queued_actions_cannot_confirm_removal_or_reach_a_replacement_row() {
+        let mut state = State::default();
+        let remove = item(Kind::MRemove(0), Role::Button, "Remove");
+        let confirm = item(Kind::MRemove(0), Role::Button, "Confirm");
+        state.publish(3, vec![remove]);
+        let remove_id = state.items[0].0;
+        state.publish(3, vec![confirm.clone()]);
+        let confirm_id = state.items[0].0;
+        assert_eq!(state.action(remove_id), None);
+        assert_eq!(state.action(confirm_id), Some(Kind::MRemove(0)));
+        state.invalidate(|kind| kind == Kind::MRemove(0));
+        state.publish(3, vec![confirm]);
+        assert_eq!(state.action(confirm_id), None);
+        assert_eq!(state.action(usize::MAX), None);
     }
 }

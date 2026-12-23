@@ -3,8 +3,8 @@
 
   python3 tools/check-core.py              dependency rules (any platform, needs cargo)
   python3 tools/check-core.py --binaries   also the size budgets and the import table of the
-                                           release executables in target/release (run after a
-                                           `cargo build --release` on Windows)
+                                           release executables in target/release (or under
+                                           CARGO_TARGET_DIR) after a Windows release build
 
 Dependency rules, from `cargo metadata` of the core workspace (normal dependencies, every target):
   1. the core never depends on anything under ecosystem/ (the plugin platform is a separate product);
@@ -13,6 +13,7 @@ Dependency rules, from `cargo metadata` of the core workspace (normal dependenci
   3. no JavaScript engine or ML runtime anywhere in the core.
 """
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -24,17 +25,15 @@ ROOT = Path(__file__).resolve().parent.parent
 ALLOWED = {
     "oxelis-ipc": set(),
     "oxelis-i18n": {"windows-sys"},  # the system language
-    "oxelis-daemon": {"oxelis-ipc", "oxelis-i18n", "windows-sys"},
+    "oxelis-daemon": {"oxelis-worker", "oxelis-settings", "oxelis-ipc", "oxelis-i18n", "windows-sys"},
     "oxelis-worker": {"oxelis-ipc", "oxelis-i18n", "windows-sys", "windows"},
-    "oxelis-settings": {"oxelis-ipc", "oxelis-i18n", "windows-sys", "windows", "windows-core", "tiny-skia", "taffy"},
+    "oxelis-settings": {"oxelis-worker", "oxelis-ipc", "oxelis-i18n", "windows-sys", "windows", "windows-core", "tiny-skia", "taffy"},
 }
 FORBIDDEN = {"rquickjs", "ort", "onnxruntime", "wry", "webview2-com", "tauri", "serde_json", "reqwest", "tokio"}
 
 # executable -> size budget in bytes (the measured size plus headroom)
 BUDGET = {
-    "oxelis-daemon.exe": 450_000,
-    "oxelis-worker.exe": 850_000,
-    "oxelis-settings.exe": 850_000,
+    "Oxelis.exe": 2_150_000,
 }
 # DLLs the executables must not import: the VC runtime (needs a redistributable) and the network
 # stacks. The universal CRT (api-ms-win-crt-*) is part of Windows 10 and later and is allowed.
@@ -107,12 +106,16 @@ def pe_imports(data: bytes) -> list:
 
 def binary_rules() -> list:
     problems = []
+    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     for exe, budget in BUDGET.items():
-        path = ROOT / "target" / "release" / exe
+        path = ROOT / target / "release" / exe
         if not path.exists():
             problems.append(f"{exe}: not built (run cargo build --release)")
             continue
         data = path.read_bytes()
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if struct.unpack_from("<H", data, pe + 24 + 68)[0] != 2:  # IMAGE_SUBSYSTEM_WINDOWS_GUI
+            problems.append(f"{exe}: expected a GUI executable without a console")
         if len(data) > budget:
             problems.append(f"{exe}: {len(data):,} bytes is over the budget of {budget:,}")
         for dll in pe_imports(data):

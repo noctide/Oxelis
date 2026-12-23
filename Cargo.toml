@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/oxelis-ipc", "crates/oxelis-daemon", "crates/oxelis-worker", "crates/oxelis-i18n", "crates/oxelis-settings"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2-preview.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noctide/oxelis"
@@ -24,5 +24,8 @@ strip = true
 [profile.release.package.oxelis-settings]
 opt-level = "z"
 
+[profile.release.package.oxelis-daemon]
+opt-level = "z"
+
 [profile.release.package.oxelis-worker]
-opt-level = "s"
+opt-level = "z"

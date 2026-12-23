@@ -28,6 +28,46 @@ const SLOP: i32 = 4;
 /// The smallest selection a drag can make.
 pub const MIN_SIZE: i32 = 4;
 
+/// None means a new selection. Only the dragged sides of an existing one may snap.
+pub fn snap_edges(r: Rect, handle: Option<Handle>, targets: &[Rect], w: i32, h: i32) -> Rect {
+    use Handle::*;
+    const RANGE: i32 = 6;
+    let mut delta = [RANGE + 1; 4];
+    let mut offer = |side: usize, offset: i32| {
+        if offset.abs() < delta[side].abs() { delta[side] = offset; }
+    };
+    for t in targets {
+        if t.y <= r.bottom() + RANGE && t.bottom() >= r.y - RANGE {
+            for x in [t.x, t.right()] {
+                offer(0, x - r.x);
+                offer(1, x - r.right());
+            }
+        }
+        if t.x <= r.right() + RANGE && t.right() >= r.x - RANGE {
+            for y in [t.y, t.bottom()] {
+                offer(2, y - r.y);
+                offer(3, y - r.bottom());
+            }
+        }
+    }
+    let [l, rgt, t, b] = delta;
+    let within = |d: i32| if d.abs() <= RANGE { d } else { 0 };
+    if handle == Some(Move) {
+        let best = |a: i32, b: i32| within(if a.abs() <= b.abs() { a } else { b });
+        return drag(r, Move, best(l, rgt), best(t, b), false, w, h);
+    }
+    let mut out = r;
+    if matches!(handle, None | Some(W | NW | SW)) { out.x += within(l); }
+    if matches!(handle, None | Some(N | NW | NE)) { out.y += within(t); }
+    let right = r.right() + if matches!(handle, None | Some(E | NE | SE)) { within(rgt) } else { 0 };
+    let bottom = r.bottom() + if matches!(handle, None | Some(S | SW | SE)) { within(b) } else { 0 };
+    out.w = right - out.x;
+    out.h = bottom - out.y;
+    if out.w < MIN_SIZE { out.x = r.x; out.w = r.w; }
+    if out.h < MIN_SIZE { out.y = r.y; out.h = r.h; }
+    out
+}
+
 /// Where a handle is drawn.
 pub fn handle_rect(sel: Rect, h: Handle) -> Rect {
     let (cx, cy) = (sel.x + sel.w / 2, sel.y + sel.h / 2);
@@ -122,6 +162,25 @@ mod tests {
     const SEL: Rect = Rect { x: 100, y: 100, w: 200, h: 100 };
     const W: i32 = 1000;
     const H: i32 = 800;
+
+    #[test]
+    fn snapping_respects_the_handle_and_keeps_move_dimensions() {
+        let target = Rect { x: 94, y: 97, w: 211, h: 107 };
+        let snap = |handle| snap_edges(SEL, handle, &[target], W, H);
+        assert_eq!(snap(None), target);
+        assert_eq!(snap(Some(Handle::E)), Rect { w: 205, ..SEL });
+        assert_eq!(snap(Some(Handle::NW)), Rect { x: 94, y: 97, w: 206, h: 103 });
+        assert_eq!(snap(Some(Handle::Move)), Rect { x: 105, y: 97, ..SEL });
+    }
+
+    #[test]
+    fn snapping_ignores_distant_edges_and_never_collapses_a_small_selection() {
+        let far = Rect { x: 93, y: 93, w: 214, h: 114 };
+        let below = Rect { x: 102, y: 400, ..SEL };
+        assert_eq!(snap_edges(SEL, None, &[far, below], W, H), SEL);
+        let tiny = Rect { x: 98, y: 98, w: 4, h: 4 };
+        assert_eq!(snap_edges(tiny, None, &[SEL], W, H), tiny);
+    }
 
     #[test]
     fn handles_sit_on_the_edges_corners_and_outside_the_top_right() {

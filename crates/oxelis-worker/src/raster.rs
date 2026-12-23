@@ -143,17 +143,15 @@ pub fn stroke_alpha(s: &mut Surface, points: &[(f32, f32)], closed: bool, width:
     }
 }
 
-fn inside(poly: &[(f32, f32)], p: (f32, f32)) -> bool {
-    let mut c = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let (a, b) = (poly[i], poly[j]);
-        if (a.1 > p.1) != (b.1 > p.1) && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0 {
-            c = !c;
-        }
-        j = i;
-    }
-    c
+/// The same half-open edges decide both pixel coverage and hits inside a filled shape.
+fn crossings(poly: &[(f32, f32)], y: f32) -> impl Iterator<Item = f32> + '_ {
+    poly.iter().zip(poly.iter().cycle().skip(1)).filter_map(move |(b, a)| {
+        ((a.1 > y) != (b.1 > y)).then(|| (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0)
+    })
+}
+
+pub(crate) fn inside(poly: &[(f32, f32)], p: (f32, f32)) -> bool {
+    crossings(poly, p.1).filter(|&x| p.0 < x).count() % 2 != 0
 }
 
 /// Fills a polygon (even-odd), anti-aliased by 4x4 sampling per pixel.
@@ -168,17 +166,31 @@ pub fn fill(s: &mut Surface, poly: &[(f32, f32)], color: Rgb) {
         x1 = x1.max(p.0);
         y1 = y1.max(p.1);
     }
-    for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32 + 1).min(s.h) {
-        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32 + 1).min(s.w) {
-            let mut n = 0;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    if inside(poly, (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0)) {
-                        n += 1;
-                    }
+    let (left, right) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(s.w));
+    if left >= right {
+        return;
+    }
+    let mut coverage = vec![0u8; (right - left) as usize];
+    let mut cuts = Vec::new();
+    for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(s.h) {
+        coverage.fill(0);
+        for sy in 0..4 {
+            // Each pair of crossings covers a run of samples. The first sample at or to the
+            // right of a crossing x has index ceil(4x - 0.5), relative to the clipped row.
+            cuts.clear();
+            cuts.extend(crossings(poly, y as f32 + (sy as f32 + 0.5) / 4.0).map(|x| {
+                ((x * 4.0 - 0.5).ceil() as i32).clamp(4 * left, 4 * right) - 4 * left
+            }));
+            cuts.sort_unstable();
+            for pair in cuts.chunks_exact(2) {
+                let (start, end) = (pair[0], pair[1]);
+                for x in start / 4..(end + 3) / 4 {
+                    coverage[x as usize] += (end.min(4 * x + 4) - start.max(4 * x)) as u8;
                 }
             }
-            s.blend(x, y, color, n as f32 / 16.0);
+        }
+        for (x, &n) in coverage.iter().enumerate() {
+            s.blend(left + x as i32, y, color, n as f32 / 16.0);
         }
     }
 }
@@ -433,6 +445,34 @@ mod tests {
         assert_eq!(px(&buf, 60, 35, 30), (255, 255, 255));
         // far away: unchanged
         assert_eq!(&buf[..10 * 4], &before[..10 * 4]);
+    }
+
+    #[test]
+    fn scanline_fill_matches_sixteen_point_samples_per_pixel() {
+        // Clipped edges, a concave path, a self-intersection and vertices on sample centres.
+        let cases: &[&[(f32, f32)]] = &[
+            &[(-4.0, -2.0), (21.2, 11.3), (4.7, 18.1)],
+            &[(2.0, 1.0), (14.0, 2.0), (8.0, 5.0), (12.0, 13.0), (7.0, 8.0), (3.0, 12.0)],
+            &[(1.125, 1.875), (13.625, 14.375), (2.375, 13.625), (12.875, 1.125)],
+            &[(4.125, 3.375), (9.625, 3.375), (9.625, 8.125), (4.125, 8.125), (4.125, 3.375)],
+        ];
+        for &poly in cases {
+            let mut buf = white(16, 16);
+            fill(&mut Surface { data: &mut buf, w: 16, h: 16 }, poly, RED);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let mut n = 0;
+                    for sy in 0..4 {
+                        for sx in 0..4 {
+                            let p = (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                            n += inside(poly, p) as u8;
+                        }
+                    }
+                    let expected = (255.0 * (1.0 - n as f32 / 16.0)).round() as u8;
+                    assert_eq!(px(&buf, 16, x, y), (255, expected, expected), "{poly:?} at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

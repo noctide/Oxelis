@@ -1,5 +1,6 @@
 mod autostart;
 mod capture;
+mod triggers;
 mod mem;
 mod shm;
 mod wide;
@@ -9,7 +10,7 @@ use oxelis_ipc::{frame_mapping_name, FrameHeader, PixelFormat};
 use shm::SharedFrame;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wide::{fill, wide};
@@ -35,7 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
-const HOTKEY_CAPTURE: i32 = 1;
+// Alternate IDs so a rejected replacement never releases the working shortcut.
+static CAPTURE_ID: AtomicI32 = AtomicI32::new(1);
 const TRAY_ID: u32 = 1;
 
 const CMD_DELAYED: usize = 1001;
@@ -53,7 +55,7 @@ const WM_RELOAD: u32 = WM_APP + 5;
 /// Options the daemon forwards to every worker it starts (OCR language, OCR off).
 static WORKER_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
-/// The hotkey that actually registered ("" = none). Used for the tray tooltip and autostart.
+/// The hotkey that actually registered ("" = none). Used for the tray tooltip and settings.
 fn registered_hotkey() -> Option<String> {
     HOTKEY_SPEC.lock().ok().map(|s| s.clone()).filter(|s| !s.is_empty())
 }
@@ -97,8 +99,18 @@ unsafe fn register_hotkey(hwnd: HWND, reload: bool) -> Option<String> {
     for note in &plan.notes {
         eprintln!("note: {note}");
     }
+    let current = registered_hotkey();
+    let old_id = CAPTURE_ID.load(Ordering::Relaxed);
+    let next_id = if current.is_some() { 3 - old_id } else { old_id };
     for (spec, hk) in &plan.candidates {
-        if RegisterHotKey(hwnd, HOTKEY_CAPTURE, hk.modifiers | MOD_NOREPEAT, hk.vk) != 0 {
+        if current.as_deref().and_then(|s| hotkey::parse(s).ok()).as_ref() == Some(hk) {
+            return Some(spec.clone());
+        }
+        if RegisterHotKey(hwnd, next_id, hk.modifiers | MOD_NOREPEAT, hk.vk) != 0 {
+            if current.is_some() {
+                CAPTURE_ID.store(next_id, Ordering::Relaxed);
+                UnregisterHotKey(hwnd, old_id);
+            }
             if hk.modifiers & hotkey::MOD_ALT != 0 {
                 println!("note: Alt in the hotkey makes browsers close their open menus BEFORE the capture runs.");
             }
@@ -106,7 +118,45 @@ unsafe fn register_hotkey(hwnd: HWND, reload: bool) -> Option<String> {
         }
         eprintln!("hotkey {spec} is unavailable (error {}); another program probably owns it", GetLastError());
     }
-    None
+    if reload && explicit.is_some() && oxelis_ipc::config::get("hotkey") == explicit {
+        if let Err(e) = oxelis_ipc::config::set("hotkey", current.as_deref().unwrap_or("")) {
+            eprintln!("cannot restore the previous shortcut: {e}");
+        }
+    }
+    current
+}
+
+#[test]
+fn occupied_replacement_preserves_registration_and_saved_shortcut() {
+    use oxelis_ipc::config;
+    let dir = std::env::temp_dir().join(format!("oxelis-hotkey-{}", std::process::id()));
+    let previous = std::env::var_os("OXELIS_CONFIG");
+    std::env::set_var("OXELIS_CONFIG", &dir);
+    let old = "ctrl+shift+f23";
+    let new = "ctrl+shift+f24";
+    let flags = hotkey::MOD_CONTROL | hotkey::MOD_SHIFT;
+    unsafe {
+        // NULL binds the test shortcuts to this thread, independent of the tray window.
+        let hwnd = null_mut();
+        config::set("hotkey", old).unwrap();
+        assert_eq!(register_hotkey(hwnd, true).as_deref(), Some(old));
+        *HOTKEY_SPEC.lock().unwrap() = old.into();
+        assert_ne!(RegisterHotKey(hwnd, 3, flags, 0x87), 0);
+        config::set("hotkey", new).unwrap();
+        assert_eq!(register_hotkey(hwnd, true).as_deref(), Some(old));
+        assert_eq!(config::get("hotkey").as_deref(), Some(old));
+        assert_eq!(RegisterHotKey(hwnd, 4, flags, 0x86), 0);
+        UnregisterHotKey(hwnd, 3);
+        config::set("hotkey", new).unwrap();
+        assert_eq!(register_hotkey(hwnd, true).as_deref(), Some(new));
+        assert_ne!(RegisterHotKey(hwnd, 4, flags, 0x86), 0);
+        UnregisterHotKey(hwnd, 4);
+        UnregisterHotKey(hwnd, CAPTURE_ID.swap(1, Ordering::Relaxed));
+        HOTKEY_SPEC.lock().unwrap().clear();
+    }
+    if let Some(path) = previous { std::env::set_var("OXELIS_CONFIG", path); } else { std::env::remove_var("OXELIS_CONFIG"); }
+    std::fs::remove_file(dir.join("oxelis-config.json")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 /// A daemon that is already running (an older build that was never quit) would keep the hotkey and
@@ -167,6 +217,7 @@ pub fn run() -> i32 {
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
 
         let registered = register_hotkey(hwnd, false);
+        triggers::configure(hwnd, registered.as_deref());
         if let Ok(mut spec) = HOTKEY_SPEC.lock() {
             *spec = registered.clone().unwrap_or_default();
         }
@@ -188,14 +239,19 @@ pub fn run() -> i32 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        UnregisterHotKey(hwnd, HOTKEY_CAPTURE);
+        triggers::stop(hwnd);
+        UnregisterHotKey(hwnd, CAPTURE_ID.load(Ordering::Relaxed));
         0
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_HOTKEY if wparam as i32 == HOTKEY_CAPTURE => {
+        triggers::WM_SIDE => {
+            capture_and_dispatch();
+            0
+        }
+        WM_HOTKEY if wparam as i32 == CAPTURE_ID.load(Ordering::Relaxed) || triggers::is_f1(wparam) => {
             // Logged first, so "the hotkey never reached us" is distinguishable from "capture failed".
             let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
             println!("[hotkey] fired at {ms}");
@@ -211,8 +267,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_RELOAD => {
-            UnregisterHotKey(hwnd, HOTKEY_CAPTURE);
+            triggers::release_f1(hwnd);
             let registered = register_hotkey(hwnd, true);
+            triggers::configure(hwnd, registered.as_deref());
             if let Ok(mut spec) = HOTKEY_SPEC.lock() {
                 *spec = registered.clone().unwrap_or_default();
             }
@@ -220,7 +277,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // the settings window asks for the start-with-Windows choice through the file too
             if let Some(want) = oxelis_ipc::config::get("autostart").map(|v| v == "1") {
                 if want != autostart::is_enabled() {
-                    if let Err(e) = autostart::set_enabled(want, registered_hotkey().as_deref()) {
+                    if let Err(e) = autostart::set_enabled(want) {
                         eprintln!("autostart: {e}");
                     }
                 }
@@ -243,7 +300,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 CMD_SETTINGS => open_settings(),
                 CMD_AUTOSTART => {
                     let want = !autostart::is_enabled();
-                    if let Err(e) = autostart::set_enabled(want, registered_hotkey().as_deref()) {
+                    if let Err(e) = autostart::set_enabled(want) {
                         eprintln!("autostart: {e}");
                     } else {
                         let _ = oxelis_ipc::config::set("autostart", if want { "1" } else { "0" });
@@ -274,9 +331,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// small as it is. A second click while it is open just starts a second window; the page itself
 /// brings the first one forward and quits.
 fn open_settings() {
-    match std::env::current_exe().map(|p| p.with_file_name("oxelis-settings.exe")) {
+    match std::env::current_exe() {
         Ok(exe) => {
-            if let Err(e) = std::process::Command::new(&exe).spawn() {
+            if let Err(e) = std::process::Command::new(&exe).arg("--settings").spawn() {
                 eprintln!("cannot start {}: {e}", exe.display());
             }
         }
@@ -359,14 +416,14 @@ fn capture_and_dispatch() {
     drop(frame); // free the 8-32 MB buffer now; the section holds the only copy
 
     let worker = match std::env::current_exe() {
-        Ok(p) => p.with_file_name("oxelis-worker.exe"),
+        Ok(p) => p,
         Err(e) => {
             eprintln!("cannot locate worker: {e}");
             return;
         }
     };
     let extra = WORKER_ARGS.get().map(Vec::as_slice).unwrap_or(&[]);
-    match std::process::Command::new(&worker).arg("--frame").arg(&name).args(extra).spawn() {
+    match std::process::Command::new(&worker).arg("--worker").arg("--frame").arg(&name).args(extra).spawn() {
         Ok(mut child) => {
             println!("captured {w}x{h} in {capture_ms} ms -> worker pid {}", child.id());
             // We just handled the hotkey, so we hold the foreground right; pass it on, otherwise
@@ -413,10 +470,9 @@ unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = mark_icon();
-    let tip = match registered_hotkey() {
-        Some(spec) => format!("Oxelis {}  ({spec})", env!("OXELIS_BUILD")),
-        None => format!("Oxelis {}  (no hotkey)", env!("OXELIS_BUILD")),
-    };
+    let mut keys: Vec<_> = registered_hotkey().into_iter().collect();
+    triggers::append_active(&mut keys);
+    let tip = format!("Oxelis {}  ({})", env!("OXELIS_BUILD"), keys.join(" / "));
     fill(&mut nid.szTip, &tip);
     nid
 }

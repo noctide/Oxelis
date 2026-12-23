@@ -6,6 +6,7 @@ mod ocr_win;
 mod overlay;
 mod pin;
 mod textmask;
+mod text_actions;
 
 use crate::bmp::write_bmp;
 use oxelis_ipc::{FrameHeader, PixelFormat, HEADER_LEN};
@@ -45,6 +46,7 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--worker" => (),
             "--frame" => frame = it.next(),
             "--out" => out = it.next().map(PathBuf::from),
             "--dump-frame" => dump_frame = it.next().map(PathBuf::from),
@@ -78,7 +80,7 @@ fn init_language() {
 
 pub fn run() -> i32 {
     init_language();
-    // `oxelis-worker --list-ocr <file>`: the OCR languages installed in Windows, one tag per line
+    // `Oxelis.exe --list-ocr <file>`: the OCR languages installed in Windows, one tag per line
     if std::env::args().nth(1).as_deref() == Some("--list-ocr") {
         let Some(file) = std::env::args().nth(2) else { return 2 };
         return match ocr_win::installed_languages() {
@@ -90,7 +92,7 @@ pub fn run() -> i32 {
             }
         };
     }
-    // `oxelis-worker --pin <file> <x> <y>`: a pinned picture
+    // `Oxelis.exe --pin <file> <x> <y>`: a pinned picture
     if std::env::args().nth(1).as_deref() == Some("--pin") {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -99,7 +101,7 @@ pub fn run() -> i32 {
         let (file, x, y) = match (a.first(), a.get(1).and_then(|v| v.parse::<i32>().ok()), a.get(2).and_then(|v| v.parse::<i32>().ok())) {
             (Some(f), Some(x), Some(y)) => (f.clone(), x, y),
             _ => {
-                eprintln!("usage: oxelis-worker --pin <file> <x> <y>");
+                eprintln!("usage: Oxelis.exe --pin <file> <x> <y>");
                 return 2;
             }
         };

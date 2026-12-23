@@ -5,11 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "Oxelis"
+path = "src/main.rs"
+
 [dependencies]
 oxelis-ipc.workspace = true
 oxelis-i18n.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+oxelis-worker = { path = "../oxelis-worker" }
+oxelis-settings = { path = "../oxelis-settings" }
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

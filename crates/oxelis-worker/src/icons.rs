@@ -68,11 +68,37 @@ fn sq(x: f32, y: f32, s: f32) -> Vec<(f32, f32)> {
 /// The parts of the icon `id`, or None for an id without one.
 fn parts(id: &str) -> Option<Vec<Part>> {
     let p = match id {
+        "move" => vec![
+            Line(vec![(3.,12.), (21.,12.)], false), Line(vec![(12.,3.), (12.,21.)], false),
+            Line(vec![(6.,9.), (3.,12.), (6.,15.)], false), Line(vec![(18.,9.), (21.,12.), (18.,15.)], false),
+            Line(vec![(9.,6.), (12.,3.), (15.,6.)], false), Line(vec![(9.,18.), (12.,21.), (15.,18.)], false),
+        ],
         "shape" => vec![Line(rrect(3.5, 5.5, 11.0, 11.0, 1.5), true), Line(circle(15.0, 14.5, 5.5), true)],
-        "text" => vec![Line(vec![(5.0, 6.0), (19.0, 6.0)], false), Line(vec![(12.0, 6.0), (12.0, 19.5)], false), Line(vec![(9.0, 19.5), (15.0, 19.5)], false)],
-        "number" => vec![Line(circle(12.0, 12.0, 8.5), true), Line(vec![(9.8, 10.2), (12.6, 8.0), (12.6, 16.2)], false)],
+        "text" => vec![
+            Line(vec![(4.5, 7.5), (4.5, 4.75), (19.5, 4.75), (19.5, 7.5)], false),
+            Line(vec![(12.0, 4.75), (12.0, 19.75)], false),
+        ],
+        "number" | "number:disc" | "number:ring" | "number:square" | "number:frame" => {
+            let frame = if matches!(id, "number:square" | "number:frame") { rrect(3.5, 3.5, 17.0, 17.0, 3.5) } else { circle(12.0, 12.0, 8.5) };
+            let one = vec![(8.9, 10.0), (12.0, 7.3), (13.7, 7.3), (13.7, 16.8), (11.5, 16.8), (11.5, 10.3), (10.1, 11.5)];
+            if matches!(id, "number:disc" | "number:square") {
+                vec![Solid(frame), Cover(one)]
+            } else {
+                vec![Line(frame, true), Solid(one)]
+            }
+        }
         "line" | "line:plain" => vec![Line(vec![(5.0, 19.0), (19.0, 5.0)], false), Solid(circle(5.0, 19.0, 1.7)), Solid(circle(19.0, 5.0, 1.7))],
         "line:arrow" => vec![Line(vec![(5.0, 19.0), (19.0, 5.0)], false), Line(head((19.0, 5.0), (5.0, 19.0), 7.0), false)],
+        "bend" => vec![Line(arc(12.0, 16.0, 8.5, 180.0, 360.0), false), Solid(circle(12.0, 7.5, 2.6))],
+        "line:s" => vec![Line((0..=32).map(|i| {
+            let t = i as f32 / 32.0;
+            (3.0 + 18.0*t, 12.0 - 6.0*(2.0*PI*t).sin())
+        }).collect(), false)],
+        "line:add" | "line:remove" => {
+            let mut parts = vec![Line(circle(12.0, 12.0, 9.0), true), Line(vec![(8.0,12.0),(16.0,12.0)], false)];
+            if id == "line:add" { parts.push(Line(vec![(12.0,8.0),(12.0,16.0)], false)); }
+            parts
+        }
         "line:double" => vec![
             Line(vec![(5.0, 19.0), (19.0, 5.0)], false),
             Line(head((19.0, 5.0), (5.0, 19.0), 6.5), false),
@@ -113,12 +139,15 @@ fn parts(id: &str) -> Option<Vec<Part>> {
         "local:lens" => vec![Line(circle(10.5, 10.5, 6.0), true), Line(vec![(15.0, 15.0), (20.0, 20.0)], false), Line(vec![(8.0, 10.5), (13.0, 10.5)], false), Line(vec![(10.5, 8.0), (10.5, 13.0)], false)],
         "local:focus" => vec![Line(rrect(3.5, 3.5, 17.0, 17.0, 1.5), true), Solid(rrect(8.0, 8.0, 8.0, 8.0, 1.0))],
         "local:marker" => vec![Line(vec![(14.5, 3.5), (20.5, 9.5), (12.0, 17.0), (6.0, 11.0)], true), Line(vec![(9.0, 14.0), (13.0, 10.0)], false), Solid(vec![(3.5, 19.0), (20.5, 19.0), (20.5, 21.4), (3.5, 21.4)])],
-        "pick" => vec![
-            Line(vec![(14.0, 7.0), (17.0, 4.0), (20.0, 7.0), (17.0, 10.0)], true),
-            Line(vec![(15.5, 8.5), (7.0, 17.0), (5.0, 19.5), (4.5, 19.0), (7.0, 17.0)], false),
-            Line(vec![(6.5, 17.5), (4.2, 19.8)], false),
-            Line(vec![(11.0, 6.5), (17.5, 13.0)], false),
-        ],
+        "pick" => {
+            let mut bulb = arc(17.8, 6.2, 3.2, 225.0, 405.0);
+            bulb.extend([(16.3, 12.3), (11.7, 7.7)]);
+            vec![
+                Solid(bulb),
+                Line(vec![(10.0, 6.0), (18.0, 14.0)], false),
+                Line(vec![(12.2, 8.2), (5.0, 15.4), (5.0, 17.0), (3.5, 20.5), (7.0, 19.0), (8.6, 19.0), (15.8, 11.8)], false),
+            ]
+        }
         "ocr" => vec![
             Line(vec![(4.0, 9.0), (4.0, 4.0), (9.0, 4.0)], false),
             Line(vec![(15.0, 4.0), (20.0, 4.0), (20.0, 9.0)], false),
@@ -137,8 +166,9 @@ fn parts(id: &str) -> Option<Vec<Part>> {
             Line(vec![(12.0, 5.0), (17.0, 5.0), (17.0, 1.5)], false),
         ],
         "pin" => vec![
-            Line(vec![(9.0, 4.0), (15.0, 4.0), (14.4, 9.5), (17.5, 13.0), (6.5, 13.0), (9.6, 9.5)], true),
-            Line(vec![(12.0, 13.0), (12.0, 20.5)], false),
+            Line(vec![(6.5, 3.5), (17.5, 3.5)], false),
+            Line(vec![(8.5, 3.5), (8.5, 10.0), (5.0, 13.5), (5.0, 14.5), (19.0, 14.5), (19.0, 13.5), (15.5, 10.0), (15.5, 3.5)], false),
+            Line(vec![(12.0, 14.5), (12.0, 21.0)], false),
         ],
         "copy" => vec![Line(rrect(4.0, 4.0, 11.0, 11.0, 2.0), true), Cover(rrect(9.0, 9.0, 11.0, 11.0, 2.0)), Line(rrect(9.0, 9.0, 11.0, 11.0, 2.0), true)],
         "save" => vec![
@@ -154,7 +184,20 @@ fn parts(id: &str) -> Option<Vec<Part>> {
         }
         "shape:triangle" => vec![Line(vec![(12.0, 4.5), (20.0, 19.0), (4.0, 19.0)], true)],
         "shape:star" => vec![Line(star(12.0, 12.8, 9.0, 4.0), true)],
+        "shape:polygon" => {
+            let vertices = [(4.0, 9.0), (14.0, 4.0), (20.0, 12.0), (15.0, 20.0), (6.0, 18.0)];
+            let mut parts = vec![Line(vertices.to_vec(), true)];
+            parts.extend(vertices.map(|(x, y)| Solid(circle(x, y, 1.9))));
+            parts
+        }
         "shape:free" => vec![Line((0..=24).map(|i| (4.0 + i as f32 * 16.0 / 24.0, 12.0 + 4.5 * (i as f32 * PI / 6.0).sin())).collect(), false)],
+        "style:outline" => vec![Line(rrect(4.0, 4.0, 16.0, 16.0, 1.2), true)],
+        "style:dashed" => {
+            // Offset the start so each corner sits in the middle of a dash.
+            let outline = [(10.0, 4.0), (20.0, 4.0), (20.0, 20.0), (4.0, 20.0), (4.0, 4.0)];
+            raster::dashes(&outline, true, 4.0, 4.0).into_iter().map(|v| Line(v, false)).collect()
+        }
+        "style:fill" => vec![Solid(rrect(3.5, 3.5, 17.0, 17.0, 1.5))],
         "border" => vec![Line(rrect(3.0, 6.0, 18.0, 12.0, 1.5), true), Line(vec![(9.0, 10.0), (15.0, 10.0)], false), Line(vec![(12.0, 10.0), (12.0, 15.0)], false)],
         "dash" => vec![Line(vec![(4.0, 12.0), (20.0, 12.0)], false)],
         "dash:dashed" => vec![Line(vec![(3.5, 12.0), (7.5, 12.0)], false), Line(vec![(10.0, 12.0), (14.0, 12.0)], false), Line(vec![(16.5, 12.0), (20.5, 12.0)], false)],
@@ -170,7 +213,7 @@ pub fn has(id: &str) -> bool {
 }
 
 /// The icon `id` as a `size` x `size` BGRA picture on a `bg` background, in colour `fg`. The stroke
-/// is 1.75 units of the 24-unit grid, never thinner than one pixel and a half.
+/// is 1.25 pixels at the toolbar size, with rounded caps and joins.
 pub fn render(id: &str, size: i32, fg: Rgb, bg: Rgb) -> Option<Vec<u8>> {
     let parts = parts(id)?;
     let n = size.max(8);
@@ -182,7 +225,7 @@ pub fn render(id: &str, size: i32, fg: Rgb, bg: Rgb) -> Option<Vec<u8>> {
     }
     let k = big as f32 / 24.0;
     let scale = |v: &[(f32, f32)]| v.iter().map(|&(x, y)| (x * k, y * k)).collect::<Vec<_>>();
-    let weight = (1.75 * k).max(6.0);
+    let weight = (1.25 * big as f32 / crate::chrome::ICON_PX as f32).max(4.0);
     {
         let mut s = Surface { data: &mut hi, w: big, h: big };
         for part in &parts {
@@ -214,16 +257,18 @@ pub fn render(id: &str, size: i32, fg: Rgb, bg: Rgb) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    use crate::chrome::ICON_PX as SIZE;
     const ALL: &[&str] = &[
         "shape", "text", "number", "line", "pen", "eraser", "undo", "redo", "clear", "local", "pick", "ocr", "help", "rotate", "pin", "copy", "save", "cancel", "shape:rect",
-        "shape:ellipse", "shape:triangle", "shape:star", "shape:free", "line:plain", "line:arrow", "line:double", "border", "dash", "dash:dashed",
+        "shape:ellipse", "shape:triangle", "shape:star", "shape:polygon", "shape:free", "line:plain", "line:arrow", "line:double", "border", "dash", "dash:dashed",
+        "style:outline", "style:dashed", "style:fill", "number:disc", "number:ring", "number:square", "number:frame",
         "local:mosaic", "local:lens", "local:focus", "local:marker",
     ];
 
     #[test]
     fn every_toolbar_button_has_an_icon_and_it_is_not_empty() {
         for id in crate::toolbar::items().iter().map(|i| i.id).chain(ALL.iter().copied()) {
-            let px = render(id, 20, 0xFFFFFF, 0x000000).unwrap_or_else(|| panic!("no icon for {id}"));
+            let px = render(id, SIZE, 0xFFFFFF, 0x000000).unwrap_or_else(|| panic!("no icon for {id}"));
             let lit = px.chunks_exact(4).filter(|p| p[0] > 40).count();
             assert!(lit > 12, "{id} draws almost nothing ({lit} px)");
         }
@@ -267,11 +312,11 @@ mod tests {
         std::fs::write(path, crate::png::encode_bgra(w as u32, h as u32, &sheet)).unwrap();
     }
 
-    /// The toolbar as it will look (OXELIS_BAR_PREVIEW=path.png): dark and light, cut corners.
+    /// The toolbar as it will look (OXELIS_BAR_PREVIEW=path.png): ink and graphite, cut corners.
     #[test]
     fn toolbar_preview() {
         let Ok(path) = std::env::var("OXELIS_BAR_PREVIEW") else { return };
-        use crate::chrome::{cut_outline, DARK, LIGHT};
+        use crate::chrome::{cut_outline, DARK, GRAPHITE};
         use crate::toolbar::{items, layout};
         let it = items();
         let (rects, bw, bh) = layout(&it);
@@ -286,11 +331,11 @@ mod tests {
                 }
             }
         };
-        for (row, (pal, ground)) in [(DARK, 0x2B3340u32), (LIGHT, 0xB9C2CE)].into_iter().enumerate() {
+        for (row, (pal, ground)) in [(DARK, 0x2B3340u32), (GRAPHITE, 0xB9C2CE)].into_iter().enumerate() {
             let oy = row as i32 * (bh + 24);
             fill(&mut img, 0, oy, w, oy + bh + 24, ground);
             let (ox, oy) = (12, oy + 12);
-            let outline: Vec<(f32, f32)> = cut_outline(ox, oy, ox + bw, oy + bh, 6).iter().map(|&(x, y)| (x as f32, y as f32)).collect();
+            let outline: Vec<(f32, f32)> = cut_outline(ox, oy, ox + bw, oy + bh, crate::chrome::CUT).iter().map(|&(x, y)| (x as f32, y as f32)).collect();
             {
                 let mut s = crate::raster::Surface { data: &mut img, w, h };
                 crate::raster::fill(&mut s, &outline, pal.bg);
@@ -299,11 +344,11 @@ mod tests {
             for (i, (item, r)) in it.iter().zip(&rects).enumerate() {
                 let (fg, bg) = if item.primary || item.id == "shape" { (pal.on_active, pal.active) } else if i == 2 { (pal.text, pal.hover) } else if item.id == "undo" { (pal.dim, pal.bg) } else { (pal.text, pal.bg) };
                 fill(&mut img, ox + r.x, oy + r.y, ox + r.right(), oy + r.bottom(), bg);
-                let icon = render(item.id, 20, fg, bg).unwrap();
-                for y in 0..20 {
-                    for x in 0..20 {
-                        let (qx, qy) = (ox + r.x + 6 + x, oy + r.y + 6 + y);
-                        let (o, s2) = (((qy * w + qx) * 4) as usize, ((y * 20 + x) * 4) as usize);
+                let icon = render(item.id, SIZE, fg, bg).unwrap();
+                for y in 0..SIZE {
+                    for x in 0..SIZE {
+                        let (qx, qy) = (ox + r.x + (r.w - SIZE) / 2 + x, oy + r.y + (r.h - SIZE) / 2 + y);
+                        let (o, s2) = (((qy * w + qx) * 4) as usize, ((y * SIZE + x) * 4) as usize);
                         img[o..o + 4].copy_from_slice(&icon[s2..s2 + 4]);
                     }
                 }

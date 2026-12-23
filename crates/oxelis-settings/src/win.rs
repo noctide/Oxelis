@@ -4,22 +4,33 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use crate::acc;
+use oxelis_ipc::config::DEFAULT_HOTKEY;
+use oxelis_worker::capture::{self, Flag, Preferences};
+mod capture_page;
 use taffy::prelude::*;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect as SRect, Transform};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::ProcessStatus::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+mod monitor;
+
 const CLASS: &str = "OxelisSettingsWindow";
+const GENERAL: usize = 0;
+const MONITOR: usize = 1;
+const ABOUT: usize = 2;
+const PLUGINS: usize = 3;
+const CAPTURE: usize = 4;
+const BUILTINS: usize = 5;
 const DAEMON_CLASS: &str = "OxelisDaemonWindow";
 /// Same value as the daemon's `WM_RELOAD`: "read the settings file again".
 const WM_RELOAD: u32 = WM_APP + 5;
@@ -27,11 +38,13 @@ const WM_RELOAD: u32 = WM_APP + 5;
 const WM_INSTALLED: u32 = WM_APP + 6;
 /// The plugin manager of the ecosystem, looked up next to this program. The only things the two
 /// programs agree on: this window starts it without arguments, and it hands a verified package
-/// back with `oxelis-settings.exe --install <file>` (docs/design.md, "Extension manager").
+/// back with `Oxelis.exe --install <file>` (docs/design.md, "Extension manager").
 const MANAGER_EXE: &str = "oxelis-plugins.exe";
 const MANAGER_URL: &str = "https://github.com/noctide/Oxelis-meadow";
+const TIMER_MONITOR: usize = 1;
 const TIMER_CHECK: usize = 2;
-const DEFAULT_HOTKEY: &str = "ctrl+shift+y";
+/// `Win32::UI::Controls` owns this message; linking that feature just for the constant is not worth it.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The name of an OCR language tag as its speakers write it.
 fn ocr_name(tag: &str) -> String {
     match tag.split('-').next().unwrap_or("") {
@@ -51,15 +64,16 @@ fn ocr_name(tag: &str) -> String {
 /// The OCR languages installed in Windows, asked of the worker (it has the WinRT bindings).
 fn installed_ocr() -> Vec<String> {
     let Ok(exe) = std::env::current_exe() else { return Vec::new() };
-    let worker = exe.with_file_name("oxelis-worker.exe");
     let file = std::env::temp_dir().join(format!("oxelis-ocr-langs-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&file);
-    let ok = launch(&worker, &["--list-ocr".to_string(), file.to_string_lossy().into_owned()], &std::env::temp_dir(), Vec::new(), true) == Some(0);
+    let ok = launch(&exe, &["--list-ocr".to_string(), file.to_string_lossy().into_owned()], &std::env::temp_dir(), Vec::new(), true) == Some(0);
     let text = if ok { std::fs::read_to_string(&file).unwrap_or_default() } else { String::new() };
     let _ = std::fs::remove_file(&file);
     text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).take(12).collect()
 }
 const LANGS: [&str; 3] = ["", "zh-CN", "en"];
+const APPEARANCES: [&str; 3] = ["", "light", "dark"];
+const COLLAPSED_NAV: f32 = 56.0;
 
 fn tr(key: &str) -> String {
     oxelis_i18n::t(key)
@@ -70,10 +84,30 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
+pub(crate) enum Kind {
+    Chart,
+    CpuChart,
+    RailToggle,
+    MonitorFooter,
+    Processes,
+    /// Summary cards on the right of the resource page.
+    Events,
+    Usage,
+    ProcessSummary,
     Nav(usize),
+    /// Expand a collapsed navigation rail or collapse it to icons.
+    NavToggle,
     Toggle,
     Seg(usize),
+    /// Appearance choice: system, light or dark.
+    Appearance(usize),
+    CaptureF1,
+    CaptureFlag(Flag),
+    Guide(usize),
+    Tool(&'static str),
+    ResetToolbar,
+    ResetTools,
+    CaptureMouse(usize),
     /// An OCR language (index into `App::ocr_tags`).
     Ocr(usize),
     Card,
@@ -81,7 +115,6 @@ enum Kind {
     Text { size: f32, bold: bool, tone: u8 },
     Chip,
     Side,
-    /// A switch, a choice (item, option) and a button of a plugin page (item index).
     /// The master switch of extensions.
     ExtToggle,
     /// Extension manager: switch of an installed extension, its removal, the install button.
@@ -96,6 +129,32 @@ enum Kind {
     PToggle(usize),
     PChoice(usize, usize),
     PButton(usize),
+}
+
+/// The resource sample or process row the pointer is over.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Detail {
+    Chart(bool, usize),
+    Row(usize),
+}
+
+/// Where a hover tip opens relative to its anchor.
+#[derive(Clone, Copy, PartialEq)]
+enum TipSide {
+    Above,
+    Right,
+    Left,
+}
+
+/// Hover details in window coordinates, anchored at the data point or row.
+struct Tip {
+    anchor: (f32, f32),
+    lines: Vec<String>,
+    side: TipSide,
+}
+
+fn detail_at(details: &[(f32, f32, f32, f32, Detail)], (x, y): (f32, f32)) -> Option<Detail> {
+    details.iter().find(|(dx, dy, dw, dh, _)| x >= *dx && x < dx + dw && y >= *dy && y < dy + dh).map(|d| d.4)
 }
 
 struct Pal {
@@ -116,11 +175,24 @@ fn c(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgba8(r, g, b, 255)
 }
 
+fn tint(base: Color, ink: Color, amount: f32) -> Color {
+    let mix = |a: f32, b: f32| a + (b - a) * amount;
+    Color::from_rgba(mix(base.red(), ink.red()), mix(base.green(), ink.green()), mix(base.blue(), ink.blue()), 1.0).unwrap()
+}
+
 fn palette(dark: bool) -> Pal {
     if dark {
-        Pal { bg: c(0x20, 0x20, 0x20), side: c(0x1A, 0x1A, 0x1A), card: c(0x2B, 0x2B, 0x2B), border: c(0x3A, 0x3A, 0x3A), text: c(0xF5, 0xF5, 0xF5), sec: c(0xA6, 0xA6, 0xA6), accent: c(0x4C, 0xC2, 0xFF), on_accent: c(0, 0, 0), hover: c(0x33, 0x33, 0x33), off: c(0x8A, 0x8A, 0x8A), warn: c(0xFF, 0x99, 0xA4) }
+        Pal {
+            bg: c(0, 0, 0), side: c(0, 0, 0), card: c(8, 8, 8), border: c(42, 44, 46),
+            text: c(251, 247, 236), sec: c(171, 178, 186), accent: c(149, 179, 255), on_accent: c(9, 16, 36),
+            hover: c(25, 28, 34), off: c(103, 112, 126), warn: c(255, 167, 133),
+        }
     } else {
-        Pal { bg: c(0xF3, 0xF3, 0xF3), side: c(0xEA, 0xEA, 0xEA), card: c(0xFF, 0xFF, 0xFF), border: c(0xE2, 0xE2, 0xE2), text: c(0x1B, 0x1B, 0x1B), sec: c(0x60, 0x60, 0x60), accent: c(0x0F, 0x6C, 0xBD), on_accent: c(0xFF, 0xFF, 0xFF), hover: c(0xDD, 0xDD, 0xDD), off: c(0x6B, 0x6B, 0x6B), warn: c(0xC4, 0x2B, 0x1C) }
+        Pal {
+            bg: c(246, 248, 252), side: c(255, 255, 255), card: c(255, 255, 255), border: c(224, 229, 239),
+            text: c(29, 39, 60), sec: c(91, 105, 130), accent: c(63, 88, 212), on_accent: c(255, 255, 255),
+            hover: c(240, 243, 249), off: c(136, 149, 171), warn: c(184, 48, 49),
+        }
     }
 }
 
@@ -128,8 +200,8 @@ fn palette(dark: bool) -> Pal {
 /// the font is parsed or copied into this one. Glyphs are placed one by one (no shaping: enough for
 /// Latin and CJK UI text) and drawn by an `IDWriteBitmapRenderTarget` onto a copy of the pixmap.
 struct Fonts {
-    faces: [IDWriteFontFace; 4],
-    em: [f32; 4],
+    faces: [IDWriteFontFace; 5],
+    em: [f32; 5],
     params: IDWriteRenderingParams,
     interop: IDWriteGdiInterop,
     target: Option<(IDWriteBitmapRenderTarget, u32, u32)>,
@@ -150,7 +222,13 @@ impl Fonts {
                 let fam = coll.GetFontFamily(i).expect("family");
                 fam.GetFirstMatchingFont(w, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).expect("font").CreateFontFace().expect("face")
             };
-            let faces = [face(w!("Segoe UI"), DWRITE_FONT_WEIGHT_REGULAR), face(w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD), face(w!("Microsoft YaHei UI"), DWRITE_FONT_WEIGHT_REGULAR), face(w!("Microsoft YaHei UI"), DWRITE_FONT_WEIGHT_BOLD)];
+            let faces = [
+                face(w!("Segoe UI"), DWRITE_FONT_WEIGHT_REGULAR),
+                face(w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                face(w!("Microsoft YaHei UI"), DWRITE_FONT_WEIGHT_REGULAR),
+                face(w!("Microsoft YaHei UI"), DWRITE_FONT_WEIGHT_BOLD),
+                face(w!("Segoe MDL2 Assets"), DWRITE_FONT_WEIGHT_REGULAR),
+            ];
             let em = faces.clone().map(|f| {
                 let mut m: DWRITE_FONT_METRICS = zeroed();
                 f.GetMetrics(&mut m);
@@ -161,6 +239,9 @@ impl Fonts {
     }
 
     fn slot(ch: char, bold: bool) -> u8 {
+        if ('\u{e700}'..='\u{f8ff}').contains(&ch) {
+            return 4;
+        }
         let wide = (ch as u32) > 0x2E7F || ch == '\u{201C}' || ch == '\u{201D}';
         (wide as u8) * 2 + bold as u8
     }
@@ -191,6 +272,27 @@ impl Fonts {
         self.queue.push((s.to_string(), x, top, px, bold, col));
     }
 
+    fn fit(&mut self, text: &str, px: f32, bold: bool, width: f32) -> String {
+        if self.width(text, px, bold) <= width {
+            return text.to_owned();
+        }
+        let mut remaining = width - self.width("…", px, bold);
+        if remaining < 0.0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        for ch in text.chars() {
+            let (slot, _, advance) = self.glyph(ch, bold);
+            remaining -= advance * px / self.em[slot as usize];
+            if remaining < 0.0 {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+
     /// Draws all queued text: copy the pixmap into the render target, draw, copy back.
     fn flush(&mut self, pm: &mut Pixmap) {
         let (w, h) = (pm.width(), pm.height());
@@ -200,6 +302,8 @@ impl Fonts {
         let Some((rt, _, _)) = self.target.clone() else { return };
         let queue = std::mem::take(&mut self.queue);
         unsafe {
+            // Our layout and font sizes already include the window DPI.
+            let _ = rt.SetPixelsPerDip(1.0);
             let hdc = rt.GetMemoryDC();
             let bmp = GetCurrentObject(hdc.0 as _, OBJ_BITMAP as u32);
             let mut ds: DIBSECTION = zeroed();
@@ -252,15 +356,26 @@ impl Fonts {
 
 
 struct App {
+    monitor: monitor::Monitor,
+    show_rail: bool,
     theme: crate::theme::Theme,
     pages: Vec<crate::pages::Page>,
     scale: f32,
     dark: bool,
+    /// index into `APPEARANCES`
+    appearance: usize,
+    navigation_collapsed: bool,
     pm: Pixmap,
     bgra: Vec<u8>,
     fonts: Fonts,
     nav: usize,
     autostart: bool,
+    prefs: Preferences,
+    tool_drag: Option<capture_page::Drag>,
+    capture_status: Option<(&'static str, bool)>,
+    capture_f1: bool,
+    capture_mouse: usize,
+    active_triggers: Option<(bool, usize)>,
     extensions: bool,
     tab: usize,
     installed: Vec<crate::install::Entry>,
@@ -281,6 +396,11 @@ struct App {
     acc: acc::Shared,
     hover: Option<Kind>,
     hits: Vec<(f32, f32, f32, f32, Kind)>,
+    pointer: Option<(f32, f32)>,
+    detail: Option<Detail>,
+    details: Vec<(f32, f32, f32, f32, Detail)>,
+    tip: Option<Tip>,
+    mouse_tracked: bool,
     /// the page text as drawn, for selecting and copying
     texts: Vec<(f32, f32, f32, f32, String)>,
     /// the selected text; `all` when everything is
@@ -436,6 +556,35 @@ fn hline(pm: &mut Pixmap, x: f32, y: f32, w: f32, t: f32, col: Color) {
     }
 }
 
+/// Match the transparent capture mark in assets/brand/oxelis-mark.svg.
+fn brand(pm: &mut Pixmap, x: f32, y: f32, size: f32) {
+    let mut path = PathBuilder::new();
+    path.move_to(151., 58.);
+    path.line_to(151., 35.);
+    path.quad_to(151., 9., 125., 9.);
+    path.line_to(52., 9.);
+    path.quad_to(9., 9., 9., 52.);
+    path.line_to(9., 108.);
+    path.quad_to(9., 151., 52., 151.);
+    path.line_to(81., 151.);
+    path.line_to(59., 59.);
+    path.line_to(151., 88.);
+    path.line_to(114., 110.);
+    path.line_to(149., 149.);
+    if let Some(path) = path.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(c(129, 129, 140));
+        let stroke = tiny_skia::Stroke {
+            width: 14.0,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        };
+        let k = size / 160.0;
+        pm.stroke_path(&path, &paint, &stroke, Transform::from_row(k, 0., 0., k, x, y), None);
+    }
+}
+
 fn style(f: impl FnOnce(&mut Style)) -> Style {
     let mut x = Style::DEFAULT;
     f(&mut x);
@@ -444,14 +593,13 @@ fn style(f: impl FnOnce(&mut Style)) -> Style {
 
 type Kinds = HashMap<NodeId, (Kind, String)>;
 
-struct B<'a> {
+struct B {
     t: TaffyTree<()>,
     kinds: Kinds,
     s: f32,
-    _p: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> B<'a> {
+impl B {
     fn len(&self, v: f32) -> Dimension {
         Dimension::Length(v * self.s)
     }
@@ -470,12 +618,35 @@ impl<'a> B<'a> {
     fn text(&mut self, size: f32, bold: bool, sec: bool, label: &str) -> NodeId {
         self.leaf(None, size * 1.5 + 2.0, Kind::Text { size, bold, tone: sec as u8 }, label)
     }
+    fn message(&mut self, msg: &str, warn: bool) -> NodeId {
+        self.leaf(None, 20.0, Kind::Text { size: 12.0, bold: false, tone: if warn { 2 } else { 1 } }, msg)
+    }
+
+    fn choices(&mut self, options: Vec<NodeId>) -> NodeId {
+        self.t.new_with_children(style(|x| {
+            x.flex_wrap = FlexWrap::Wrap;
+            x.gap = Size { width: self.pad(5.0), height: self.pad(5.0) };
+        }), &options).unwrap()
+    }
+
+    fn stacked(&mut self, children: Vec<NodeId>) -> NodeId {
+        self.t.new_with_children(style(|x| {
+            x.flex_direction = FlexDirection::Column;
+            x.padding = Rect { left: self.pad(18.0), right: self.pad(18.0), top: self.pad(14.0), bottom: self.pad(16.0) };
+            x.gap = Size { width: self.pad(0.0), height: self.pad(5.0) };
+        }), &children).unwrap()
+    }
+
     fn row(&mut self, left: Vec<NodeId>, right: NodeId) -> NodeId {
+        self.padded_row(left, right, 14.0)
+    }
+
+    fn padded_row(&mut self, left: Vec<NodeId>, right: NodeId, padding: f32) -> NodeId {
         let lab = self.t.new_with_children(style(|x| { x.flex_direction = FlexDirection::Column; x.flex_grow = 1.0; x.gap = Size { width: LengthPercentage::Length(0.0), height: self.pad(2.0) }; }), &left).unwrap();
         let p = |v| self.pad(v);
         self.t.new_with_children(style(|x| {
             x.align_items = Some(AlignItems::Center);
-            x.padding = Rect { left: p(18.0), right: p(18.0), top: p(14.0), bottom: p(14.0) };
+            x.padding = Rect { left: p(18.0), right: p(18.0), top: p(padding), bottom: p(padding) };
             x.gap = Size { width: p(16.0), height: LengthPercentage::Length(0.0) };
         }), &[lab, right]).unwrap()
     }
@@ -489,157 +660,229 @@ impl<'a> B<'a> {
 
 
 impl App {
-    fn render(&mut self) {
-        let (w, h) = (self.pm.width() as f32, self.pm.height() as f32);
+    fn colors(&self) -> Pal {
         let mut p = palette(self.dark);
-        let th = &self.theme;
         for (name, slot) in [("bg", &mut p.bg), ("side", &mut p.side), ("card", &mut p.card), ("border", &mut p.border), ("text", &mut p.text), ("sec", &mut p.sec), ("accent", &mut p.accent), ("on_accent", &mut p.on_accent), ("hover", &mut p.hover), ("off", &mut p.off), ("warn", &mut p.warn)] {
-            if let Some((r, g, b)) = th.color(self.dark, name) {
+            if let Some((r, g, b)) = self.theme.color(self.dark, name) {
                 *slot = c(r, g, b);
             }
         }
-        let (side_w, nav_h, radius, pad_x, gap) = (th.measure("side_width"), th.measure("nav_height"), th.measure("radius"), th.measure("content_pad"), th.measure("gap"));
-        let side_right = th.side_right;
+        p
+    }
+
+    fn render(&mut self) {
+        let (w, h) = (self.pm.width() as f32, self.pm.height() as f32);
+        let p = self.colors();
+        let th = &self.theme;
+        let mut detail_hits = Vec::new();
+        let mut tip = None;
         let s = self.scale;
-        let mut b = B { t: TaffyTree::new(), kinds: HashMap::new(), s, _p: std::marker::PhantomData };
+        let side_w = if self.navigation_collapsed { COLLAPSED_NAV } else { th.measure("side_width").min((w / s - 500.0).max(140.0)) };
+        let nav_h = th.measure("nav_height");
+        let radius = th.measure("radius");
+        let pad_x = th.measure("content_pad").min(if self.nav == MONITOR { 18.0 } else { 80.0 }).min(((w / s - side_w - 440.0) / 2.0).max(12.0));
+        let gap = th.measure("gap");
+        let side_right = th.side_right;
+        let mut b = B { t: TaffyTree::new(), kinds: HashMap::new(), s };
         let pd = |v: f32| LengthPercentage::Length(v * s);
 
-        let mut nav_names = vec![tr("set.nav.general"), tr("set.nav.hotkey"), tr("set.nav.about"), tr("set.nav.ext")];
+        let mut nav_names = vec![tr("set.nav.general"), tr("set.nav.monitor"), tr("set.nav.about"), tr("set.nav.ext"), tr("set.nav.capture")];
         nav_names.extend(self.pages.iter().map(|pg| pg.title.clone()));
-        let mut nav_items = vec![b.text(15.0, true, false, "Oxelis")];
-        for (i, n) in nav_names.iter().enumerate() {
-            nav_items.push(b.leaf(None, nav_h, Kind::Nav(i), n));
+        let toggle = tr(if self.navigation_collapsed { "set.nav.expand" } else { "set.nav.collapse" });
+        let mut nav_items = vec![b.leaf(None, 40.0, Kind::NavToggle, &toggle)];
+        for i in [MONITOR, GENERAL, CAPTURE, PLUGINS].into_iter().chain(BUILTINS..nav_names.len()) {
+            nav_items.push(b.leaf(None, nav_h, Kind::Nav(i), &nav_names[i]));
         }
+        nav_items.push(b.t.new_leaf(style(|x| x.flex_grow = 1.0)).unwrap());
+        nav_items.push(b.leaf(None, nav_h, Kind::Nav(ABOUT), &nav_names[ABOUT]));
         let side = b.t.new_with_children(style(|x| {
             x.flex_direction = FlexDirection::Column;
-            x.size = Size { width: Dimension::Length(side_w * s), height: Dimension::Auto };
-            x.padding = Rect { left: pd(12.0), right: pd(12.0), top: pd(20.0), bottom: pd(12.0) };
-            x.gap = Size { width: LengthPercentage::Length(0.0), height: pd(4.0) };
+            x.size = Size { width: Dimension::Length(side_w * s), height: Dimension::Length(h) };
+            x.padding = Rect { left: pd(12.0), right: pd(12.0), top: pd(12.0), bottom: pd(14.0) };
+            x.gap = Size { width: pd(0.0), height: pd(4.0) };
             x.flex_shrink = 0.0;
         }), &nav_items).unwrap();
         b.kinds.insert(side, (Kind::Side, String::new()));
 
-        let mut col = vec![b.text(26.0, true, false, &nav_names[self.nav])];
+        let title = if self.nav == MONITOR { tr("set.monitor.title") } else { nav_names[self.nav].clone() };
+        let mut col = vec![b.text(18.0, true, false, &title)];
         match self.nav {
-            0 => {
-                col.push(b.text(13.0, true, true, &tr("set.head.startup")));
-                let t1 = b.text(14.0, false, false, &tr("set.autostart"));
-                let t2 = b.text(12.0, false, true, &tr("set.autostart.d"));
-                let sw = b.leaf(Some(44.0), 22.0, Kind::Toggle, "");
-                let r = b.row(vec![t1, t2], sw);
-                col.push(b.card(vec![r]));
-                col.push(b.text(13.0, true, true, &tr("set.head.language")));
-                let names = [tr("set.lang.auto"), "简体中文".to_string(), "English".to_string()];
-                let segs: Vec<NodeId> = names.iter().enumerate().map(|(i, n)| b.leaf(Some(96.0), 32.0, Kind::Seg(i), n)).collect();
-                let segrow = b.t.new_with_children(style(|x| x.gap = Size { width: pd(4.0), height: LengthPercentage::Length(0.0) }), &segs).unwrap();
-                let t1 = b.text(14.0, false, false, &tr("set.lang"));
-                let t2 = b.text(12.0, false, true, &tr("set.lang.d"));
-                let r = b.row(vec![t1, t2], segrow);
-                col.push(b.card(vec![r]));
-                col.push(b.text(13.0, true, true, &tr("set.head.ocr")));
-                let names: Vec<String> = self.ocr_tags.iter().map(|t| match t.as_str() {
-                    "auto" => tr("set.ocr.auto"),
-                    "profile" => tr("set.ocr.profile"),
-                    t => ocr_name(t),
-                }).collect();
-                let segs: Vec<NodeId> = names.iter().enumerate().map(|(i, n)| b.leaf(Some(92.0), 32.0, Kind::Ocr(i), n)).collect();
-                let segrow = b.t.new_with_children(style(|x| {
-                    x.flex_wrap = FlexWrap::Wrap;
-                    x.gap = Size { width: pd(6.0), height: pd(6.0) };
-                }), &segs).unwrap();
-                let t1 = b.text(14.0, false, false, &tr("set.ocr"));
-                let t2 = b.text(12.0, false, true, &tr("set.ocr.d"));
-                let inner = b.t.new_with_children(style(|x| {
+            MONITOR => {
+                let (overview, rows) = self.monitor.summary();
+                let (events, usage, processes) = (self.monitor.events_summary(), self.monitor.usage_summary(), self.monitor.process_summary());
+                let available = w / s - side_w - 2.0 * pad_x;
+                let stacked = available < 740.0 + gap;
+                let left_w = available - if stacked || !self.show_rail { 0.0 } else { 248.0 + gap };
+                let header = col[0];
+                b.t.set_style(header, style(|x| x.flex_grow = 1.0)).unwrap();
+                let toggle = b.leaf(Some(78.0), 29.0, Kind::RailToggle, &tr("set.monitor.rail"));
+                col[0] = b.t.new_with_children(style(|x| x.justify_content = Some(JustifyContent::SpaceBetween)), &[header, toggle]).unwrap();
+                let vertical = left_w < 460.0 + gap;
+                let width = if vertical { left_w } else { (left_w - gap) / 2.0 };
+                let memory = b.leaf(Some(width), 214.0, Kind::Chart, &overview);
+                let memory = b.card(vec![memory]);
+                let cpu = b.leaf(Some(width), 214.0, Kind::CpuChart, &self.monitor.cpu_summary());
+                let cpu = b.card(vec![cpu]);
+                let chart = b.t.new_with_children(style(|x| {
+                    x.flex_direction = if vertical { FlexDirection::Column } else { FlexDirection::Row };
+                    x.gap = Size { width: pd(gap), height: pd(gap) };
+                }), &[memory, cpu]).unwrap();
+                let details = b.text(13.0, true, false, &tr("set.monitor.details"));
+                let table = b.leaf(None, 236.0, Kind::Processes, &rows);
+                let table = b.card(vec![table]);
+                let left = b.t.new_with_children(style(|x| {
                     x.flex_direction = FlexDirection::Column;
-                    x.padding = Rect { left: pd(18.0), right: pd(18.0), top: pd(14.0), bottom: pd(16.0) };
-                    x.gap = Size { width: LengthPercentage::Length(0.0), height: pd(8.0) };
-                }), &[t1, t2, segrow]).unwrap();
-                col.push(b.card(vec![inner]));
+                    x.gap = Size { width: LengthPercentage::Length(0.0), height: LengthPercentage::Length(gap * s) };
+                    x.min_size.width = Dimension::Length(0.0);
+                    x.flex_grow = if stacked { 0.0 } else { 1.0 };
+                }), &[chart, details, table]).unwrap();
+                let events = b.leaf(None, monitor::EVENTS_H, Kind::Events, &events);
+                let usage = b.leaf(None, monitor::USAGE_H, Kind::Usage, &usage);
+                let processes = b.leaf(None, monitor::PROCESS_H, Kind::ProcessSummary, &processes);
+                let rail = b.t.new_with_children(style(|x| {
+                    x.flex_direction = FlexDirection::Column;
+                    x.gap = Size { width: LengthPercentage::Length(0.0), height: LengthPercentage::Length(gap * s) };
+                    x.size.width = if stacked { Dimension::Percent(1.0) } else { Dimension::Length(248.0 * s) };
+                    x.flex_shrink = 0.0;
+                }), &[usage, processes, events]).unwrap();
+                let columns = [left, rail];
+                let body = b.t.new_with_children(style(|x| {
+                    x.flex_direction = if stacked { FlexDirection::Column } else { FlexDirection::Row };
+                    x.align_items = Some(if stacked { AlignItems::Stretch } else { AlignItems::Start });
+                    x.gap = Size { width: LengthPercentage::Length(gap * s), height: LengthPercentage::Length(gap * s) };
+                    x.size.width = Dimension::Percent(1.0);
+                }), &columns[..if self.show_rail { 2 } else { 1 }]).unwrap();
+                col.push(body);
+                col.push(b.leaf(None, 32.0, Kind::MonitorFooter, &self.monitor.footer()));
             }
-            1 => {
-                col.push(b.text(13.0, true, true, &tr("set.head.hotkey")));
-                let t1 = b.text(14.0, false, false, &tr("set.hotkey"));
-                let t2 = b.text(12.0, false, true, &tr("set.hotkey.d"));
-                let label = if self.recording { tr("set.hotkey.press") } else { show_hotkey(&self.hotkey) };
-                let chip = b.leaf(Some(150.0), 30.0, Kind::Chip, &label);
-                let r = b.row(vec![t1, t2], chip);
-                col.push(b.card(vec![r]));
+            CAPTURE => self.capture_page(&mut b, &mut col),
+            GENERAL => {
+                let title = b.text(13.5, true, false, &tr("set.autostart"));
+                let desc = b.text(12.0, false, true, &tr("set.autostart.d"));
+                let toggle = b.leaf(Some(38.0), 20.0, Kind::Toggle, "");
+                let startup = b.row(vec![title, desc], toggle);
+                let title = b.text(13.5, true, false, &tr("set.head.hotkey"));
+                let mut left = vec![title];
                 if let Some((msg, warn)) = &self.status {
-                    col.push(b.text(12.0, false, !*warn, msg));
-                    if *warn {
-                        if let Some((Kind::Text { tone, .. }, _)) = b.kinds.get_mut(col.last().unwrap()) {
-                            *tone = 2;
-                        }
-                    }
+                    left.push(b.message(msg, *warn));
+                } else {
+                    left.push(b.text(12.0, false, true, &tr("set.hotkey.d")));
                 }
+                let label = if self.recording { tr("set.hotkey.press") } else { show_hotkey(&self.hotkey) };
+                let key_width = (self.fonts.width(&label, 12.5 * s, false) / s + 24.0).clamp(152.0, 228.0);
+                let chip = b.leaf(Some(key_width), 30.0, Kind::Chip, &label);
+                let hotkey = b.row(left, chip);
+                let title = b.text(13.5, true, false, &tr("set.capture.f1"));
+                let hint = if self.capture_f1 && self.active_triggers.is_some_and(|(ok, _)| !ok) {
+                    b.message(&tr("set.capture.busy"), true)
+                } else {
+                    b.text(12.0, false, true, &tr("set.capture.f1.d"))
+                };
+                let toggle = b.leaf(Some(38.0), 20.0, Kind::CaptureF1, "");
+                let f1 = b.row(vec![title, hint], toggle);
+                let title = b.text(13.5, true, false, &tr("set.capture.mouse"));
+                let names = [tr("set.capture.off"), tr("set.capture.back"), tr("set.capture.forward")];
+                let choices = names.iter().enumerate().map(|(i, name)| b.leaf(Some(100.0), 30.0, Kind::CaptureMouse(i), name)).collect();
+                let choices = b.choices(choices);
+                let hint = if self.active_triggers.is_some_and(|(_, side)| side != self.capture_mouse) {
+                    b.message(&tr("set.capture.busy"), true)
+                } else {
+                    b.text(12.0, false, true, &tr("set.capture.mouse.d"))
+                };
+                let mouse = b.stacked(vec![title, choices, hint]);
+                col.push(b.card(vec![startup, hotkey, f1, mouse]));
+
+                let title = b.text(13.5, true, false, &tr("set.appearance"));
+                let names = [tr("set.appearance.auto"), tr("set.appearance.light"), tr("set.appearance.dark")];
+                let choices = names.iter().enumerate().map(|(i, name)| b.leaf(Some(100.0), 30.0, Kind::Appearance(i), name)).collect();
+                let choices = b.choices(choices);
+                let hint = b.text(12.0, false, true, &tr("set.appearance.d"));
+                let appearance = b.stacked(vec![title, choices, hint]);
+
+                let lang = b.text(13.5, true, false, &tr("set.lang"));
+                let names = [tr("set.lang.auto"), "简体中文".to_string(), "English".to_string()];
+                let choices = names.iter().enumerate().map(|(i, name)| b.leaf(Some(100.0), 30.0, Kind::Seg(i), name)).collect();
+                let choices = b.choices(choices);
+                let hint = b.text(12.0, false, true, &tr("set.lang.d"));
+                let language = b.stacked(vec![lang, choices, hint]);
+
+                let title = b.text(13.5, true, false, &tr("set.ocr"));
+                let choices = self.ocr_tags.iter().enumerate().map(|(i, tag)| {
+                    let name = match tag.as_str() {
+                        "auto" => tr("set.ocr.auto"),
+                        "profile" => tr("set.ocr.profile"),
+                        t => ocr_name(t),
+                    };
+                    b.leaf(Some(100.0), 30.0, Kind::Ocr(i), &name)
+                }).collect();
+                let choices = b.choices(choices);
+                let hint = b.text(12.0, false, true, &tr("set.ocr.d"));
+                let ocr = b.stacked(vec![title, choices, hint]);
+                col.push(b.card(vec![appearance, language, ocr]));
             }
-            3 => {
-                let t1 = b.text(14.0, false, false, &tr("set.ext"));
-                let t2 = b.text(12.0, false, true, &tr("set.ext.d"));
-                let sw = b.leaf(Some(44.0), 22.0, Kind::ExtToggle, "");
-                let r = b.row(vec![t1, t2], sw);
-                col.push(b.card(vec![r]));
+            PLUGINS => {
+                let title = b.text(13.5, true, false, &tr("set.ext"));
+                let desc = b.text(12.0, false, true, &tr("set.ext.d"));
+                let toggle = b.leaf(Some(38.0), 20.0, Kind::ExtToggle, "");
+                let mut rows = vec![b.row(vec![title, desc], toggle)];
                 if self.extensions {
-                    col.push(b.text(13.0, true, true, &tr("set.ext.install")));
-                    let t1 = b.text(12.0, false, true, &tr("set.ext.install.d"));
-                    let btn = b.leaf(Some(120.0), 32.0, Kind::MInstall, &tr("set.ext.pick"));
-                    let r = b.row(vec![t1], btn);
-                    col.push(b.card(vec![r]));
-                    let t1 = b.text(12.0, false, true, &tr("set.ext.browse.d"));
-                    let btn = b.leaf(Some(120.0), 32.0, Kind::MBrowse, &tr("set.ext.browse"));
-                    let r = b.row(vec![t1], btn);
-                    col.push(b.card(vec![r]));
-                    if let Some((msg, warn)) = &self.ext_status {
-                        col.push(b.text(12.0, false, !*warn, msg));
-                        if *warn {
-                            if let Some((Kind::Text { tone, .. }, _)) = b.kinds.get_mut(col.last().unwrap()) {
-                                *tone = 2;
-                            }
-                        }
-                    }
+                    let title = b.text(13.5, true, false, &tr("set.ext.install"));
+                    let desc = b.text(12.0, false, true, &tr("set.ext.install.d"));
+                    let pick = b.leaf(Some(112.0), 30.0, Kind::MInstall, &tr("set.ext.pick"));
+                    let browse = b.leaf(Some(112.0), 30.0, Kind::MBrowse, &tr("set.ext.browse"));
+                    let buttons = b.choices(vec![pick, browse]);
+                    let install = b.stacked(vec![title, desc, buttons]);
+                    rows.push(install);
+                }
+                col.push(b.card(rows));
+                if let Some((msg, warn)) = &self.ext_status {
+                    col.push(b.message(msg, *warn));
+                }
+                if self.extensions {
                     let tabs: Vec<NodeId> = ["set.tab.installed", "set.tab.community"].iter().enumerate().map(|(i, k)| b.leaf(Some(100.0), 32.0, Kind::Tab(i), &tr(k))).collect();
-                    col.push(b.t.new_with_children(style(|x| x.gap = Size { width: pd(8.0), height: LengthPercentage::Length(0.0) }), &tabs).unwrap());
-                    let mut any = false;
+                    col.push(b.choices(tabs));
+                    let mut rows = Vec::new();
                     for (i, e) in self.installed.iter().enumerate().filter(|(_, e)| self.tab == 0 || e.community) {
-                        any = true;
-                        let (mut title, sub) = (e.title.clone(), if e.about.is_empty() { e.folder.clone() } else { e.about.clone() });
+                        let mut title = e.title.clone();
+                        let sub = if e.about.is_empty() { &e.folder } else { &e.about };
                         if !e.meta.is_empty() {
                             title = format!("{title}   {}", e.meta);
                         }
-                        let (t1, t2) = (b.text(14.0, false, false, &title), b.text(12.0, false, true, &sub));
-                        let sw = b.leaf(Some(44.0), 22.0, Kind::MToggle(i), &e.title);
+                        let (t1, t2) = (b.text(13.5, true, false, &title), b.text(12.0, false, true, sub));
+                        let sw = b.leaf(Some(38.0), 20.0, Kind::MToggle(i), &e.title);
                         let rm = b.leaf(Some(96.0), 30.0, Kind::MRemove(i), &tr(if self.confirm == Some(i) { "set.ext.sure" } else { "set.ext.remove" }));
                         let kids = if e.managed { vec![b.leaf(Some(80.0), 30.0, Kind::MOpen(i), &tr("set.ext.settings")), sw, rm] } else { vec![sw, rm] };
                         let right = b.t.new_with_children(style(|x| {
                             x.align_items = Some(AlignItems::Center);
                             x.gap = Size { width: pd(12.0), height: LengthPercentage::Length(0.0) };
                         }), &kids).unwrap();
-                        let r = b.row(vec![t1, t2], right);
-                        col.push(b.card(vec![r]));
+                        rows.push(b.row(vec![t1, t2], right));
                     }
-                    if !any {
-                        col.push(b.text(14.0, false, true, &tr("set.ext.none")));
+                    if rows.is_empty() {
+                        col.push(b.text(13.0, false, true, &tr("set.ext.none")));
+                    } else {
+                        col.push(b.card(rows));
                     }
                 }
             }
-            n if n >= 4 && self.pages.get(n - 4).is_some() => {
+            n if n >= BUILTINS => {
                 use crate::pages::Item;
-                let page = &self.pages[n - 4];
+                let page = &self.pages[n - BUILTINS];
                 for (ii, item) in page.items.iter().enumerate() {
                     match item {
                         Item::Head(h) => col.push(b.text(13.0, true, true, h)),
                         Item::Text(t) => col.push(b.text(14.0, false, false, t)),
                         Item::Toggle { label, desc, .. } => {
                             let (t1, t2) = (b.text(14.0, false, false, label), b.text(12.0, false, true, desc));
-                            let sw = b.leaf(Some(44.0), 22.0, Kind::PToggle(ii), label);
+                            let sw = b.leaf(Some(38.0), 20.0, Kind::PToggle(ii), label);
                             let r = b.row(vec![t1, t2], sw);
                             col.push(b.card(vec![r]));
                         }
                         Item::Choice { label, desc, options, .. } => {
                             let segs: Vec<NodeId> = options.iter().enumerate().map(|(oi, o)| b.leaf(Some(80.0), 32.0, Kind::PChoice(ii, oi), o)).collect();
-                            let segrow = b.t.new_with_children(style(|x| x.gap = Size { width: pd(4.0), height: LengthPercentage::Length(0.0) }), &segs).unwrap();
+                            let segrow = b.choices(segs);
                             let (t1, t2) = (b.text(14.0, false, false, label), b.text(12.0, false, true, desc));
-                            let r = b.row(vec![t1, t2], segrow);
+                            let r = b.stacked(vec![t1, t2, segrow]);
                             col.push(b.card(vec![r]));
                         }
                         Item::Button { label, desc, .. } => {
@@ -652,22 +895,27 @@ impl App {
                 }
             }
             _ => {
-                col.push(b.text(14.0, false, false, &tr("set.about.d")));
-                col.push(b.text(12.0, false, true, &oxelis_i18n::tf("set.about.ver", &[&env!("CARGO_PKG_VERSION")])));
+                let name = b.text(17.0, true, false, "Oxelis");
+                let subtitle = b.text(13.0, false, true, &tr("set.about.d"));
+                let version = b.text(12.0, false, true, &oxelis_i18n::tf("set.about.ver", &[&env!("CARGO_PKG_VERSION")]));
+                let product = b.stacked(vec![name, subtitle, version]);
+                col.push(b.card(vec![product]));
                 col.push(b.text(12.0, false, true, &tr("set.about.local")));
             }
         }
 
+        let col_head = col[0];
         let content = b.t.new_with_children(style(|x| {
             x.flex_direction = FlexDirection::Column;
-            x.flex_grow = 1.0;
+            x.size.width = Dimension::Length(w - side_w * s);
+            x.min_size.width = Dimension::Length(0.0);
             x.align_self = Some(AlignSelf::Start); // as tall as the page, which then scrolls
-            x.padding = Rect { left: pd(pad_x), right: pd(pad_x), top: pd(24.0), bottom: pd(24.0) };
+            x.padding = Rect { left: pd(pad_x), right: pd(pad_x), top: pd(14.0), bottom: pd(if self.nav == MONITOR { 0.0 } else { 20.0 }) };
             x.gap = Size { width: LengthPercentage::Length(0.0), height: pd(gap) };
         }), &col).unwrap();
         let root = b.t.new_with_children(style(|x| x.size = Size { width: Dimension::Length(w), height: Dimension::Length(h) }), &(if side_right { [content, side] } else { [side, content] })).unwrap();
         b.t.compute_layout(root, Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) }).unwrap();
-        let page_h = b.t.layout(content).unwrap().size.height;
+        let page_h = b.t.layout(content).unwrap().size.height.max(h);
         let (t, kinds) = (b.t, b.kinds);
         if self.scroll_nav != self.nav {
             self.scroll_nav = self.nav;
@@ -684,15 +932,63 @@ impl App {
         while let Some((n, ox, oy)) = stack.pop() {
             let l = t.layout(n).unwrap();
             let (x, y) = (ox + l.location.x, oy + l.location.y - if n == content { self.scroll } else { 0.0 });
+            let y = if matches!(kinds.get(&n), Some((Kind::MonitorFooter, _))) {
+                page_h - l.size.height - self.scroll
+            } else { y };
             order.push((n, x, y, l.size.width, l.size.height));
             for ch in t.children(n).unwrap().into_iter().rev() {
                 stack.push((ch, x, y));
             }
         }
+        if self.nav == MONITOR {
+            let header = t.layout(col_head).unwrap();
+            let top = header.location.y + header.size.height + gap * s / 3.0 - self.scroll;
+            let bottom = page_h - 32.0 * s - self.scroll;
+            let start = t.layout(content).unwrap().location.x;
+            let width = w - side_w * s;
+            if self.dark {
+                let dot = tint(p.bg, p.text, 0.06);
+                let cross = tint(p.bg, p.text, 0.10);
+                let mut path = PathBuilder::new();
+                for j in 0..((bottom - top) / (20.0 * s)).ceil() as usize {
+                    let y = (top + (7.0 + 20.0 * j as f32) * s).round();
+                    if y < 0.0 || y >= bottom.min(h) { continue; }
+                    for i in 0..(width / (20.0 * s)) as usize {
+                        let x = (start + (9.0 + 20.0 * i as f32) * s).round();
+                        if i % 4 == 0 && j % 4 == 0 {
+                            hline(&mut self.pm, x - 2.0 * s, y, 5.0 * s, 1.0, cross);
+                            hline(&mut self.pm, x, y - 2.0 * s, 1.0, 5.0 * s, cross);
+                        } else if let Some(rect) = SRect::from_xywh(x, y, s, s) {
+                            path.push_rect(rect);
+                        }
+                    }
+                }
+                if let Some(path) = path.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color(dot);
+                    self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            hline(&mut self.pm, start, top.round(), width, 1.0, p.border);
+            for &(node, x, y, ww, _) in &order {
+                match kinds.get(&node).map(|entry| entry.0) {
+                    Some(Kind::Usage) if x > start + (pad_x + 1.0) * s => {
+                        hline(&mut self.pm, x - gap * s / 2.0, top, 1.0, bottom - top, p.border);
+                    }
+                    Some(Kind::ProcessSummary | Kind::Events) => {
+                        hline(&mut self.pm, x + 14.0 * s, y - gap * s / 2.0, ww - 28.0 * s, 1.0, p.border);
+                    }
+                    _ => {}
+                }
+            }
+        }
         // backgrounds first
         for &(n, x, y, ww, hh) in &order {
             match kinds.get(&n).map(|k| k.0) {
-                Some(Kind::Side) => hline(&mut self.pm, x, y, ww, hh, p.side),
+                Some(Kind::Side) => {
+                    hline(&mut self.pm, x, y, ww, hh, p.side);
+                    hline(&mut self.pm, if side_right { x } else { x + ww - 1.0 }, y, 1.0, hh, p.border);
+                }
                 Some(Kind::Card) => {
                     rrect(&mut self.pm, x, y, ww, hh, radius * s, p.border);
                     rrect(&mut self.pm, x + s, y + s, ww - 2.0 * s, hh - 2.0 * s, (radius - 1.0).max(0.0) * s, p.card);
@@ -704,21 +1000,92 @@ impl App {
                 _ => {}
             }
         }
+        // Draw and publish the same controls, in reading order, with the same selection state.
+        let mut items = Vec::new();
         for &(n, x, y, ww, hh) in &order {
             let Some((k, label)) = kinds.get(&n).cloned() else { continue };
             let hov = self.hover == Some(k);
-            match k {
+            let (role, on) = match k {
+                Kind::NavToggle => {
+                    if hov {
+                        rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, p.hover);
+                        let side = if side_right { TipSide::Left } else { TipSide::Right };
+                        let edge = if side_right { x - 12.0 * s } else { x + ww + 12.0 * s };
+                        tip = Some(Tip { anchor: (edge, y + hh / 2.0), lines: vec![format!("{label}  Ctrl+B")], side });
+                    }
+                    let size = 23.0 * s;
+                    let logo_x = if self.navigation_collapsed { x + (ww - size) / 2.0 } else { x + 5.0 * s };
+                    brand(&mut self.pm, logo_x, y + (hh - size) / 2.0, size);
+                    if !self.navigation_collapsed {
+                        self.fonts.draw("Oxelis", x + 35.0 * s, y + 9.0 * s, 17.0 * s, true, p.text);
+                        let arrow = if side_right { "\u{e76c}" } else { "\u{e76b}" };
+                        self.fonts.draw(arrow, x + ww - 19.0 * s, y + 12.0 * s, 12.0 * s, false, p.sec);
+                    }
+                    (acc::Role::Button, false)
+                }
+                Kind::RailToggle => {
+                    let bg = if hov { p.hover } else { tint(p.bg, p.accent, 0.14) };
+                    if hov || self.show_rail { rrect(&mut self.pm, x, y, ww, hh, 5.0 * s, bg); }
+                    let ink = if self.show_rail { p.accent } else { p.sec };
+                    self.fonts.draw("\u{e8a1}", x + 7.0 * s, y + 5.0 * s, 15.0 * s, false, ink);
+                    self.fonts.draw(&label, x + 28.0 * s, y + 6.0 * s, 12.5 * s, false, ink);
+                    (acc::Role::Toggle, self.show_rail)
+                }
+                Kind::MonitorFooter => {
+                    hline(&mut self.pm, x - pad_x * s, y, ww + 2.0 * pad_x * s, 1.0, p.border);
+                    self.fonts.draw(&label, x, y + 7.0 * s, 12.0 * s, false, p.sec);
+                    let version = concat!("Oxelis  ", env!("CARGO_PKG_VERSION"));
+                    let end = x + ww - self.fonts.width(version, 12.0 * s, false);
+                    if end > x + self.fonts.width(&label, 12.0 * s, false) + 12.0 * s {
+                        self.fonts.draw(version, end, y + 7.0 * s, 12.0 * s, false, p.sec);
+                    }
+                    (acc::Role::Text, false)
+                }
+                Kind::Chart | Kind::CpuChart | Kind::Processes => {
+                    if let Some(t) = self.monitor.draw(&mut self.pm, &mut self.fonts, &p, k, (x, y, ww, hh), s, self.pointer, &mut detail_hits) {
+                        tip = Some(t);
+                    }
+                    self.texts.push((x, y, ww, hh, label.clone()));
+                    (acc::Role::Text, false)
+                }
+                Kind::Events | Kind::Usage | Kind::ProcessSummary => {
+                    self.monitor.draw_rail(&mut self.pm, &mut self.fonts, &p, k, (x, y, ww, hh), s);
+                    self.texts.push((x, y, ww, hh, label.clone()));
+                    (acc::Role::Text, false)
+                }
                 Kind::Nav(i) => {
                     let sel = self.nav == i;
+                    let brand = if self.dark && th.color(true, "accent").is_none() { c(54, 102, 250) } else { p.accent };
+                    let accent = tint(p.side, brand, if self.dark { 0.16 } else { 0.10 });
                     if sel || hov {
-                        rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, p.hover);
+                        rrect(&mut self.pm, x, y, ww, hh, 7.0 * s, if sel { accent } else { p.hover });
                     }
                     if sel {
-                        rrect(&mut self.pm, x, y + hh * 0.28, 3.0 * s, hh * 0.44, 1.5 * s, p.accent);
+                        rrect(&mut self.pm, x, y + hh / 2.0 - 8.0 * s, 3.0 * s, 16.0 * s, s, brand);
                     }
-                    let px = 14.0 * s;
-                    self.fonts.draw(&label, x + 16.0 * s, y + (hh - px * 1.3) / 2.0, px, sel, p.text);
-                    self.hits.push((x, y, ww, hh, k));
+                    let icon = match i {
+                        MONITOR => "\u{e9d9}",
+                        GENERAL => "\u{e713}",
+                        CAPTURE => "\u{e722}",
+                        PLUGINS => "\u{e74c}",
+                        ABOUT => "\u{e946}",
+                        _ => "\u{e8a5}",
+                    };
+                    let fg = if sel { p.accent } else { p.text };
+                    let px = 13.5 * s;
+                    if self.navigation_collapsed {
+                        self.fonts.draw(icon, x + (ww - 16.0 * s) / 2.0, y + hh / 2.0 - 10.0 * s, 16.0 * s, false, if sel { fg } else { p.sec });
+                        if hov && !sel {
+                            let side = if side_right { TipSide::Left } else { TipSide::Right };
+                            let edge = if side_right { x - 12.0 * s } else { x + ww + 12.0 * s };
+                            tip = Some(Tip { anchor: (edge, y + hh / 2.0), lines: vec![label.clone()], side });
+                        }
+                    } else {
+                        let name = self.fonts.fit(&label, px, sel, ww - 48.0 * s);
+                        self.fonts.draw(icon, x + 12.0 * s, y + hh / 2.0 - 10.0 * s, 16.0 * s, false, if sel { fg } else { p.sec });
+                        self.fonts.draw(&name, x + 40.0 * s, y + (hh - px * 1.3) / 2.0, px, sel, fg);
+                    }
+                    (acc::Role::Nav, sel)
                 }
                 Kind::Text { size, bold, tone } => {
                     let px = size * s;
@@ -727,93 +1094,160 @@ impl App {
                         1 => p.sec,
                         _ => p.text,
                     };
-                    let tw = self.fonts.width(&label, px, bold);
+                    let visible = self.fonts.fit(&label, px, bold, ww);
+                    let tw = self.fonts.width(&visible, px, bold);
                     if self.all || self.sel.as_deref() == Some(label.as_str()) {
                         rrect(&mut self.pm, x - 3.0 * s, y, tw + 6.0 * s, hh, 3.0 * s, p.border);
                     }
-                    self.fonts.draw(&label, x, y + (hh - px * 1.3) / 2.0, px, bold, col);
-                    self.texts.push((x, y, tw, hh, label));
+                    self.fonts.draw(&visible, x, y + (hh - px * 1.3) / 2.0, px, bold, col);
+                    self.texts.push((x, y, tw, hh, label.clone()));
+                    if label.is_empty() {
+                        continue;
+                    }
+                    (acc::Role::Text, false)
                 }
-                Kind::Toggle | Kind::ExtToggle | Kind::PToggle(_) | Kind::MToggle(_) => {
+                Kind::Tool(id) => {
+                    let on = self.prefs.layout.iter().any(|&entry| entry == (id, true));
+                    let source = self.tool_drag.as_ref().is_some_and(|d| d.id == id);
+                    capture_page::tile(&mut self.pm, &p, (x, y, ww, hh), s, id, on, hov, source);
+                    if let Some(drag) = self.tool_drag.as_ref().filter(|d| hov && !source && d.moved) {
+                        let from = drag.id;
+                        let position = |id| self.prefs.layout.iter().position(|v| v.0 == id);
+                        let edge = if position(from) < position(id) { x + ww + s } else { x - 3.0*s };
+                        hline(&mut self.pm, edge, y, 2.0*s, hh, p.accent);
+                    }
+                    (acc::Role::Toggle, on)
+                }
+                Kind::Toggle | Kind::CaptureFlag(_) | Kind::CaptureF1 | Kind::ExtToggle | Kind::PToggle(_) | Kind::MToggle(_) => {
                     let on = match k {
                         Kind::MToggle(i) => self.installed.get(i).is_some_and(|e| e.enabled),
+                        Kind::CaptureFlag(flag) => self.prefs.on(flag),
+                        Kind::CaptureF1 => self.capture_f1,
                         Kind::ExtToggle => self.extensions,
                         Kind::PToggle(ii) => self.page_value(ii) == "on",
                         _ => self.autostart,
                     };
-                    if on {
-                        rrect(&mut self.pm, x, y, ww, hh, hh / 2.0, p.accent);
-                    } else {
-                        rrect(&mut self.pm, x, y, ww, hh, hh / 2.0, p.off);
-                        rrect(&mut self.pm, x + 1.5 * s, y + 1.5 * s, ww - 3.0 * s, hh - 3.0 * s, hh / 2.0, p.card);
-                    }
-                    let r = hh * if hov { 0.30 } else { 0.25 };
+                    let track = if on { p.accent } else { p.off };
+                    rrect(&mut self.pm, x, y, ww, hh, hh / 2.0, track);
+                    let r = hh * if hov { 0.38 } else { 0.34 };
                     let cx = if on { x + ww - hh / 2.0 } else { x + hh / 2.0 };
-                    rrect(&mut self.pm, cx - r, y + hh / 2.0 - r, r * 2.0, r * 2.0, r, if on { p.on_accent } else { p.off });
-                    self.hits.push((x, y, ww, hh, k));
+                    rrect(&mut self.pm, cx - r, y + hh / 2.0 - r, r * 2.0, r * 2.0, r, if on { p.on_accent } else { p.card });
+                    (acc::Role::Toggle, on)
                 }
-                Kind::PButton(_) | Kind::MInstall | Kind::MBrowse | Kind::MOpen(_) | Kind::MRemove(_) => {
+                Kind::ResetToolbar | Kind::ResetTools | Kind::PButton(_) | Kind::MInstall | Kind::MBrowse | Kind::MOpen(_) | Kind::MRemove(_) => {
                     rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, if hov { p.accent } else { p.border });
                     rrect(&mut self.pm, x + s, y + s, ww - 2.0 * s, hh - 2.0 * s, 5.0 * s, if hov { p.accent } else { p.bg });
-                    let px = 13.0 * s;
+                    let px = 12.5 * s;
+                    let label = self.fonts.fit(&label, px, false, ww - 10.0 * s);
                     let tw = self.fonts.width(&label, px, false);
                     self.fonts.draw(&label, x + (ww - tw) / 2.0, y + (hh - px * 1.3) / 2.0, px, false, if hov { p.on_accent } else { p.text });
-                    self.hits.push((x, y, ww, hh, k));
+                    (acc::Role::Button, false)
                 }
-                Kind::Seg(_) | Kind::Tab(_) | Kind::PChoice(..) | Kind::Ocr(_) => {
+                Kind::Guide(_) | Kind::Seg(_) | Kind::Tab(_) | Kind::PChoice(..) | Kind::Ocr(_) | Kind::CaptureMouse(_) | Kind::Appearance(_) => {
                     let sel = match k {
+                        Kind::Guide(i) => self.prefs.guide == i,
                         Kind::Tab(i) => self.tab == i,
                         Kind::Ocr(i) => self.ocr_tags.get(i) == Some(&self.ocr),
                         Kind::PChoice(ii, _) => self.page_value(ii) == label,
                         Kind::Seg(i) => self.lang == i,
+                        Kind::CaptureMouse(i) => self.capture_mouse == i,
+                        Kind::Appearance(i) => self.appearance == i,
                         _ => false,
                     };
-                    rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, if sel { p.accent } else if hov { p.hover } else { p.bg });
-                    let px = 13.0 * s;
+                    let surface = tint(p.card, p.accent, if self.dark { 0.18 } else { 0.09 });
+                    let px = 12.5 * s;
+                    let label = self.fonts.fit(&label, px, sel, ww - 10.0 * s);
                     let tw = self.fonts.width(&label, px, sel);
-                    self.fonts.draw(&label, x + (ww - tw) / 2.0, y + (hh - px * 1.3) / 2.0, px, sel, if sel { p.on_accent } else { p.text });
-                    self.hits.push((x, y, ww, hh, k));
+                    if matches!(k, Kind::Tab(_)) {
+                        if sel {
+                            rrect(&mut self.pm, x + (ww - tw) / 2.0, y + hh - 2.0 * s, tw, 2.0 * s, s, p.accent);
+                        } else if hov {
+                            rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, p.hover);
+                        }
+                    } else {
+                        rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, if sel { p.accent } else if hov { p.off } else { p.border });
+                        rrect(&mut self.pm, x + s, y + s, ww - 2.0 * s, hh - 2.0 * s, 5.0 * s, if sel { surface } else { p.card });
+                    }
+                    self.fonts.draw(&label, x + (ww - tw) / 2.0, y + (hh - px * 1.3) / 2.0, px, sel, if sel { p.accent } else { p.text });
+                    (acc::Role::Seg, sel)
                 }
                 Kind::Chip => {
                     let edge = if self.recording { p.accent } else if hov { p.sec } else { p.border };
                     rrect(&mut self.pm, x, y, ww, hh, 6.0 * s, edge);
                     rrect(&mut self.pm, x + s, y + s, ww - 2.0 * s, hh - 2.0 * s, 5.0 * s, p.bg);
-                    let px = 12.0 * s;
+                    let px = 12.5 * s;
+                    let label = self.fonts.fit(&label, px, false, ww - 10.0 * s);
                     let tw = self.fonts.width(&label, px, false);
                     self.fonts.draw(&label, x + (ww - tw) / 2.0, y + (hh - px * 1.3) / 2.0, px, false, p.text);
-                    self.hits.push((x, y, ww, hh, k));
+                    (acc::Role::Button, false)
                 }
-                _ => {}
+                Kind::Side | Kind::Card => continue,
+            };
+            if role != acc::Role::Text {
+                self.hits.push((x, y, ww, hh, k));
             }
+            let name = match k {
+                Kind::Chip => oxelis_i18n::tf("set.hotkey.name", &[&label]),
+                Kind::Toggle => tr("set.autostart"),
+                Kind::CaptureF1 => tr("set.capture.f1"),
+                Kind::CaptureMouse(_) => format!("{} · {label}", tr("set.capture.mouse")),
+                Kind::ExtToggle => tr("set.ext"),
+                Kind::Ocr(_) => format!("{} · {label}", tr("set.ocr")),
+                Kind::MOpen(i) | Kind::MRemove(i) => format!("{label} · {}", self.installed[i].title),
+                _ => label,
+            };
+            items.push(acc::Item { kind: k, role, name, rect: (x, y, ww, hh), on, focus: false });
         }
+        self.details = detail_hits;
+        self.detail = self.pointer.and_then(|pointer| detail_at(&self.details, pointer));
+        self.tip = tip;
         if self.max_scroll > 0.0 {
             let ph = page_h.max(1.0);
-            rrect(&mut self.pm, w - 6.0 * s, h * self.scroll / ph, 4.0 * s, h * h / ph, 2.0 * s, p.border);
-        }
-        // the accessibility list, in reading order
-        let mut items = vec![];
-        for &(n, x, y, ww, hh) in &order {
-            let Some((k, label)) = kinds.get(&n).cloned() else { continue };
-            let mk = |role, name: String, idx, on| acc::Item { role, name, rect: (x, y, ww, hh), on, focus: false, idx };
-            match k {
-                Kind::Text { .. } if !label.is_empty() => items.push(mk(acc::Role::Text, label, 0, false)),
-                Kind::Chip => items.push(mk(acc::Role::Button, oxelis_i18n::tf("set.hotkey.name", &[&label]), 0, false)),
-                Kind::Nav(i) => items.push(mk(acc::Role::Nav, label, i, self.nav == i)),
-                Kind::Toggle => items.push(mk(acc::Role::Toggle, tr("set.autostart"), 0, self.autostart)),
-                Kind::MToggle(i) => items.push(mk(acc::Role::Toggle, label, 0, self.installed.get(i).is_some_and(|e| e.enabled))),
-                Kind::MInstall | Kind::MBrowse | Kind::MOpen(_) | Kind::MRemove(_) => items.push(mk(acc::Role::Button, label, 0, false)),
-                Kind::ExtToggle => items.push(mk(acc::Role::Toggle, tr("set.ext"), 0, self.extensions)),
-                Kind::PToggle(ii) => items.push(mk(acc::Role::Toggle, label, 0, self.page_value(ii) == "on")),
-                Kind::PButton(_) => items.push(mk(acc::Role::Button, label, 0, false)),
-                Kind::Tab(i) => items.push(mk(acc::Role::Seg, label.clone(), i, self.tab == i)),
-                Kind::PChoice(ii, oi) => items.push(mk(acc::Role::Seg, label.clone(), oi, self.page_value(ii) == label)),
-                Kind::Seg(i) => items.push(mk(acc::Role::Seg, label, i, self.lang == i)),
-                _ => {}
-            }
+            let edge = if side_right { w - side_w * s } else { w };
+            rrect(&mut self.pm, edge - 6.0 * s, h * self.scroll / ph, 4.0 * s, h * h / ph, 2.0 * s, p.border);
         }
         if let Ok(mut st) = self.acc.lock() {
-            st.items = items;
+            st.publish(self.nav, items);
         }
+    }
+
+    /// Draws hover details after the page text, so the text of the page underneath does not
+    /// show through the box. The caller flushes the queued text again afterwards.
+    fn draw_tip(&mut self) -> bool {
+        let Some(tip) = self.tip.take() else { return false };
+        let s = self.scale;
+        let p = self.colors();
+        let px = 12.0 * s;
+        let pad_x = 10.0 * s;
+        let pad_y = 8.0 * s;
+        let line_h = px * 1.5;
+        let max_text = (self.pm.width() as f32 - 32.0 * s).max(1.0);
+        let lines: Vec<String> = tip.lines.iter().map(|line| self.fonts.fit(line, px, false, max_text)).collect();
+        let width = lines.iter().map(|line| self.fonts.width(line, px, false)).fold(0.0, f32::max) + 2.0 * pad_x;
+        let height = lines.len() as f32 * line_h + 2.0 * pad_y;
+        let (ww, hh) = (self.pm.width() as f32, self.pm.height() as f32);
+        let margin = 8.0 * s;
+        let gap = 10.0 * s;
+        let (mut x, mut y) = match tip.side {
+            TipSide::Above => {
+                let mut y = tip.anchor.1 - gap - height;
+                if y < margin {
+                    y = (tip.anchor.1 + gap).min(hh - margin - height);
+                }
+                (tip.anchor.0 - width / 2.0, y)
+            }
+            TipSide::Right => (tip.anchor.0 + gap, tip.anchor.1 - height / 2.0),
+            TipSide::Left => (tip.anchor.0 - gap - width, tip.anchor.1 - height / 2.0),
+        };
+        x = x.clamp(margin, (ww - margin - width).max(margin));
+        y = y.clamp(margin, (hh - margin - height).max(margin));
+        let r = 6.0 * s;
+        rrect(&mut self.pm, x, y, width, height, r, p.border);
+        rrect(&mut self.pm, x + s, y + s, width - 2.0 * s, height - 2.0 * s, (r - s).max(0.0), p.card);
+        for (i, line) in lines.iter().enumerate() {
+            self.fonts.draw(line, x + pad_x, y + pad_y + i as f32 * line_h, px, false, p.text);
+        }
+        true
     }
 
     fn present(&mut self, hdc: HDC) {
@@ -846,16 +1280,81 @@ impl App {
         self.status = None;
     }
 
+    fn toggle_navigation(&mut self) {
+        self.navigation_collapsed = !self.navigation_collapsed;
+        let _ = oxelis_ipc::config::set("nav_collapsed", if self.navigation_collapsed { "1" } else { "0" });
+    }
+
+    fn set_appearance(&mut self, hwnd: HWND, i: usize) {
+        self.appearance = i;
+        let _ = oxelis_ipc::config::set("appearance", APPEARANCES[i]);
+        self.dark = appearance_dark(i);
+        apply_titlebar(hwnd, self.dark);
+    }
+
+    /// Pointer clicks and UI Automation use the same controls and confirmation rules.
+    fn activate(&mut self, hwnd: HWND, hit: Option<Kind>) {
+        self.recording = hit == Some(Kind::Chip);
+        if !matches!(hit, Some(Kind::MRemove(_))) {
+            self.confirm = None;
+        }
+        self.all = false;
+        self.sel = None;
+        match hit {
+            Some(Kind::Nav(i)) if i < BUILTINS + self.pages.len() => self.nav = i,
+            Some(Kind::NavToggle) => self.toggle_navigation(),
+            Some(Kind::RailToggle) => self.show_rail = !self.show_rail,
+            Some(Kind::Appearance(i)) if i < APPEARANCES.len() => self.set_appearance(hwnd, i),
+            Some(Kind::Toggle) => self.toggle_autostart(hwnd),
+            Some(k @ (Kind::CaptureFlag(_) | Kind::Tool(_) | Kind::Guide(_) | Kind::ResetToolbar | Kind::ResetTools)) => self.capture_action(k),
+            Some(Kind::CaptureF1) => {
+                if oxelis_ipc::config::set("capture_f1", if self.capture_f1 { "0" } else { "1" }).is_ok() {
+                    self.capture_f1 = !self.capture_f1;
+                    self.ask_daemon(hwnd);
+                }
+            }
+            Some(Kind::CaptureMouse(i)) => {
+                if oxelis_ipc::config::set("capture_mouse", &i.to_string()).is_ok() {
+                    self.capture_mouse = i;
+                    self.ask_daemon(hwnd);
+                }
+            }
+            Some(Kind::ExtToggle) => self.toggle_extensions(),
+            Some(Kind::MInstall) => self.install_dialog(hwnd),
+            Some(Kind::MBrowse) => self.browse_more(),
+            Some(Kind::MOpen(i)) => {
+                if let Some(e) = self.installed.get(i) {
+                    manager_run_bg(&e.folder);
+                }
+            }
+            Some(Kind::Tab(i)) => {
+                self.tab = i;
+                self.scroll = 0.0;
+            }
+            Some(k @ (Kind::MToggle(_) | Kind::MRemove(_))) => self.manage_click(k),
+            Some(Kind::Seg(i)) if i < LANGS.len() => self.set_language(hwnd, i),
+            Some(Kind::Ocr(i)) => {
+                if let Some(tag) = self.ocr_tags.get(i) {
+                    let _ = oxelis_ipc::config::set("ocr_lang", tag);
+                    self.ocr.clone_from(tag);
+                }
+            }
+            Some(Kind::Chip) => self.status = None,
+            Some(k @ (Kind::PToggle(_) | Kind::PChoice(..) | Kind::PButton(_))) => self.page_click(k),
+            _ => {}
+        }
+    }
+
     /// What the user chose in the switch or choice `ii` of the open plugin page.
     fn page_value(&self, ii: usize) -> String {
-        let page = self.nav.checked_sub(4).and_then(|i| self.pages.get(i));
+        let page = self.nav.checked_sub(BUILTINS).and_then(|i| self.pages.get(i));
         page.and_then(|pg| pg.items.get(ii).map(|i| pg.value(i))).unwrap_or_default()
     }
 
     /// A click on a switch, a choice or a button of a plugin page.
     fn page_click(&mut self, k: Kind) {
         use crate::pages::Item;
-        let Some(page) = self.nav.checked_sub(4).and_then(|i| self.pages.get_mut(i)) else { return };
+        let Some(page) = self.nav.checked_sub(BUILTINS).and_then(|i| self.pages.get_mut(i)) else { return };
         match k {
             Kind::PToggle(ii) => {
                 if let Some(item @ Item::Toggle { .. }) = page.items.get(ii).cloned() {
@@ -966,7 +1465,10 @@ impl App {
                 }
                 self.confirm = None;
             }
-            Kind::MRemove(i) => self.confirm = Some(i),
+            Kind::MRemove(i) => {
+                self.confirm = Some(i);
+                return;
+            }
             _ => {}
         }
         self.load_extensions();
@@ -976,10 +1478,27 @@ impl App {
         let root = oxelis_ipc::config::dir().join("plugins");
         let on = self.extensions;
         self.theme = if on { crate::theme::Theme::load(&root) } else { Default::default() };
-        self.pages = if on { crate::pages::load(&root) } else { Vec::new() };
-        self.installed = if on { crate::install::list(&root) } else { Vec::new() };
-        if self.nav >= 4 + self.pages.len() {
-            self.nav = 0;
+        let pages = if on { crate::pages::load(&root) } else { Vec::new() };
+        let installed = if on { crate::install::list(&root) } else { Vec::new() };
+        // Folder order can change while a UIA client holds a plugin button or page.
+        self.confirm = None;
+        let pages_changed = self.pages != pages;
+        if let Ok(mut state) = self.acc.lock() {
+            state.invalidate(|kind| match kind {
+                Kind::MOpen(i) | Kind::MToggle(i) | Kind::MRemove(i) => {
+                    self.installed.get(i).zip(installed.get(i)).is_none_or(|(old, new)| {
+                        old.folder != new.folder || old.managed != new.managed
+                    })
+                }
+                Kind::Nav(i) if i >= BUILTINS => self.pages.get(i - BUILTINS) != pages.get(i - BUILTINS),
+                Kind::PToggle(_) | Kind::PChoice(..) | Kind::PButton(_) => pages_changed,
+                _ => false,
+            });
+        }
+        self.pages = pages;
+        self.installed = installed;
+        if self.nav >= BUILTINS + self.pages.len() {
+            self.nav = GENERAL;
         }
     }
 
@@ -996,7 +1515,7 @@ impl App {
             let d = FindWindowW(wide(DAEMON_CLASS).as_ptr(), null());
             !d.is_null() && PostMessageW(d, WM_RELOAD, 0, 0) != 0
         };
-        if !ok {
+        if !ok && self.asked.is_some() {
             self.status = Some((tr("set.hotkey.off"), true));
         }
         unsafe {
@@ -1007,6 +1526,7 @@ impl App {
     /// The daemon has had time to act: show what really happened.
     fn verify(&mut self) {
         self.autostart = autostart_enabled();
+        self.active_triggers = active_triggers();
         let active = active_hotkey();
         if let Some(asked) = self.asked.take() {
             match active {
@@ -1076,7 +1596,7 @@ fn key_name(vk: u32) -> Option<String> {
     })
 }
 
-/// "ctrl+shift+y" as "Ctrl + Shift + Y".
+/// "ctrl+shift+a" as "Ctrl + Shift + A".
 fn show_hotkey(spec: &str) -> String {
     spec.split('+')
         .map(|p| match p {
@@ -1089,6 +1609,13 @@ fn show_hotkey(spec: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" + ")
+}
+
+fn active_triggers() -> Option<(bool, usize)> {
+    if unsafe { FindWindowW(wide(DAEMON_CLASS).as_ptr(), null()) }.is_null() { return None; }
+    let text = std::fs::read_to_string(oxelis_ipc::config::dir().join("capture-active.txt")).ok()?;
+    let (f1, side) = text.split_once(' ')?;
+    Some((f1 == "1", side.parse().ok()?))
 }
 
 /// The hotkey the daemon really holds (it writes it after every registration); None when it is not running.
@@ -1120,13 +1647,25 @@ fn system_dark() -> bool {
     }
 }
 
+fn appearance_dark(appearance: usize) -> bool {
+    match appearance {
+        1 => false,
+        2 => true,
+        _ => system_dark(),
+    }
+}
 
-fn mem() -> (f64, f64) {
+fn navigation_collapsed_from(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// Keeps the standard title bar in the same light/dark mode as the custom-painted client area.
+fn apply_titlebar(hwnd: HWND, dark: bool) {
+    let value: u32 = dark as u32;
     unsafe {
-        let mut c: PROCESS_MEMORY_COUNTERS_EX = zeroed();
-        c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
-        (c.PrivateUsage as f64 / 1048576.0, c.WorkingSetSize as f64 / 1048576.0)
+        if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &value as *const _ as *const _, size_of::<u32>() as u32) != 0 {
+            let _ = DwmSetWindowAttribute(hwnd, 19, &value as *const _ as *const _, size_of::<u32>() as u32);
+        }
     }
 }
 
@@ -1145,12 +1684,37 @@ unsafe fn redraw(hwnd: HWND) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO => {
+            let limits = &mut *(lp as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            limits.ptMinTrackSize = POINT { x: 640 * dpi / 96, y: 430 * dpi / 96 };
+            0
+        }
+        WM_DPICHANGED => {
+            let proposed = &*(lp as *const RECT);
+            with_app(|app| app.scale = (wp & 0xffff) as f32 / 96.0);
+            SetWindowPos(hwnd, null_mut(), proposed.left, proposed.top, proposed.right - proposed.left, proposed.bottom - proposed.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            0
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             with_app(|app| {
+                let visible = app.nav == MONITOR && IsIconic(hwnd) == 0;
+                if visible != app.monitor.active {
+                    if visible {
+                        app.monitor.sample();
+                        app.monitor.active = SetTimer(hwnd, TIMER_MONITOR, 1000, None) != 0;
+                    } else {
+                        KillTimer(hwnd, TIMER_MONITOR);
+                        app.monitor = monitor::Monitor::default();
+                    }
+                }
                 app.render();
                 app.fonts.flush(&mut app.pm);
+                if app.draw_tip() {
+                    app.fonts.flush(&mut app.pm);
+                }
                 app.present(hdc);
                 #[cfg(feature = "dump")]
                 if let Some(path) = std::env::args().skip_while(|a| a != "--png").nth(1) {
@@ -1162,6 +1726,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SIZE => {
             with_app(|app| {
+                if wp == SIZE_MINIMIZED as usize {
+                    KillTimer(hwnd, TIMER_MONITOR);
+                    app.monitor = monitor::Monitor::default();
+                    return;
+                }
                 let (w, h) = ((lp & 0xFFFF) as u32, ((lp >> 16) & 0xFFFF) as u32);
                 if let Some(pm) = Pixmap::new(w, h) {
                     app.pm = pm;
@@ -1174,54 +1743,68 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (mx, my) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             with_app(|app| {
                 let hit = app.hits.iter().find(|(x, y, w, h, _)| mx >= *x && mx < x + w && my >= *y && my < y + h).map(|h| h.4);
-                let mut changed = hit != app.hover;
+                let detail = detail_at(&app.details, (mx, my));
+                let mut changed = hit != app.hover || detail != app.detail;
                 app.hover = hit;
+                app.detail = detail;
+                if msg == WM_MOUSEMOVE {
+                    if let Some(drag) = &mut app.tool_drag {
+                        let moved = (mx - drag.x).abs().max((my - drag.y).abs()) > 4.0 * app.scale;
+                        changed |= moved && !drag.moved;
+                        drag.moved |= moved;
+                    }
+                    app.pointer = Some((mx, my));
+                    if !app.mouse_tracked {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        app.mouse_tracked = unsafe { TrackMouseEvent(&mut track) != 0 };
+                    }
+                }
                 unsafe {
                     SetCursor(LoadCursorW(null_mut(), if hit.is_some() { IDC_HAND } else { IDC_ARROW }));
                 }
                 if msg == WM_LBUTTONDOWN {
-                    if hit != Some(Kind::Chip) {
-                        app.recording = false;
-                    }
-                    if !matches!(hit, Some(Kind::MRemove(_))) {
-                        app.confirm = None;
+                    if let Some(Kind::Tool(id)) = hit {
+                        app.tool_drag = Some(capture_page::Drag { id, x: mx, y: my, moved: false });
+                        SetCapture(hwnd);
+                    } else {
+                        app.activate(hwnd, hit);
                     }
                     // a click on page text selects it, to copy it with Ctrl+C
-                    app.all = false;
                     app.sel = app.texts.iter().find(|(x, y, w, h, _)| mx >= *x && mx < x + w && my >= *y && my < y + h).map(|t| t.4.clone());
-                    match hit {
-                        Some(Kind::Nav(i)) => app.nav = i,
-                        Some(Kind::Toggle) => app.toggle_autostart(hwnd),
-                        Some(Kind::ExtToggle) => app.toggle_extensions(),
-                        Some(Kind::MInstall) => app.install_dialog(hwnd),
-                        Some(Kind::MBrowse) => app.browse_more(),
-                        Some(Kind::MOpen(i)) => {
-                            if let Some(e) = app.installed.get(i) {
-                                manager_run_bg(&e.folder.clone());
-                            }
-                        }
-                        Some(Kind::Tab(i)) => app.tab = i,
-                        Some(k @ (Kind::MToggle(_) | Kind::MRemove(_))) => app.manage_click(k),
-                        Some(Kind::Seg(i)) => app.set_language(hwnd, i),
-                        Some(Kind::Ocr(i)) => {
-                            if let Some(tag) = app.ocr_tags.get(i).cloned() {
-                                let _ = oxelis_ipc::config::set("ocr_lang", &tag);
-                                app.ocr = tag;
-                            }
-                        }
-                        Some(Kind::Chip) => {
-                            app.recording = true;
-                            app.status = None;
-                        }
-                        Some(k @ (Kind::PToggle(_) | Kind::PChoice(..) | Kind::PButton(_))) => app.page_click(k),
-                        _ => {}
-                    }
                     changed = true;
                 }
                 if changed {
                     unsafe { redraw(hwnd) };
                 }
             });
+            0
+        }
+        WM_LBUTTONUP => {
+            let (mx, my) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
+            if with_app_ret(|app| app.drop_tool(mx, my)).unwrap_or(false) {
+                ReleaseCapture();
+                redraw(hwnd);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| app.tool_drag = None);
+            redraw(hwnd);
+            0
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.mouse_tracked = false;
+                app.pointer = None;
+                app.detail = None;
+                app.hover = None;
+            });
+            redraw(hwnd);
             0
         }
         WM_MOUSEWHEEL => {
@@ -1242,24 +1825,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         acc::WM_ACC => {
+            // A posted action may arrive before WM_PAINT following a page or plugin change.
+            UpdateWindow(hwnd);
             with_app(|app| {
-                let i = lp as usize;
-                match wp {
-                    acc::ACT_NAV => app.nav = i,
-                    acc::ACT_TOGGLE => app.toggle_autostart(hwnd),
-                    acc::ACT_SEG => app.set_language(hwnd, i),
-                    acc::ACT_PRESS => {
-                        app.recording = true;
-                        app.status = None;
-                    }
-                    _ => {}
+                let hit = app.acc.lock().ok().and_then(|st| st.action(wp));
+                if let Some(kind) = hit {
+                    app.activate(hwnd, Some(kind));
+                    redraw(hwnd);
                 }
-                unsafe { redraw(hwnd) };
             });
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let used = with_app_ret(|app| {
+                if !app.recording && wp == b'B' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
+                    if lp & (1 << 30) == 0 {
+                        app.activate(hwnd, Some(Kind::NavToggle));
+                        redraw(hwnd);
+                    }
+                    return true;
+                }
                 if GetKeyState(VK_CONTROL as i32) < 0 && matches!(wp as u8, b'C' | b'A') {
                     if wp as u8 == b'A' {
                         app.all = true;
@@ -1287,6 +1872,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             redraw(hwnd);
             0
         }
+        WM_TIMER if wp == TIMER_MONITOR => {
+            with_app(|app| {
+                if app.nav == MONITOR && app.monitor.active {
+                    app.monitor.sample();
+                    redraw(hwnd);
+                }
+            });
+            0
+        }
         WM_TIMER if wp == TIMER_CHECK => {
             KillTimer(hwnd, TIMER_CHECK);
             with_app(|app| app.verify());
@@ -1294,8 +1888,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_SETTINGCHANGE => {
-            // the system light/dark choice may have changed
-            with_app(|app| app.dark = system_dark());
+            // The system light/dark choice may have changed; a manual appearance stays put.
+            with_app(|app| {
+                if app.appearance == 0 {
+                    app.dark = system_dark();
+                    apply_titlebar(hwnd, app.dark);
+                }
+            });
             redraw(hwnd);
             0
         }
@@ -1309,7 +1908,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DragFinish(drop);
             let file = std::path::PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&buf[..n.min(buf.len())]));
             with_app(|app| {
-                app.nav = 3;
+                app.nav = PLUGINS;
                 if app.extensions {
                     app.install_from(&file);
                 } else {
@@ -1335,6 +1934,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn run() {
     unsafe {
         let saved_lang = oxelis_ipc::config::get("language");
+        let saved_appearance = oxelis_ipc::config::get("appearance");
         oxelis_i18n::init(&saved_lang.clone().unwrap_or_else(oxelis_i18n::system_language));
         let open = FindWindowW(wide(CLASS).as_ptr(), null());
         // `--install <file>`: the plugin manager hands over a verified package; no window of ours
@@ -1367,16 +1967,34 @@ pub fn run() {
         windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = dpi as f32 / 96.0;
-        let mut rc = RECT { left: 0, top: 0, right: (880.0 * scale) as i32, bottom: (560.0 * scale) as i32 };
+        let mut rc = RECT { left: 0, top: 0, right: (984.0 * scale) as i32, bottom: (622.0 * scale) as i32 };
         AdjustWindowRectExForDpi(&mut rc, style, 0, 0, dpi);
-        SetWindowPos(hwnd, null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+        let mut screen: MONITORINFO = zeroed();
+        screen.cbSize = size_of::<MONITORINFO>() as u32;
+        let (mut width, mut height) = (rc.right - rc.left, rc.bottom - rc.top);
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut screen) != 0 {
+            let work = screen.rcWork;
+            width = width.min(work.right - work.left);
+            height = height.min(work.bottom - work.top);
+            let x = work.left + (work.right - work.left - width) / 2;
+            let y = work.top + (work.bottom - work.top - height) / 2;
+            SetWindowPos(hwnd, null_mut(), x, y, width, height, SWP_NOZORDER);
+        } else {
+            SetWindowPos(hwnd, null_mut(), 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+        }
         GetClientRect(hwnd, &mut rc);
         let lang = LANGS.iter().position(|l| *l == saved_lang.as_deref().unwrap_or("")).unwrap_or(0);
+        let appearance = APPEARANCES.iter().position(|a| *a == saved_appearance.as_deref().unwrap_or("")).unwrap_or(0);
+        let dark = appearance_dark(appearance);
+        let navigation_collapsed = navigation_collapsed_from(oxelis_ipc::config::get("nav_collapsed").as_deref());
+        apply_titlebar(hwnd, dark);
         let hotkey = active_hotkey().filter(|h| !h.is_empty()).or_else(|| oxelis_ipc::config::get("hotkey")).unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
         let ocr = oxelis_ipc::config::get("ocr_lang").filter(|l| !l.is_empty()).unwrap_or_else(|| "auto".into());
         let mut ocr_tags = vec!["auto".to_string(), "profile".to_string()];
         ocr_tags.extend(installed_ocr());
         let app = App {
+            monitor: monitor::Monitor::default(),
+            show_rail: true,
             theme: Default::default(),
             pages: Vec::new(),
             extensions: oxelis_ipc::config::extensions_enabled(),
@@ -1385,12 +2003,20 @@ pub fn run() {
             confirm: None,
             ext_status: None,
             scale,
-            dark: system_dark(),
+            dark,
+            appearance,
+            navigation_collapsed,
             pm: Pixmap::new((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32).unwrap(),
             bgra: vec![],
             fonts: Fonts::load(),
-            nav: 0,
+            nav: MONITOR,
             autostart: autostart_enabled(),
+            prefs: Preferences::load(),
+            tool_drag: None,
+            capture_status: None,
+            capture_f1: oxelis_ipc::config::capture_f1(),
+            capture_mouse: oxelis_ipc::config::capture_mouse(),
+            active_triggers: active_triggers(),
             lang,
             ocr: ocr.clone(),
             ocr_tags: ocr_tags,
@@ -1401,6 +2027,11 @@ pub fn run() {
             acc: Default::default(),
             hover: None,
             hits: vec![],
+            pointer: None,
+            detail: None,
+            details: vec![],
+            tip: None,
+            mouse_tracked: false,
             texts: vec![],
             sel: None,
             all: false,
@@ -1415,7 +2046,7 @@ pub fn run() {
         if std::env::args().any(|a| a == "--bench") {
             // paint once, then print what the page costs
             UpdateWindow(hwnd);
-            let (p, ws) = mem();
+            let (p, ws) = monitor::memory(GetCurrentProcess()).unwrap_or_default();
             println!("settings window: private {p:.1} MB, working set {ws:.1} MB");
             return;
         }
@@ -1424,5 +2055,29 @@ pub fn run() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_choice_is_the_default_for_appearance_and_language() {
+        assert_eq!(APPEARANCES[0], "");
+        assert_eq!(LANGS[0], "");
+    }
+
+    #[test]
+    fn manual_appearance_overrides_the_system() {
+        assert!(!appearance_dark(1));
+        assert!(appearance_dark(2));
+    }
+
+    #[test]
+    fn the_nav_starts_collapsed_and_remembers_expansion() {
+        assert!(navigation_collapsed_from(None));
+        assert!(navigation_collapsed_from(Some("1")));
+        assert!(!navigation_collapsed_from(Some("0")));
     }
 }

@@ -24,4 +24,27 @@ See `docs/design.md` sections 30.17, 30.19 and 30.21.
 ```
 cargo test --workspace --release
 python3 tools/test-check-repo.py
+python3 tools/test-package.py
 ```
+
+## Windows releases
+
+Review the original development checkout with `git status --short`, `git diff` and
+`git diff --cached` before selecting a commit. CI cannot see local changes. Resolve
+any product differences before publishing. Check capture, annotation, rotation,
+copy, save, OCR and settings on the candidate. Keep all core crate versions in
+sync, including any prerelease suffix.
+
+Run `python tools/package.py` on Windows x64 with Python 3.11+ and Rust MSVC
+to test a clean HEAD. The command builds a Git archive in a fresh directory,
+checks imports and size, then runs the extracted Oxelis.exe to verify its
+version and embedded OCR worker. With an existing tag at HEAD, run
+`python tools/package.py --tag vX.Y.Z` to also write the ZIP and SHA256SUMS.txt
+under `target/dist/vX.Y.Z/`. Never package an existing target/release directory.
+
+After checking the candidate and pushing its tag, use Actions → check → Run
+workflow on main and supply that tag. Select the review checkbox to authorize
+publication. Leave it unchecked for a dry run. Only a manual run on main publishes.
+The tag must match the current main commit and the program version. Verify the
+published tag, assets and SHA-256 against the release run. Direct uploads via
+GitHub or the CLI bypass the workflow.

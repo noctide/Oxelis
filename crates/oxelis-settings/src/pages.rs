@@ -40,19 +40,6 @@ fn key_ok(k: &str) -> bool {
     !k.is_empty() && k.len() <= 32 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A program of the plugin folder only: no absolute path, no drive letter and no `..`, in either
-/// separator. Checked by shape rather than by the host platform, because pages are written for the
-/// Windows program and the tests also run on Linux.
-fn program(cmd: &str) -> Option<&Path> {
-    if cmd.starts_with('/') || cmd.starts_with('\\') || cmd.as_bytes().get(1) == Some(&b':') {
-        return None;
-    }
-    if cmd.split(['/', '\\']).any(|part| part == "..") {
-        return None;
-    }
-    Some(Path::new(cmd))
-}
-
 /// Reads a page description. Lines that cannot be understood are skipped; `Err` only when there is no title.
 pub fn parse(text: &str, dir: &Path) -> Result<Page, String> {
     let mut title = None;
@@ -85,7 +72,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Page, String> {
                 let cmdline = field(3);
                 let mut words = cmdline.split_whitespace().map(str::to_string);
                 let Some(cmd) = words.next() else { continue };
-                let Some(path) = program(&cmd) else { continue }; // a program of the plugin folder only
+                let Some(path) = oxelis_ipc::config::extension_command(&cmd) else { continue };
                 items.push(Item::Button { label: field(1), desc: field(2), command: dir.join(path), args: words.collect() });
             }
             _ => {}

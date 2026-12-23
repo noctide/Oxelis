@@ -124,6 +124,12 @@ pub struct SliderLayout {
     pub preview: Rect,
 }
 
+impl SliderLayout {
+    pub fn input(&self) -> Rect {
+        Rect { x: self.preview.right() - 64, y: self.preview.y, w: 64, h: self.preview.h }
+    }
+}
+
 pub fn slider_layout(anchor: Rect, width: i32, height: i32) -> SliderLayout {
     let (w, h) = (220, 74);
     let y = if anchor.bottom() + 4 + h <= height { anchor.bottom() + 4 } else { (anchor.y - 4 - h).max(0) };

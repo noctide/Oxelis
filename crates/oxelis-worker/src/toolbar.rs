@@ -1,4 +1,4 @@
-//! The toolbar under the selection (docs/design.md 31.3): five groups of icon buttons. The items
+//! The toolbar under the selection (docs/design.md 31.3). The items
 //! are data; only the placement and the hit
 //! test are code, and they are tested without a screen.
 
@@ -15,7 +15,7 @@ pub struct Item {
     pub group: usize,
     /// False: drawn grey and does nothing yet.
     pub enabled: bool,
-    /// The one highlighted button (the recognize button is purple).
+    /// The one highlighted button (the recognize button).
     pub primary: bool,
 }
 
@@ -24,29 +24,29 @@ const fn item(id: &'static str, tip: &'static str, glyph: &'static str, group: u
 }
 
 /// Marks where the plugin buttons go in `items`.
-const PLUGINS_HERE: Item = item("ext:", "", "", 3, false, false);
+pub(crate) const PLUGINS_HERE: Item = item("ext:", "", "", 2, false, false);
 
 /// One button per installed plugin. The strings live as long as the process: the worker is short-lived
 /// and there are few plugins.
-fn plugin_items() -> Vec<Item> {
-    crate::ext::installed()
+fn plugin_items() -> &'static [Item] {
+    static ITEMS: std::sync::OnceLock<Vec<Item>> = std::sync::OnceLock::new();
+    ITEMS.get_or_init(|| crate::ext::installed()
         .iter()
         .map(|p| {
             let id: &'static str = Box::leak(format!("ext:{}", p.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).into_boxed_str());
             let tip: &'static str = Box::leak(p.name.clone().into_boxed_str());
             let glyph: &'static str = Box::leak(p.name.chars().next().map(String::from).unwrap_or_else(|| "+".into()).into_boxed_str());
-            item(id, tip, glyph, 3, true, false)
+            item(id, tip, glyph, PLUGINS_HERE.group, true, false)
         })
-        .collect()
+        .collect())
 }
 
-/// The buttons, in the order of the five groups: draw, history, local and colour, recognize (and
-/// plugins), output.
+/// Drawing, local effects, recognition and plugins, output, history, shortcuts.
 pub fn items() -> Vec<Item> {
     let mut all = Vec::new();
     for it in base_items() {
         if it == PLUGINS_HERE {
-            all.extend(plugin_items());
+            all.extend_from_slice(plugin_items());
         } else {
             all.push(it);
         }
@@ -54,7 +54,7 @@ pub fn items() -> Vec<Item> {
     all
 }
 
-fn base_items() -> Vec<Item> {
+pub(crate) fn base_items() -> Vec<Item> {
     vec![
         item("shape", "tb.shape", "□", 0, true, false),
         item("text", "tb.text", "T", 0, true, false),
@@ -62,26 +62,24 @@ fn base_items() -> Vec<Item> {
         item("line", "tb.line", "╱", 0, true, false),
         item("pen", "tb.pen", "✎", 0, true, false),
         item("eraser", "tb.eraser", "⌫", 0, true, false),
-        // enabled only while there is something to take back (the overlay decides that)
-        item("undo", "tb.undo", "↶", 1, true, false),
-        item("redo", "tb.redo", "↷", 1, true, false),
-        item("clear", "tb.clear", "⌧", 1, true, false),
-        item("local", "tb.local", "▦", 2, true, false),
-        item("pick", "tb.pick", "⌖", 2, true, false),
-        item("ocr", "tb.ocr", "tb.glyph.ocr", 3, true, true),
+        item("local", "tb.local", "▦", 1, true, false),
+        item("pick", "tb.pick", "⌖", 1, true, false),
+        item("ocr", "tb.ocr", "tb.glyph.ocr", 2, true, true),
         // installed plugins (src/ext.rs) sit beside the recognize button; the core ships none
         PLUGINS_HERE,
-        item("help", "tb.help", "?", 4, true, false),
-        item("rotate", "tb.rotate", "⟳", 4, true, false),
-        item("pin", "tb.pin", "tb.glyph.pin", 4, true, false),
-        item("copy", "tb.copy", "⧉", 4, true, false),
-        item("save", "tb.save", "tb.glyph.save", 4, true, false),
-        item("cancel", "tb.cancel", "✕", 4, true, false),
+        item("rotate", "tb.rotate", "⟳", 3, true, false),
+        item("pin", "tb.pin", "tb.glyph.pin", 3, true, false),
+        item("copy", "tb.copy", "⧉", 3, true, false),
+        item("save", "tb.save", "tb.glyph.save", 3, true, false),
+        item("cancel", "tb.cancel", "✕", 3, true, false),
+        item("undo", "tb.undo", "↶", 4, true, false),
+        item("redo", "tb.redo", "↷", 4, true, false),
+        item("clear", "tb.clear", "⌧", 4, true, false),
+        item("help", "tb.help", "?", 5, true, false),
     ]
 }
 
-/// The buttons of the second row for the tool that is active (docs/design.md 31.4). Shapes and
-/// lines first, then the three cells every drawing tool shares: solid or dashed, colour, width.
+/// The active tool's variants, styles and colour/size controls (docs/design.md 31.4).
 pub fn options(tool: &str, sub: &str) -> Vec<Item> {
     let mut v = Vec::new();
     match tool {
@@ -90,12 +88,22 @@ pub fn options(tool: &str, sub: &str) -> Vec<Item> {
             v.push(item("shape:ellipse", "opt.ellipse", "○", 0, true, false));
             v.push(item("shape:triangle", "opt.triangle", "△", 0, true, false));
             v.push(item("shape:star", "opt.star", "☆", 0, true, false));
+            v.push(item("shape:polygon", "opt.polygon", "⬠", 0, true, false));
             v.push(item("shape:free", "opt.free", "〰", 0, true, false));
+            v.push(item("style:outline", "opt.outline", "□", 1, true, false));
+            v.push(item("style:dashed", "opt.dashed_outline", "╌", 1, true, false));
+            v.push(item("style:fill", "opt.fill", "■", 1, true, false));
         }
         "line" => {
             v.push(item("line:plain", "opt.line_plain", "╱", 0, true, false));
             v.push(item("line:arrow", "opt.arrow", "↗", 0, true, false));
             v.push(item("line:double", "opt.double", "⤢", 0, true, false));
+            v.push(item("bend", "opt.bend", "⌒", 0, true, false));
+            v.push(item("line:s", "opt.s_curve", "S", 0, true, false));
+            if sub == "selected" {
+                v.push(item("line:add", "opt.add_point", "+", 0, true, false));
+                v.push(item("line:remove", "opt.remove_point", "−", 0, true, false));
+            }
         }
         "text" => {
             v.push(item("border", "opt.border", "▭", 0, true, false));
@@ -104,6 +112,10 @@ pub fn options(tool: &str, sub: &str) -> Vec<Item> {
             return v;
         }
         "number" => {
+            v.push(item("number:disc", "opt.disc", "❶", 0, true, false));
+            v.push(item("number:ring", "opt.ring", "①", 0, true, false));
+            v.push(item("number:square", "opt.square", "■", 0, true, false));
+            v.push(item("number:frame", "opt.frame", "□", 0, true, false));
             v.push(item("color", "opt.color", "", 1, true, false));
             v.push(item("size", "opt.size", "", 1, true, false));
             return v;
@@ -132,9 +144,12 @@ pub fn options(tool: &str, sub: &str) -> Vec<Item> {
         }
         _ => {}
     }
-    v.push(item("dash", "opt.dash", "—", 1, true, false));
-    v.push(item("color", "opt.color", "", 1, true, false));
-    v.push(item("width", "opt.width", "", 1, true, false));
+    if tool != "shape" {
+        v.push(item("dash", "opt.solid", "—", 1, true, false));
+        v.push(item("dash:dashed", "opt.dashed", "╌", 1, true, false));
+    }
+    v.push(item("color", "opt.color", "", 2, true, false));
+    v.push(item("width", "opt.width", "", 2, true, false));
     v
 }
 
@@ -191,6 +206,14 @@ pub fn place(sel: Rect, bar_w: i32, bar_h: i32, width: i32, height: i32) -> (i32
     (x, y)
 }
 
+/// Keep both rows clickable when the main bar is inside a near-fullscreen selection.
+pub fn options_y(bar: Rect, below: bool, row_h: i32, height: i32) -> i32 {
+    let above = bar.y - 2 - row_h;
+    let under = bar.bottom() + 2;
+    let y = if above >= 0 && (!below || under + row_h > height) { above } else { under };
+    y.clamp(0, (height - row_h).max(0))
+}
+
 /// Where the tooltip of a bar goes: on the side of `bar` that the other bar is not on; if that side
 /// has no room, beyond the other bar.
 pub fn tip_y(bar: Rect, other: Option<Rect>, lh: i32, height: i32) -> i32 {
@@ -236,11 +259,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_are_five_groups_in_the_order_of_the_design() {
+    fn history_and_shortcuts_are_at_the_right_end() {
         let it = items();
         let groups: Vec<usize> = it.iter().map(|i| i.group).collect();
         assert!(groups.windows(2).all(|w| w[0] <= w[1]), "{groups:?}");
-        assert_eq!(*groups.last().unwrap(), 4);
+        assert!(it.iter().map(|i| i.id).collect::<Vec<_>>().ends_with(&["undo", "redo", "clear", "help"]));
         assert_eq!(it.iter().filter(|i| i.primary).count(), 1);
         assert!(it.iter().find(|i| i.primary).unwrap().id == "ocr");
         let mut ids: Vec<&str> = it.iter().map(|i| i.id).collect();
@@ -277,28 +300,30 @@ mod tests {
     }
 
     #[test]
-    fn every_drawing_tool_has_the_three_common_cells_last() {
-        for tool in ["shape", "line", "pen"] {
+    fn options_flip_before_overlapping_the_main_bar() {
+        let bar = Rect { x: 0, y: 1026, w: 640, h: 44 };
+        assert_eq!(options_y(bar, true, 44, 1080), 980);
+        assert_eq!(options_y(Rect { y: 10, ..bar }, false, 44, 1080), 56);
+        assert_eq!(options_y(Rect { y: 400, ..bar }, true, 44, 1080), 446);
+        assert_eq!(options_y(Rect { y: 400, ..bar }, false, 44, 1080), 354);
+    }
+
+    #[test]
+    fn styles_are_explicit_and_grouped_before_colour_and_width() {
+        for tool in ["line", "pen"] {
             let ids: Vec<&str> = options(tool, "rect").iter().map(|i| i.id).collect();
-            assert_eq!(&ids[ids.len() - 3..], ["dash", "color", "width"], "{tool}");
+            assert!(ids.ends_with(&["dash", "dash:dashed", "color", "width"]), "{tool}");
         }
-        // one rectangle: its corners are rounded by the handle on it, no separate rounded square
-        assert_eq!(options("shape", "rect").len(), 5 + 3);
-        assert_eq!(options("shape", "").len(), 5 + 3);
-        assert!(!options("shape", "rect").iter().any(|i| i.id == "shape:round"));
-        assert!(!options("shape", "rect").iter().any(|i| i.id == "corner"));
-        assert_eq!(options("line", "").len(), 6);
-        assert_eq!(options("pen", "").len(), 3);
-        let mut ids: Vec<&str> = options("shape", "rect").iter().map(|i| i.id).collect();
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), 8);
+        let ids: Vec<_> = options("shape", "").iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["shape:rect", "shape:ellipse", "shape:triangle", "shape:star", "shape:polygon", "shape:free",
+            "style:outline", "style:dashed", "style:fill", "color", "width"]);
     }
 
     #[test]
     fn every_tool_has_its_options_and_every_button_but_the_history_works() {
         assert_eq!(options("text", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["border", "color", "size"]);
-        assert_eq!(options("number", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["color", "size"]);
+        assert_eq!(options("number", "").iter().map(|i| i.id).collect::<Vec<_>>(),
+            ["number:disc", "number:ring", "number:square", "number:frame", "color", "size"]);
         assert_eq!(options("eraser", "").iter().map(|i| i.id).collect::<Vec<_>>(), ["size"]);
         let local = |sub: &str| options("local", sub).iter().map(|i| i.id).collect::<Vec<_>>();
         assert_eq!(local("mosaic"), ["local:mosaic", "local:lens", "local:focus", "local:marker", "size"]);

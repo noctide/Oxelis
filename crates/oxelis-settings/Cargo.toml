@@ -12,8 +12,10 @@ tiny-skia = { version = "0.11", default-features = false, features = ["std", "si
 taffy = { version = "0.5", default-features = false, features = ["std", "flexbox", "taffy_tree", "content_size"] }
 
 [target.'cfg(windows)'.dependencies]
+oxelis-worker = { path = "../oxelis-worker" }
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_UI_Controls_Dialogs",
@@ -22,12 +24,14 @@ windows-sys = { workspace = true, features = [
   "Win32_System_Memory",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# The UI Automation #[implement] macro expands to references to ::windows_core.
 windows-core = "0.62"
 windows = { version = "0.62", features = [
   "Win32_Graphics_DirectWrite",

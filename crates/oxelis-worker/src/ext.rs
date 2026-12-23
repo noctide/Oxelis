@@ -29,19 +29,6 @@ pub struct Plugin {
     pub timeout: Duration,
 }
 
-/// A command inside the plugin folder: no absolute path, no drive letter and no `..`, in either
-/// separator. Checked by shape rather than by the host platform, because the worker is a Windows
-/// program but its tests also run on Linux.
-fn program(cmd: &str) -> Option<&Path> {
-    if cmd.starts_with('/') || cmd.starts_with('\\') || cmd.as_bytes().get(1) == Some(&b':') {
-        return None;
-    }
-    if cmd.split(['/', '\\']).any(|part| part == "..") {
-        return None;
-    }
-    Some(Path::new(cmd))
-}
-
 /// Reads a manifest: `key = value` lines, `#` starts a comment. `name` and `command` are required;
 /// `args` (separated by spaces) and `timeout` (seconds) are optional. A relative `command` is
 /// relative to the plugin folder, and may not climb out of it.
@@ -64,7 +51,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin, String> {
     }
     let name = name.filter(|s| !s.is_empty()).ok_or("name is missing")?;
     let command = command.filter(|s| !s.is_empty()).ok_or("command is missing")?;
-    let path = program(&command).ok_or("command may not leave the plugin folder")?;
+    let path = oxelis_ipc::config::extension_command(&command).ok_or("command may not leave the plugin folder")?;
     Ok(Plugin { name, dir: dir.to_path_buf(), command: dir.join(path), args, timeout: Duration::from_secs(timeout) })
 }
 
@@ -91,7 +78,7 @@ pub fn scan(root: &Path) -> Vec<Plugin> {
 }
 
 /// The folder the plugins live in.
-pub fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     oxelis_ipc::config::dir().join("plugins")
 }
 
@@ -110,30 +97,35 @@ pub fn installed() -> &'static [Plugin] {
 /// Runs the plugin on a picture and returns the lines it printed.
 pub fn run(p: &Plugin, png: Vec<u8>) -> Result<Vec<String>, String> {
     let mut cmd = Command::new(&p.command);
-    cmd.args(&p.args).current_dir(&p.dir).env("OXELIS_PLUGIN_API", API.to_string()).envs(settings(&p.dir)).env_remove("NoDefaultCurrentDirectoryInExePath").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&p.args).current_dir(&p.dir).env("OXELIS_PLUGIN_API", API.to_string()).envs(settings(&p.dir)).env_remove("NoDefaultCurrentDirectoryInExePath");
+    run_child(cmd, png, &p.name, p.timeout).map(|out| lines(&out))
+}
+
+pub(super) fn run_child(mut cmd: Command, input: Vec<u8>, name: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", p.command.display()))?;
+    let mut child = cmd.spawn().map_err(|e| format!("{name}: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
     let mut stderr = child.stderr.take().ok_or("no stderr")?;
     // each pipe has a thread of its own, so that a full pipe cannot block the program
     std::thread::spawn(move || {
-        let _ = stdin.write_all(&png);
+        let _ = stdin.write_all(&input);
     });
     let out = std::thread::spawn(move || read_capped(&mut stdout));
     let err = std::thread::spawn(move || read_capped(&mut stderr));
-    let deadline = Instant::now() + p.timeout;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{}: no answer in {} s", p.name, p.timeout.as_secs()));
+                return Err(format!("{name}: no answer in {} s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e.to_string()),
@@ -144,9 +136,9 @@ pub fn run(p: &Plugin, png: Vec<u8>) -> Result<Vec<String>, String> {
     if !status.success() {
         let msg = String::from_utf8_lossy(&err);
         let msg = msg.trim();
-        return Err(if msg.is_empty() { format!("{}: exit code {}", p.name, status.code().unwrap_or(-1)) } else { format!("{}: {msg}", p.name) });
+        return Err(if msg.is_empty() { format!("{name}: exit code {}", status.code().unwrap_or(-1)) } else { format!("{name}: {msg}") });
     }
-    Ok(lines(&out))
+    Ok(out)
 }
 
 /// The values the user chose on the plugin's settings page (`settings.txt`), as

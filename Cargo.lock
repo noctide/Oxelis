@@ -128,30 +128,33 @@ dependencies = [
 
 [[package]]
 name = "oxelis-daemon"
-version = "0.0.1"
+version = "0.0.2-preview.2"
 dependencies = [
  "oxelis-i18n",
  "oxelis-ipc",
+ "oxelis-settings",
+ "oxelis-worker",
  "windows-sys",
 ]
 
 [[package]]
 name = "oxelis-i18n"
-version = "0.0.1"
+version = "0.0.2-preview.2"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "oxelis-ipc"
-version = "0.0.1"
+version = "0.0.2-preview.2"
 
 [[package]]
 name = "oxelis-settings"
-version = "0.0.1"
+version = "0.0.2-preview.2"
 dependencies = [
  "oxelis-i18n",
  "oxelis-ipc",
+ "oxelis-worker",
  "taffy",
  "tiny-skia",
  "windows",
@@ -161,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "oxelis-worker"
-version = "0.0.1"
+version = "0.0.2-preview.2"
 dependencies = [
  "oxelis-i18n",
  "oxelis-ipc",
