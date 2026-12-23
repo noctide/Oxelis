@@ -1449,6 +1449,8 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool) {
             run_action(hwnd, "undo");
         } else if key == b'Y' as u16 && ctrl && editing() {
             run_action(hwnd, "redo");
+        } else if key == b'R' as u16 && ctrl && editing() {
+            run_action(hwnd, "rotate");
         } else if key == b'S' as u16 && ctrl && editing() {
             run_action(hwnd, "save");
         } else if key == b'I' as u16 && !ctrl {
@@ -2196,12 +2198,12 @@ unsafe fn selection_pixels(hwnd: HWND) -> Option<(Rect, Vec<u8>)> {
 
 /// Pins the selection (with its annotations) on the screen where it was: a small process of its own
 /// shows it, so that the picture stays when this overlay is gone.
-unsafe fn pin_selection(hwnd: HWND) {
+unsafe fn pin_selection(hwnd: HWND, rotate: bool) {
     let Some((r, bgra)) = selection_pixels(hwnd) else { return };
     let origin = STATE.with(|s| s.borrow().as_ref().map(|st| st.origin).unwrap_or((0, 0)));
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let file = std::env::temp_dir().join(format!("oxelis-pin-{}-{stamp}.raw", std::process::id()));
-    if let Err(e) = std::fs::write(&file, super::pin::encode(r.w, r.h, &bgra)) {
+    if let Err(e) = std::fs::write(&file, super::pin::encode(r.w, r.h, &bgra, rotate)) {
         eprintln!("cannot write the pin file: {e}");
         return;
     }
@@ -2214,7 +2216,7 @@ unsafe fn pin_selection(hwnd: HWND) {
 
 /// What a toolbar button does.
 unsafe fn run_action(hwnd: HWND, id: &str) {
-    if (matches!(id, "copy" | "save" | "pin" | "ocr") || id.starts_with("ext:")) {
+    if (matches!(id, "copy" | "save" | "pin" | "rotate" | "ocr") || id.starts_with("ext:")) {
         // what is being typed is part of the picture
         STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
@@ -2272,7 +2274,7 @@ unsafe fn run_action(hwnd: HWND, id: &str) {
                 st.hint = picking.then(|| oxelis_i18n::t("ov.pick_mode"));
             }
         }),
-        "pin" => pin_selection(hwnd),
+        "pin" | "rotate" => pin_selection(hwnd, id == "rotate"),
         "help" => STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 st.help = !st.help;
@@ -2322,7 +2324,7 @@ fn pictures_dir() -> Result<std::path::PathBuf, String> {
 
 /// `<Pictures>\Oxelis\Oxelis_YYYYMMDD_HHMMSS.png`, where <Pictures> is the user's Pictures folder as Windows
 /// knows it (it follows a OneDrive redirection).
-fn save_png(bgra: &[u8], w: i32, h: i32) -> Result<std::path::PathBuf, String> {
+pub(super) fn save_png(bgra: &[u8], w: i32, h: i32) -> Result<std::path::PathBuf, String> {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let dir = pictures_dir()?.join("Oxelis");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;

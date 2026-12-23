@@ -17,6 +17,7 @@ tb.clear = 清屏
 tb.local = 局部（马赛克、放大镜、聚焦、高亮）
 tb.pick = 取色
 tb.ocr = 文字识别
+tb.rotate = 旋转并贴图 (Ctrl+R) · 点击贴图输入角度后按回车
 tb.pin = 钉图
 tb.copy = 复制图片
 tb.save = 保存

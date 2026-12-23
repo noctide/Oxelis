@@ -72,6 +72,7 @@ fn base_items() -> Vec<Item> {
         // installed plugins (src/ext.rs) sit beside the recognize button; the core ships none
         PLUGINS_HERE,
         item("help", "tb.help", "?", 4, true, false),
+        item("rotate", "tb.rotate", "⟳", 4, true, false),
         item("pin", "tb.pin", "tb.glyph.pin", 4, true, false),
         item("copy", "tb.copy", "⧉", 4, true, false),
         item("save", "tb.save", "tb.glyph.save", 4, true, false),

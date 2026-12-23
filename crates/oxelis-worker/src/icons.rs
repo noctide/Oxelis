@@ -132,6 +132,10 @@ fn parts(id: &str) -> Option<Vec<Part>> {
             q.extend([(12.0, 13.2), (12.0, 14.4)]);
             vec![Line(circle(12.0, 12.0, 9.0), true), Line(q, false), Solid(circle(12.0, 17.3, 1.1))]
         }
+        "rotate" => vec![
+            Line(arc(12.0, 12.0, 8.5, -30.0, 305.0), false),
+            Line(vec![(12.0, 5.0), (17.0, 5.0), (17.0, 1.5)], false),
+        ],
         "pin" => vec![
             Line(vec![(9.0, 4.0), (15.0, 4.0), (14.4, 9.5), (17.5, 13.0), (6.5, 13.0), (9.6, 9.5)], true),
             Line(vec![(12.0, 13.0), (12.0, 20.5)], false),
@@ -211,7 +215,7 @@ mod tests {
     use super::*;
 
     const ALL: &[&str] = &[
-        "shape", "text", "number", "line", "pen", "eraser", "undo", "redo", "clear", "local", "pick", "ocr", "help", "pin", "copy", "save", "cancel", "shape:rect",
+        "shape", "text", "number", "line", "pen", "eraser", "undo", "redo", "clear", "local", "pick", "ocr", "help", "rotate", "pin", "copy", "save", "cancel", "shape:rect",
         "shape:ellipse", "shape:triangle", "shape:star", "shape:free", "line:plain", "line:arrow", "line:double", "border", "dash", "dash:dashed",
         "local:mosaic", "local:lens", "local:focus", "local:marker",
     ];

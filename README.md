@@ -6,6 +6,8 @@ A resident screen capture, text recognition and translation tool for Windows: a 
 
 **Principles**: top performance, a minimal resident footprint, and plugins for everything else. The capture core contains only screen capture, the selection and editor, text layout reconstruction, system OCR, and the interface for calling plugins. It contains no plugin runtime, translation engine or OCR model. The plugin host and the translation pipeline live in [`ecosystem/`](ecosystem/) and are installed separately by the user. Every work of others is named as its owner names it, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+After selecting an area, click Rotate or press Ctrl+R to turn the capture and its annotations 90° clockwise and pin it. Click a pin, type an angle and press Enter (12.5 clockwise, -12.5 counterclockwise, 0 to reset), or use Ctrl+wheel for 1° steps. Angles are relative to the original capture. Empty corners are white. Press R to rotate clockwise or Shift+R to rotate counterclockwise in 90° steps. Ctrl+C copies the image and Ctrl+S saves it to Pictures/Oxelis.
+
 ## Components
 
 ### Capture core (`crates/`, built by the root workspace)

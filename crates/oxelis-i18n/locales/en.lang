@@ -17,6 +17,7 @@ tb.clear = Clear all
 tb.local = Local effects (mosaic, magnifier, focus, highlight)
 tb.pick = Pick colour
 tb.ocr = Recognize text
+tb.rotate = Rotate and pin (Ctrl+R) · Click pin, type degrees and press Enter
 tb.pin = Pin to screen
 tb.copy = Copy image
 tb.save = Save
